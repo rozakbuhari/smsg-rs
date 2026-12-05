@@ -1,0 +1,67 @@
+# smsg Benchmark Configuration (ready for local load tests with `smsg sim`)
+mode = "standalone"
+data_dir = "/tmp/smsg-bench-data"
+
+[http]
+legacy_bind = "127.0.0.1:1401"
+rest_bind = "127.0.0.1:1402"
+
+[smpp_server]
+bind = "127.0.0.1:2775"
+system_id = "smsg"
+bind_timeout_secs = 30
+enquire_link_interval_secs = 30
+inactivity_timeout_secs = 300
+response_timeout_secs = 60
+pdu_read_timeout_secs = 10
+max_unauthenticated_conns = 1024
+
+[admin]
+bind = "127.0.0.1:8991"
+insecure_dev_admin = true
+
+[security]
+allow_private_webhooks = true
+allowed_webhook_cidrs = []
+
+[compat]
+jasmin_rest_quirks = true
+long_content_max_parts = 5
+long_content_split = "sar"
+dlr_pdu_mode = "deliver_sm"
+smpp_receipt_on_success_submit_sm_resp = false
+billing_http = true
+billing_smpps = true
+
+[logging]
+level = "warn"
+json = false
+log_privacy = true
+
+[[bootstrap.groups]]
+gid = "bench"
+enabled = true
+
+[[bootstrap.users]]
+uid = "bench"
+gid = "bench"
+username = "bench"
+password = "benchpw"
+enabled = true
+
+[[bootstrap.smpp_connectors]]
+cid = "smsc_bench"
+host = "127.0.0.1"
+port = 2776
+binds = 8
+max_window = 512
+username = "bench"
+password = "benchpw"
+submit_throughput = 0.0
+enabled = true
+
+[[bootstrap.mt_routes]]
+order = 0
+kind = "default"
+cid = "smsc_bench"
+rate = 0.0

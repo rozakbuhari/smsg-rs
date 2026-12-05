@@ -1,0 +1,860 @@
+pub mod billing;
+pub mod compile;
+pub mod filters;
+pub mod routes;
+pub mod snapshot;
+
+pub use billing::{SubmitSmBill, calculate_bill};
+pub use compile::{
+    CompiledTable, DigitNode, DigitTrie, NO_BITMAP, NO_CHILD, select_mo_connector,
+    select_mt_connector,
+};
+pub use filters::{FilterContext, FilterDef, RouterError, eval_filter, eval_filters};
+pub use routes::{InterceptorRule, MoRoute, MoRouteKind, MtRoute, MtRouteKind, RouteEntry};
+pub use snapshot::{GatewaySnapshot, SnapshotStore};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Utc};
+    use compact_str::CompactString;
+    use proptest::prelude::*;
+    use smallvec::SmallVec;
+    use smsg_core::{
+        Cid, CustomTlv, Gid, MoConnectorRef, Money, MtQuotas, PduParamLocks, RoutableMo,
+        RoutableMt, TlvValueType, Uid,
+    };
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    fn sample_mt() -> RoutableMt {
+        RoutableMt {
+            uid: Uid::new("u1").unwrap(),
+            gid: Gid::new("g1").unwrap(),
+            username: CompactString::new("alice"),
+            source_addr: CompactString::new("ACME-OTP"),
+            destination_addr: CompactString::new("628111234567"),
+            short_message: Bytes::from_static(b"Your OTP is 123456"),
+            data_coding: 0,
+            esm_class: 0,
+            priority_flag: 0,
+            registered_delivery: 0,
+            validity_period: None,
+            schedule_delivery_time: None,
+            protocol_id: 0,
+            replace_if_present_flag: 0,
+            sm_default_msg_id: 0,
+            service_type: CompactString::default(),
+            source_addr_ton: 5,
+            source_addr_npi: 0,
+            dest_addr_ton: 1,
+            dest_addr_npi: 1,
+            tags: smallvec::smallvec![CompactString::new("otp"), CompactString::new("vip")],
+            custom_tlvs: smallvec::smallvec![CustomTlv {
+                tag: 0x1400,
+                value_type: TlvValueType::OctetString,
+                value: Bytes::from_static(&[0xDE, 0xAD, 0xBE, 0xEF]),
+            }],
+            locks: PduParamLocks::empty(),
+            datetime: Utc.with_ymd_and_hms(2026, 12, 5, 14, 30, 0).unwrap(),
+        }
+    }
+
+    fn sample_mo() -> RoutableMo {
+        RoutableMo {
+            cid: Cid::new("smpp_01").unwrap(),
+            source_addr: CompactString::new("628123456789"),
+            destination_addr: CompactString::new("9988"),
+            short_message: Bytes::from_static(b"STOP"),
+            data_coding: 0,
+            esm_class: 0,
+            priority_flag: 0,
+            validity_period: None,
+            source_addr_ton: 1,
+            source_addr_npi: 1,
+            dest_addr_ton: 2,
+            dest_addr_npi: 1,
+            tags: smallvec::smallvec![CompactString::new("inbound")],
+            custom_tlvs: SmallVec::new(),
+            datetime: Utc.with_ymd_and_hms(2026, 12, 5, 14, 30, 0).unwrap(),
+        }
+    }
+
+    fn resolve_naive<'a, R: RouteEntry>(routes: &'a [R], ctx: &FilterContext<'_>) -> Option<&'a R> {
+        let mut indexed: Vec<(usize, &R)> = routes.iter().enumerate().collect();
+        indexed.sort_by(|(ia, a), (ib, b)| b.order().cmp(&a.order()).then_with(|| ia.cmp(ib)));
+        indexed
+            .into_iter()
+            .find(|(_, r)| eval_filters(r.filters(), ctx))
+            .map(|(_, r)| r)
+    }
+
+    #[test]
+    fn all_16_filters_semantics() {
+        let mt = sample_mt();
+        let ctx = FilterContext::from_mt(&mt);
+
+        // 10 Jasmin filters
+        assert!(eval_filter(&FilterDef::Transparent, &ctx));
+        assert!(!eval_filter(
+            &FilterDef::Connector(Cid::new("smpp_01").unwrap()),
+            &ctx
+        ));
+        assert!(eval_filter(&FilterDef::User(Uid::new("u1").unwrap()), &ctx));
+        assert!(eval_filter(
+            &FilterDef::Group(Gid::new("g1").unwrap()),
+            &ctx
+        ));
+        // Prefix-anchored regexes: "ACME" matches "ACME-OTP", "OTP" does NOT match at start.
+        assert!(eval_filter(&FilterDef::SourceAddr("ACME".into()), &ctx));
+        assert!(!eval_filter(&FilterDef::SourceAddr("OTP".into()), &ctx));
+        assert!(eval_filter(
+            &FilterDef::DestinationAddr("62811".into()),
+            &ctx
+        ));
+        assert!(!eval_filter(
+            &FilterDef::DestinationAddr("8111".into()),
+            &ctx
+        ));
+        assert!(eval_filter(
+            &FilterDef::ShortMessage("Your OTP".into()),
+            &ctx
+        ));
+        assert!(!eval_filter(
+            &FilterDef::ShortMessage("123456".into()),
+            &ctx
+        ));
+        assert!(eval_filter(
+            &FilterDef::DateInterval {
+                start: NaiveDate::from_ymd_opt(2026, 12, 5).unwrap(),
+                end: NaiveDate::from_ymd_opt(2026, 12, 5).unwrap(),
+            },
+            &ctx
+        ));
+        assert!(!eval_filter(
+            &FilterDef::DateInterval {
+                start: NaiveDate::from_ymd_opt(2026, 12, 6).unwrap(),
+                end: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+            },
+            &ctx
+        ));
+        assert!(eval_filter(
+            &FilterDef::TimeInterval {
+                start: NaiveTime::from_hms_opt(14, 30, 0).unwrap(),
+                end: NaiveTime::from_hms_opt(14, 30, 0).unwrap(),
+            },
+            &ctx
+        ));
+        assert!(!eval_filter(
+            &FilterDef::TimeInterval {
+                start: NaiveTime::from_hms_opt(14, 30, 1).unwrap(),
+                end: NaiveTime::from_hms_opt(23, 59, 59).unwrap(),
+            },
+            &ctx
+        ));
+        assert!(eval_filter(&FilterDef::Tag("otp".into()), &ctx));
+        assert!(!eval_filter(&FilterDef::Tag("promo".into()), &ctx));
+
+        // 6 Modern native filters
+        assert!(eval_filter(
+            &FilterDef::Not(Box::new(FilterDef::Tag("promo".into()))),
+            &ctx
+        ));
+        assert!(eval_filter(
+            &FilterDef::Any(vec![
+                FilterDef::Tag("promo".into()),
+                FilterDef::Tag("vip".into())
+            ]),
+            &ctx
+        ));
+        assert!(!eval_filter(&FilterDef::Any(vec![]), &ctx));
+        assert!(eval_filter(
+            &FilterDef::PrefixList(vec!["62812".into(), "62811".into()]),
+            &ctx
+        ));
+        assert!(eval_filter(
+            &FilterDef::Length {
+                min: Some(18),
+                max: Some(18),
+            },
+            &ctx
+        ));
+        assert!(!eval_filter(
+            &FilterDef::Length {
+                min: Some(19),
+                max: None,
+            },
+            &ctx
+        ));
+        assert!(eval_filter(&FilterDef::DataCoding(vec![0, 8]), &ctx));
+        assert!(!eval_filter(&FilterDef::DataCoding(vec![8]), &ctx));
+        assert!(eval_filter(
+            &FilterDef::Tlv {
+                tag: 0x1400,
+                value_hex: None,
+            },
+            &ctx
+        ));
+        assert!(eval_filter(
+            &FilterDef::Tlv {
+                tag: 0x1400,
+                value_hex: Some("deadBEEF".into()),
+            },
+            &ctx
+        ));
+        assert!(!eval_filter(
+            &FilterDef::Tlv {
+                tag: 0x1400,
+                value_hex: Some("CAFE".into()),
+            },
+            &ctx
+        ));
+
+        // MO connector filter
+        let mo = sample_mo();
+        let mo_ctx = FilterContext::from_mo(&mo);
+        assert!(eval_filter(
+            &FilterDef::Connector(Cid::new("smpp_01").unwrap()),
+            &mo_ctx
+        ));
+    }
+
+    #[test]
+    fn binary_ucs2_short_message_never_panics() {
+        let mut mt = sample_mt();
+        // Invalid UTF-8 bytes (e.g. raw UCS-2 / binary UDH)
+        mt.short_message = Bytes::from_static(&[0xFF, 0xFE, 0x00, 0x41, 0x80, 0x99]);
+        mt.data_coding = 8;
+
+        let route = MtRoute {
+            order: 10,
+            filters: vec![FilterDef::ShortMessage(".*A.*".into())],
+            kind: MtRouteKind::Static(Cid::new("smpp_01").unwrap()),
+            rate: Money::ZERO,
+        };
+        let table = CompiledTable::compile(vec![route]).unwrap();
+        let ctx = FilterContext::from_mt(&mt);
+        assert!(table.resolve(&ctx).is_some());
+        assert!(eval_filter(&FilterDef::ShortMessage(".*A.*".into()), &ctx));
+    }
+
+    #[test]
+    fn route_validation_enforces_order_and_mo_failover_rules() {
+        let c1 = Cid::new("smpp_01").unwrap();
+        let c2 = Cid::new("smpp_02").unwrap();
+
+        // Default with order > 0 rejected
+        let bad_default = MtRoute {
+            order: 10,
+            filters: vec![],
+            kind: MtRouteKind::Default(c1.clone()),
+            rate: Money::ZERO,
+        };
+        assert!(matches!(
+            bad_default.validate(),
+            Err(RouterError::InvalidOrder { order: 10, .. })
+        ));
+
+        // Non-default with order == 0 rejected
+        let bad_static = MtRoute {
+            order: 0,
+            filters: vec![],
+            kind: MtRouteKind::Static(c1.clone()),
+            rate: Money::ZERO,
+        };
+        assert!(matches!(
+            bad_static.validate(),
+            Err(RouterError::InvalidOrder { order: 0, .. })
+        ));
+
+        // Empty connector list rejected
+        let bad_rr = MtRoute {
+            order: 5,
+            filters: vec![],
+            kind: MtRouteKind::RandomRoundrobin(vec![]),
+            rate: Money::ZERO,
+        };
+        assert!(matches!(
+            bad_rr.validate(),
+            Err(RouterError::EmptyConnectorList)
+        ));
+
+        // MO Failover rejects mixed Http + Smpps
+        let mixed_mo = MoRoute {
+            order: 10,
+            filters: vec![],
+            kind: MoRouteKind::Failover(vec![
+                MoConnectorRef::Http(c1.clone()),
+                MoConnectorRef::Smpps("esme1".into()),
+            ]),
+        };
+        assert!(matches!(
+            mixed_mo.validate(),
+            Err(RouterError::MixedFailoverConnectors)
+        ));
+
+        // MO Failover accepts homogeneous Http connectors
+        let ok_mo = MoRoute {
+            order: 10,
+            filters: vec![],
+            kind: MoRouteKind::Failover(vec![MoConnectorRef::Http(c1), MoConnectorRef::Http(c2)]),
+        };
+        assert!(ok_mo.validate().is_ok());
+    }
+
+    #[test]
+    fn digit_trie_node_size_and_lookup() {
+        assert_eq!(std::mem::size_of::<DigitNode>(), 48);
+
+        let mut trie = DigitTrie::new();
+        assert!(trie.insert("62", 1));
+        assert!(trie.insert("628", 2));
+        assert!(trie.insert("62811", 3));
+        assert!(!trie.insert("+628", 4));
+        assert!(!trie.insert("", 5));
+
+        let m1 = trie.lookup("62811999");
+        assert_eq!(m1.iter().collect::<Vec<_>>(), vec![1, 2, 3]);
+
+        let m2 = trie.lookup("62822");
+        assert_eq!(m2.iter().collect::<Vec<_>>(), vec![1, 2]);
+
+        let m3 = trie.lookup("+62811");
+        assert!(m3.is_empty());
+    }
+
+    #[test]
+    fn literal_prefix_extraction_is_conservative() {
+        use crate::compile::extract_literal_prefix;
+
+        assert_eq!(extract_literal_prefix("^628.*").as_deref(), Some("628"));
+        assert_eq!(extract_literal_prefix(r"^628\d+$").as_deref(), Some("628"));
+        assert_eq!(extract_literal_prefix("62812").as_deref(), Some("62812"));
+        assert_eq!(extract_literal_prefix("^628?").as_deref(), Some("62"));
+        assert_eq!(extract_literal_prefix("^628*").as_deref(), Some("62"));
+        assert_eq!(extract_literal_prefix("^628+").as_deref(), Some("628"));
+        assert_eq!(extract_literal_prefix("^628{0,2}").as_deref(), Some("62"));
+        assert_eq!(extract_literal_prefix("^628|659"), None);
+        assert_eq!(
+            extract_literal_prefix("^628(11|12)$").as_deref(),
+            Some("628")
+        );
+        assert_eq!(extract_literal_prefix("^(628|659)"), None);
+        assert_eq!(extract_literal_prefix("(?i)abc"), None);
+        assert_eq!(extract_literal_prefix(".*"), None);
+    }
+
+    #[test]
+    fn src_index_ancestor_propagation_matches_all_prefixes() {
+        let c1 = Cid::new("smpp_01").unwrap();
+        let c2 = Cid::new("smpp_02").unwrap();
+        let c3 = Cid::new("smpp_03").unwrap();
+
+        // Higher order on shorter prefix "AB", lower order on longer prefix "ABCD"
+        let routes = vec![
+            MtRoute {
+                order: 100,
+                filters: vec![FilterDef::SourceAddr("^AB.*".into())],
+                kind: MtRouteKind::Static(c1.clone()),
+                rate: Money::ZERO,
+            },
+            MtRoute {
+                order: 50,
+                filters: vec![FilterDef::SourceAddr("^ABCD.*".into())],
+                kind: MtRouteKind::Static(c2.clone()),
+                rate: Money::ZERO,
+            },
+            MtRoute {
+                order: 20,
+                filters: vec![FilterDef::SourceAddr("^AC.*".into())],
+                kind: MtRouteKind::Static(c3),
+                rate: Money::ZERO,
+            },
+        ];
+
+        let table = CompiledTable::compile(routes).unwrap();
+        let mut mt = sample_mt();
+
+        mt.source_addr = CompactString::new("ABCDEF");
+        let matched = table.resolve(&FilterContext::from_mt(&mt)).unwrap();
+        assert_eq!(matched.order, 100);
+
+        mt.source_addr = CompactString::new("AD");
+        assert!(table.resolve(&FilterContext::from_mt(&mt)).is_none());
+    }
+
+    #[test]
+    fn connector_selection_modes() {
+        let c1 = Cid::new("smpp_01").unwrap();
+        let c2 = Cid::new("smpp_02").unwrap();
+        let c3 = Cid::new("smpp_03").unwrap();
+
+        let failover = MtRoute {
+            order: 10,
+            filters: vec![],
+            kind: MtRouteKind::Failover(vec![c1.clone(), c2.clone(), c3.clone()]),
+            rate: Money::ZERO,
+        };
+        // First bound is c2
+        let picked = select_mt_connector(&failover, |c| *c == c2 || *c == c3);
+        assert_eq!(picked, Some(c2.clone()));
+        assert_eq!(select_mt_connector(&failover, |_| false), None);
+
+        let rr = MtRoute {
+            order: 10,
+            filters: vec![],
+            kind: MtRouteKind::RandomRoundrobin(vec![c1.clone(), c2.clone()]),
+            rate: Money::ZERO,
+        };
+        let mut seen = HashSet::new();
+        for _ in 0..50 {
+            if let Some(c) = select_mt_connector(&rr, |_| true) {
+                seen.insert(c);
+            }
+        }
+        assert!(seen.contains(&c1) && seen.contains(&c2));
+        assert_eq!(select_mt_connector(&rr, |c| *c == c1), Some(c1));
+    }
+
+    #[test]
+    fn billing_matches_jasmin_rules() {
+        let rate = Money::from_micros(100_000); // 0.10
+
+        // Billing disabled -> all zero
+        let quotas = MtQuotas {
+            balance: Some(Money::from_micros(5_000_000)),
+            early_decrement_percent: Some(25),
+            submit_sm_count: Some(100),
+            ..Default::default()
+        };
+        let disabled = calculate_bill(rate, &quotas, 3, false);
+        assert_eq!(disabled.early_per_part, Money::ZERO);
+        assert_eq!(disabled.late_per_part, Money::ZERO);
+        assert_eq!(disabled.decrement_sms_count, 0);
+        assert_eq!(disabled.total_required_balance(), Money::ZERO);
+
+        // Enabled with 25% early split, 3 parts
+        let bill = calculate_bill(rate, &quotas, 3, true);
+        assert_eq!(bill.early_per_part, Money::from_micros(25_000));
+        assert_eq!(bill.late_per_part, Money::from_micros(75_000));
+        assert_eq!(bill.upfront_charge(), Money::from_micros(75_000));
+        assert_eq!(bill.settlement_per_part(), Money::from_micros(75_000));
+        assert_eq!(bill.total_required_balance(), Money::from_micros(300_000));
+        assert_eq!(bill.decrement_sms_count, 3);
+
+        // Zero rate still decrements submit_sm_count
+        let zero_rate = calculate_bill(Money::ZERO, &quotas, 2, true);
+        assert_eq!(zero_rate.early_per_part, Money::ZERO);
+        assert_eq!(zero_rate.late_per_part, Money::ZERO);
+        assert_eq!(zero_rate.decrement_sms_count, 2);
+
+        // Balance None -> no monetary charge, still decrements sms_count
+        let count_only = MtQuotas {
+            balance: None,
+            early_decrement_percent: Some(50),
+            submit_sm_count: Some(50),
+            ..Default::default()
+        };
+        let b_count = calculate_bill(rate, &count_only, 4, true);
+        assert_eq!(b_count.total_required_balance(), Money::ZERO);
+        assert_eq!(b_count.decrement_sms_count, 4);
+    }
+
+    #[test]
+    fn snapshot_store_atomic_swap() {
+        let store = SnapshotStore::default();
+        assert_eq!(store.load().version, 0);
+
+        let mut next = GatewaySnapshot::empty();
+        next.version = 42;
+        store.swap(Arc::new(next));
+        assert_eq!(store.load().version, 42);
+    }
+
+    #[test]
+    fn interceptor_table_descending_order_with_default() {
+        let rules = vec![
+            InterceptorRule {
+                order: 0,
+                filters: vec![],
+                url: "http://default".into(),
+                timeout_ms: 200,
+                fail_open: true,
+            },
+            InterceptorRule {
+                order: 50,
+                filters: vec![FilterDef::Tag("otp".into())],
+                url: "http://otp".into(),
+                timeout_ms: 100,
+                fail_open: false,
+            },
+        ];
+        let table = CompiledTable::compile(rules).unwrap();
+        let mut mt = sample_mt();
+        assert_eq!(
+            table.resolve(&FilterContext::from_mt(&mt)).unwrap().url,
+            "http://otp"
+        );
+        mt.tags.clear();
+        assert_eq!(
+            table.resolve(&FilterContext::from_mt(&mt)).unwrap().url,
+            "http://default"
+        );
+    }
+
+    // --- Proptest equivalence suite (5,000+ randomized route tables & messages) ---
+
+    fn arb_uid() -> impl Strategy<Value = Uid> {
+        prop_oneof![
+            Just(Uid::new_unchecked("u1")),
+            Just(Uid::new_unchecked("u2")),
+            Just(Uid::new_unchecked("u3")),
+            Just(Uid::new_unchecked("u4")),
+        ]
+    }
+
+    fn arb_gid() -> impl Strategy<Value = Gid> {
+        prop_oneof![
+            Just(Gid::new_unchecked("g1")),
+            Just(Gid::new_unchecked("g2")),
+            Just(Gid::new_unchecked("g3")),
+        ]
+    }
+
+    fn arb_cid() -> impl Strategy<Value = Cid> {
+        prop_oneof![
+            Just(Cid::new_unchecked("smpp_01")),
+            Just(Cid::new_unchecked("smpp_02")),
+            Just(Cid::new_unchecked("smpp_03")),
+        ]
+    }
+
+    fn arb_tag() -> impl Strategy<Value = CompactString> {
+        prop_oneof![
+            Just(CompactString::new("otp")),
+            Just(CompactString::new("vip")),
+            Just(CompactString::new("promo")),
+            Just(CompactString::new("trans")),
+        ]
+    }
+
+    fn arb_digit_prefix() -> impl Strategy<Value = CompactString> {
+        prop_oneof![
+            Just(CompactString::new("62")),
+            Just(CompactString::new("628")),
+            Just(CompactString::new("6281")),
+            Just(CompactString::new("62811")),
+            Just(CompactString::new("62812")),
+            Just(CompactString::new("65")),
+            Just(CompactString::new("1")),
+            Just(CompactString::new("447")),
+        ]
+    }
+
+    fn arb_dst_regex() -> impl Strategy<Value = String> {
+        prop_oneof![
+            Just("^628.*".into()),
+            Just(r"^6281\d+$".into()),
+            Just("^628?".into()),
+            Just("^628|659".into()),
+            Just("^(62|65)8".into()),
+            Just(r"^\+628".into()),
+            Just(".*123$".into()),
+            Just("62811".into()),
+        ]
+    }
+
+    fn arb_src_regex() -> impl Strategy<Value = String> {
+        prop_oneof![
+            Just("^ACME.*".into()),
+            Just("^AC.*".into()),
+            Just("^BANK|OTP".into()),
+            Just("(?i)acme".into()),
+            Just("INFO".into()),
+            Just(".*OTP$".into()),
+        ]
+    }
+
+    fn arb_msg_regex() -> impl Strategy<Value = String> {
+        prop_oneof![
+            Just("OTP".into()),
+            Just("^Hello".into()),
+            Just(".*1234".into()),
+            Just("(?i)stop".into()),
+            Just(".*".into()),
+        ]
+    }
+
+    fn arb_leaf_filter() -> impl Strategy<Value = FilterDef> {
+        prop_oneof![
+            Just(FilterDef::Transparent),
+            arb_uid().prop_map(FilterDef::User),
+            arb_gid().prop_map(FilterDef::Group),
+            arb_cid().prop_map(FilterDef::Connector),
+            arb_tag().prop_map(FilterDef::Tag),
+            arb_dst_regex().prop_map(FilterDef::DestinationAddr),
+            arb_src_regex().prop_map(FilterDef::SourceAddr),
+            arb_msg_regex().prop_map(FilterDef::ShortMessage),
+            (1u32..=20, 1u32..=20).prop_map(|(a, b)| {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                FilterDef::DateInterval {
+                    start: NaiveDate::from_ymd_opt(2026, 12, lo).unwrap(),
+                    end: NaiveDate::from_ymd_opt(2026, 12, hi).unwrap(),
+                }
+            }),
+            (0u32..24, 0u32..24).prop_map(|(a, b)| {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                FilterDef::TimeInterval {
+                    start: NaiveTime::from_hms_opt(lo, 0, 0).unwrap(),
+                    end: NaiveTime::from_hms_opt(hi, 59, 59).unwrap(),
+                }
+            }),
+            prop::collection::vec(
+                prop_oneof![
+                    arb_digit_prefix(),
+                    Just(CompactString::new("+628")),
+                    Just(CompactString::new("")),
+                ],
+                0..=3,
+            )
+            .prop_map(FilterDef::PrefixList),
+            (prop::option::of(0usize..=10), prop::option::of(5usize..=30))
+                .prop_map(|(min, max)| FilterDef::Length { min, max }),
+            prop::collection::vec(prop_oneof![Just(0u8), Just(4u8), Just(8u8)], 0..=3)
+                .prop_map(FilterDef::DataCoding),
+            (
+                prop_oneof![Just(0x1400u16), Just(0x1401u16)],
+                prop_oneof![
+                    Just(None),
+                    Just(Some("deadbeef".into())),
+                    Just(Some("0102".into())),
+                ]
+            )
+                .prop_map(|(tag, value_hex)| FilterDef::Tlv { tag, value_hex }),
+        ]
+    }
+
+    fn arb_filter() -> impl Strategy<Value = FilterDef> {
+        arb_leaf_filter().prop_recursive(2, 8, 3, |inner| {
+            prop_oneof![
+                inner.clone().prop_map(|f| FilterDef::Not(Box::new(f))),
+                prop::collection::vec(inner, 0..=3).prop_map(FilterDef::Any),
+            ]
+        })
+    }
+
+    fn arb_mt_routes() -> impl Strategy<Value = Vec<MtRoute>> {
+        (
+            prop::collection::vec(
+                (
+                    1u32..=1000,
+                    prop::collection::vec(arb_filter(), 0..=4),
+                    arb_cid(),
+                ),
+                0..=25,
+            ),
+            any::<bool>(),
+        )
+            .prop_map(|(specs, include_default)| {
+                let mut seen_orders = HashSet::new();
+                let mut routes = Vec::new();
+                for (order, filters, cid) in specs {
+                    if seen_orders.insert(order) {
+                        routes.push(MtRoute {
+                            order,
+                            filters,
+                            kind: MtRouteKind::Static(cid),
+                            rate: Money::from_micros(i64::from(order) * 100),
+                        });
+                    }
+                }
+                if include_default {
+                    routes.push(MtRoute {
+                        order: 0,
+                        filters: vec![],
+                        kind: MtRouteKind::Default(Cid::new_unchecked("smpp_01")),
+                        rate: Money::ZERO,
+                    });
+                }
+                routes
+            })
+    }
+
+    fn arb_mt_message() -> impl Strategy<Value = RoutableMt> {
+        (
+            arb_uid(),
+            arb_gid(),
+            prop_oneof![
+                Just(CompactString::new("ACME-OTP")),
+                Just(CompactString::new("AC-TEST")),
+                Just(CompactString::new("BANK")),
+                Just(CompactString::new("OTP")),
+                Just(CompactString::new("acme")),
+                Just(CompactString::new("INFO")),
+                Just(CompactString::new("OTHER")),
+            ],
+            prop_oneof![
+                Just(CompactString::new("628111234567")),
+                Just(CompactString::new("628129999123")),
+                Just(CompactString::new("62855111")),
+                Just(CompactString::new("629999")),
+                Just(CompactString::new("65812345")),
+                Just(CompactString::new("65912345")),
+                Just(CompactString::new("+6281112345")),
+                Just(CompactString::new("14155551234")),
+                Just(CompactString::new("447700900123")),
+                Just(CompactString::new("abc123")),
+            ],
+            prop_oneof![
+                Just(Bytes::from_static(b"OTP 1234")),
+                Just(Bytes::from_static(b"Hello world 1234")),
+                Just(Bytes::from_static(b"STOP")),
+                Just(Bytes::from_static(&[0xFF, 0xFE, b'O', b'T', b'P'])),
+                Just(Bytes::from_static(b"")),
+            ],
+            prop_oneof![Just(0u8), Just(4u8), Just(8u8)],
+            prop::collection::vec(arb_tag(), 0..=3),
+            prop::option::of(prop_oneof![
+                Just(CustomTlv {
+                    tag: 0x1400,
+                    value_type: TlvValueType::OctetString,
+                    value: Bytes::from_static(&[0xDE, 0xAD, 0xBE, 0xEF]),
+                }),
+                Just(CustomTlv {
+                    tag: 0x1401,
+                    value_type: TlvValueType::OctetString,
+                    value: Bytes::from_static(&[0x01, 0x02]),
+                }),
+            ]),
+            (1u32..=20, 0u32..24, 0u32..60),
+        )
+            .prop_map(
+                |(uid, gid, src, dst, msg, dcs, tags, tlv, (day, hour, min))| {
+                    let datetime: DateTime<Utc> =
+                        Utc.with_ymd_and_hms(2026, 12, day, hour, min, 0).unwrap();
+                    let mut custom_tlvs = SmallVec::new();
+                    if let Some(t) = tlv {
+                        custom_tlvs.push(t);
+                    }
+                    RoutableMt {
+                        uid,
+                        gid,
+                        username: CompactString::new("user"),
+                        source_addr: src,
+                        destination_addr: dst,
+                        short_message: msg,
+                        data_coding: dcs,
+                        esm_class: 0,
+                        priority_flag: 0,
+                        registered_delivery: 0,
+                        validity_period: None,
+                        schedule_delivery_time: None,
+                        protocol_id: 0,
+                        replace_if_present_flag: 0,
+                        sm_default_msg_id: 0,
+                        service_type: CompactString::default(),
+                        source_addr_ton: 5,
+                        source_addr_npi: 0,
+                        dest_addr_ton: 1,
+                        dest_addr_npi: 1,
+                        tags: SmallVec::from_vec(tags),
+                        custom_tlvs,
+                        locks: PduParamLocks::empty(),
+                        datetime,
+                    }
+                },
+            )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(5000))]
+
+        #[test]
+        fn compiled_mt_table_matches_naive_jasmin_evaluator(
+            routes in arb_mt_routes(),
+            mt in arb_mt_message(),
+        ) {
+            let table = CompiledTable::compile(routes.clone()).expect("valid generated routes");
+            let ctx = FilterContext::from_mt(&mt);
+
+            let actual = table.resolve(&ctx);
+            let expected = resolve_naive(&routes, &ctx);
+
+            prop_assert_eq!(actual, expected);
+        }
+    }
+
+    fn arb_mo_routes() -> impl Strategy<Value = Vec<MoRoute>> {
+        (
+            prop::collection::vec(
+                (
+                    1u32..=500,
+                    prop::collection::vec(arb_filter(), 0..=3),
+                    arb_cid(),
+                ),
+                0..=20,
+            ),
+            any::<bool>(),
+        )
+            .prop_map(|(specs, include_default)| {
+                let mut seen = HashSet::new();
+                let mut routes = Vec::new();
+                for (order, filters, cid) in specs {
+                    if seen.insert(order) {
+                        routes.push(MoRoute {
+                            order,
+                            filters,
+                            kind: MoRouteKind::Static(MoConnectorRef::Http(cid)),
+                        });
+                    }
+                }
+                if include_default {
+                    routes.push(MoRoute {
+                        order: 0,
+                        filters: vec![],
+                        kind: MoRouteKind::Default(MoConnectorRef::Http(Cid::new_unchecked(
+                            "smpp_01",
+                        ))),
+                    });
+                }
+                routes
+            })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1000))]
+
+        #[test]
+        fn compiled_mo_table_matches_naive_jasmin_evaluator(
+            routes in arb_mo_routes(),
+            cid in arb_cid(),
+            mt in arb_mt_message(),
+        ) {
+            let mo = RoutableMo {
+                cid,
+                source_addr: mt.source_addr,
+                destination_addr: mt.destination_addr,
+                short_message: mt.short_message,
+                data_coding: mt.data_coding,
+                esm_class: 0,
+                priority_flag: 0,
+                validity_period: None,
+                source_addr_ton: 1,
+                source_addr_npi: 1,
+                dest_addr_ton: 1,
+                dest_addr_npi: 1,
+                tags: mt.tags,
+                custom_tlvs: mt.custom_tlvs,
+                datetime: mt.datetime,
+            };
+            let table = CompiledTable::compile(routes.clone()).expect("valid MO routes");
+            let ctx = FilterContext::from_mo(&mo);
+
+            let actual = table.resolve(&ctx);
+            let expected = resolve_naive(&routes, &ctx);
+
+            prop_assert_eq!(actual, expected);
+        }
+    }
+}

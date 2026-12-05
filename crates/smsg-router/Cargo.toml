@@ -1,0 +1,29 @@
+[package]
+name = "smsg-router"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+aho-corasick.workspace = true
+arc-swap.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+compact_str.workspace = true
+radix_trie.workspace = true
+rand.workspace = true
+regex.workspace = true
+roaring.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+smsg-core.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "router_bench"
+harness = false

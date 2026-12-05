@@ -1,0 +1,28 @@
+[package]
+name = "smsg-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+compact_str.workspace = true
+futures-util.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+scc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+smsg-core.workspace = true
+smsg-smpp.workspace = true
+smsg-sms.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true

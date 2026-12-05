@@ -1,0 +1,319 @@
+use crate::config::EngineConfig;
+use crate::throwers::{HttpDlrPayload, throw_http_dlr};
+use chrono::Utc;
+use compact_str::CompactString;
+use smsg_core::{Cid, DlrLevel, DlrMsgIdBase};
+use smsg_smpp::{DataSm, DeliverSm, InboundPdu, SmppServerRegistry, Tlv, find_tlv, tlv_tag};
+use smsg_sms::{
+    ESM_CLASS_DELIVERY_RECEIPT, OutboundReceiptParams, build_outbound_receipt, is_final_dlr_state,
+    normalize_smsc_id, parse_dlr,
+};
+use smsg_store::{DlrKey, DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore};
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+/// Returns `true` if an inbound `deliver_sm` or `data_sm` carries an SMSC Delivery Receipt.
+pub fn is_inbound_dlr(inbound: &InboundPdu) -> bool {
+    match inbound {
+        InboundPdu::DeliverSm { pdu, .. } => {
+            pdu.is_delivery_receipt()
+                || (find_tlv(&pdu.tlvs, tlv_tag::RECEIPTED_MESSAGE_ID).is_some()
+                    && find_tlv(&pdu.tlvs, tlv_tag::MESSAGE_STATE).is_some())
+        }
+        InboundPdu::DataSm { pdu, .. } => {
+            (pdu.esm_class & ESM_CLASS_DELIVERY_RECEIPT) != 0
+                || (find_tlv(&pdu.tlvs, tlv_tag::RECEIPTED_MESSAGE_ID).is_some()
+                    && find_tlv(&pdu.tlvs, tlv_tag::MESSAGE_STATE).is_some())
+        }
+    }
+}
+
+/// Parses an inbound SMSC DLR from either `deliver_sm` or `data_sm`, normalizes the
+/// SMSC message ID using `dlr_msgid_base`, correlates via `DlrStore::on_receipt`,
+/// and dispatches the correlated receipt to its HTTP or SMPP origin.
+pub async fn handle_inbound_dlr<D: DlrStore>(
+    cid: &Cid,
+    dlr_msgid_base: DlrMsgIdBase,
+    inbound: &InboundPdu,
+    dlr_store: &Arc<D>,
+    smpp_registry: &Arc<SmppServerRegistry>,
+    config: &EngineConfig,
+) {
+    let parsed = match inbound {
+        InboundPdu::DeliverSm { pdu, .. } => parse_deliver_sm_dlr(pdu),
+        InboundPdu::DataSm { pdu, .. } => parse_data_sm_dlr(pdu),
+    };
+
+    let Some(parsed) = parsed else {
+        warn!(cid = %cid, "inbound DLR PDU could not be parsed (missing id or stat)");
+        return;
+    };
+
+    let canonical_id = normalize_smsc_id(&parsed.id, dlr_msgid_base);
+    let receipt = DlrReceiptRecord {
+        id_smsc: parsed.id,
+        sub: parsed.sub,
+        dlvrd: parsed.dlvrd,
+        submit_date: parsed.submit_date,
+        done_date: parsed.done_date,
+        stat: parsed.stat.clone(),
+        err: parsed.err,
+        text: parsed.text,
+        is_final: is_final_dlr_state(&parsed.stat),
+    };
+
+    let key = DlrKey::new(cid.clone(), canonical_id.clone());
+    match dlr_store.on_receipt(key, receipt.clone()).await {
+        Ok(Some(reg)) => {
+            debug!(
+                cid = %cid,
+                smsc_id = %canonical_id,
+                parent_msg_id = %reg.parent_msg_id,
+                stat = %receipt.stat,
+                "correlated inbound DLR receipt"
+            );
+            dispatch_dlr_receipt(&reg, &receipt, smpp_registry, config).await;
+        }
+        Ok(None) => {
+            debug!(
+                cid = %cid,
+                smsc_id = %canonical_id,
+                stat = %receipt.stat,
+                "stashed early DLR or ignored already-dispatched receipt"
+            );
+        }
+        Err(err) => {
+            warn!(cid = %cid, smsc_id = %canonical_id, error = %err, "DlrStore::on_receipt failed");
+        }
+    }
+}
+
+fn parse_deliver_sm_dlr(pdu: &DeliverSm) -> Option<smsg_sms::ParsedDlr> {
+    let payload_tlv = find_tlv(&pdu.tlvs, tlv_tag::MESSAGE_PAYLOAD).map(|t| t.value.as_ref());
+    let receipted_id = find_tlv(&pdu.tlvs, tlv_tag::RECEIPTED_MESSAGE_ID).map(Tlv::as_c_str_lossy);
+    let msg_state = find_tlv(&pdu.tlvs, tlv_tag::MESSAGE_STATE).and_then(Tlv::as_u8);
+    parse_dlr(
+        &pdu.short_message,
+        payload_tlv,
+        receipted_id.as_deref(),
+        msg_state,
+    )
+}
+
+fn parse_data_sm_dlr(pdu: &DataSm) -> Option<smsg_sms::ParsedDlr> {
+    let payload_tlv = find_tlv(&pdu.tlvs, tlv_tag::MESSAGE_PAYLOAD).map(|t| t.value.as_ref());
+    let receipted_id = find_tlv(&pdu.tlvs, tlv_tag::RECEIPTED_MESSAGE_ID).map(Tlv::as_c_str_lossy);
+    let msg_state = find_tlv(&pdu.tlvs, tlv_tag::MESSAGE_STATE).and_then(Tlv::as_u8);
+    parse_dlr(b"", payload_tlv, receipted_id.as_deref(), msg_state)
+}
+
+/// Dispatches a Level 1 (`submit_sm_resp`) DLR notification for HTTP Level 1/3 origins
+/// or an optional synthetic `ACCEPTD` SMPP receipt when
+/// `config.smpp_receipt_on_success_submit_sm_resp` is enabled.
+pub async fn dispatch_level1_dlr(
+    parent_msg_id: Uuid,
+    smsc_msg_id: &str,
+    message_status: &str,
+    is_success: bool,
+    origin: &DlrOrigin,
+    smpp_registry: &Arc<SmppServerRegistry>,
+    config: &EngineConfig,
+) {
+    match origin {
+        DlrOrigin::Http {
+            url,
+            method,
+            level,
+            connector,
+        } => {
+            if !matches!(level, DlrLevel::SmscOnly | DlrLevel::All) {
+                return;
+            }
+            let payload = HttpDlrPayload {
+                id: parent_msg_id,
+                id_smsc: CompactString::new(smsc_msg_id),
+                message_status: CompactString::new(message_status),
+                level: DlrLevel::SmscOnly,
+                connector: connector.clone(),
+                sub: None,
+                dlvrd: None,
+                submit_date: None,
+                done_date: None,
+                err: None,
+                text: None,
+            };
+            let url_owned = url.clone();
+            let method_copy = *method;
+            let cfg = config.clone();
+            tokio::spawn(async move {
+                throw_http_dlr(&url_owned, method_copy, &payload, &cfg).await;
+            });
+        }
+        DlrOrigin::Smpps { .. } => {
+            let synthetic_params = if is_success && config.smpp_receipt_on_success_submit_sm_resp {
+                Some(("ACCEPTD", "001", "000", false))
+            } else if !is_success {
+                let stat = if message_status.eq_ignore_ascii_case("EXPIRED") {
+                    "EXPIRED"
+                } else {
+                    "UNDELIV"
+                };
+                Some((stat, "000", "001", true))
+            } else {
+                None
+            };
+            if let Some((stat, dlvrd, err_code, is_final)) = synthetic_params {
+                let now_str = Utc::now().format("%y%m%d%H%M").to_string();
+                let synthetic = DlrReceiptRecord {
+                    id_smsc: CompactString::new(smsc_msg_id),
+                    sub: CompactString::const_new("001"),
+                    dlvrd: CompactString::const_new(dlvrd),
+                    submit_date: CompactString::new(&now_str),
+                    done_date: CompactString::new(&now_str),
+                    stat: CompactString::const_new(stat),
+                    err: CompactString::const_new(err_code),
+                    text: CompactString::default(),
+                    is_final,
+                };
+                let reg = DlrRegistration {
+                    parent_msg_id,
+                    origin: origin.clone(),
+                    expiry_secs: 0,
+                };
+                dispatch_dlr_receipt(&reg, &synthetic, smpp_registry, config).await;
+            }
+        }
+    }
+}
+
+/// Dispatches a correlated carrier DLR receipt to its registered HTTP or SMPP origin.
+pub async fn dispatch_dlr_receipt(
+    reg: &DlrRegistration,
+    receipt: &DlrReceiptRecord,
+    smpp_registry: &Arc<SmppServerRegistry>,
+    config: &EngineConfig,
+) {
+    match &reg.origin {
+        DlrOrigin::Http {
+            url,
+            method,
+            level,
+            connector,
+        } => {
+            if matches!(level, DlrLevel::SmscOnly) {
+                // Level 1 only wants submit_sm_resp callbacks, not terminal SMSC receipts.
+                return;
+            }
+            let payload = HttpDlrPayload {
+                id: reg.parent_msg_id,
+                id_smsc: receipt.id_smsc.clone(),
+                message_status: receipt.stat.clone(),
+                level: *level,
+                connector: connector.clone(),
+                sub: Some(receipt.sub.clone()),
+                dlvrd: Some(receipt.dlvrd.clone()),
+                submit_date: Some(receipt.submit_date.clone()),
+                done_date: Some(receipt.done_date.clone()),
+                err: Some(receipt.err.clone()),
+                text: Some(receipt.text.clone()),
+            };
+            let url_owned = url.clone();
+            let method_copy = *method;
+            let cfg = config.clone();
+            tokio::spawn(async move {
+                throw_http_dlr(&url_owned, method_copy, &payload, &cfg).await;
+            });
+        }
+        DlrOrigin::Smpps {
+            system_id,
+            source_addr,
+            destination_addr,
+            source_addr_ton,
+            source_addr_npi,
+            dest_addr_ton,
+            dest_addr_npi,
+            registered_delivery,
+            ..
+        } => {
+            // Respect SMPP registered_delivery bits 0..1:
+            // 0x00 = no receipt; 0x01 = success & failure; 0x02 = failure only.
+            let rd_mode = registered_delivery & 0x03;
+            if rd_mode == 0 {
+                return;
+            }
+            if rd_mode == 0x02 && receipt.stat.eq_ignore_ascii_case("DELIVRD") {
+                return;
+            }
+
+            let msg_id_str = reg.parent_msg_id.to_string();
+            let outbound = build_outbound_receipt(OutboundReceiptParams {
+                original_source_addr: source_addr.as_str(),
+                original_source_ton: *source_addr_ton,
+                original_source_npi: *source_addr_npi,
+                original_dest_addr: destination_addr.as_str(),
+                original_dest_ton: *dest_addr_ton,
+                original_dest_npi: *dest_addr_npi,
+                message_id: &msg_id_str,
+                stat: receipt.stat.as_str(),
+                err: receipt.err.as_str(),
+                sub: receipt.sub.as_str(),
+                dlvrd: receipt.dlvrd.as_str(),
+                submit_date: receipt.submit_date.as_str(),
+                done_date: receipt.done_date.as_str(),
+                text: receipt.text.as_str(),
+                mode: config.dlr_pdu_mode,
+            });
+
+            let mut tlvs = vec![
+                Tlv::c_octet_string(
+                    tlv_tag::RECEIPTED_MESSAGE_ID,
+                    outbound.receipted_message_id.as_bytes(),
+                ),
+                Tlv::u8(tlv_tag::MESSAGE_STATE, outbound.message_state),
+            ];
+            if outbound.short_message.is_none() {
+                // In DataSm mode we still deliver over the server's deliver_sm channel with TLVs.
+                tlvs.push(Tlv::u8(tlv_tag::PAYLOAD_TYPE, 0));
+            }
+
+            let pdu = DeliverSm {
+                service_type: CompactString::default(),
+                source_addr_ton: outbound.source_addr_ton,
+                source_addr_npi: outbound.source_addr_npi,
+                source_addr: outbound.source_addr,
+                dest_addr_ton: outbound.dest_addr_ton,
+                dest_addr_npi: outbound.dest_addr_npi,
+                destination_addr: outbound.dest_addr,
+                esm_class: outbound.esm_class,
+                protocol_id: 0,
+                priority_flag: 0,
+                schedule_delivery_time: CompactString::default(),
+                validity_period: CompactString::default(),
+                registered_delivery: 0,
+                replace_if_present_flag: 0,
+                data_coding: 0,
+                sm_default_msg_id: 0,
+                short_message: outbound.short_message.unwrap_or_default(),
+                tlvs,
+            };
+
+            let reg_clone = smpp_registry.clone();
+            let sys_id = system_id.clone();
+            tokio::spawn(async move {
+                match reg_clone
+                    .deliver_to_user(sys_id.as_str(), pdu, Duration::from_secs(30))
+                    .await
+                {
+                    Ok(status) => {
+                        debug!(system_id = %sys_id, ?status, "delivered SMPP receipt to ESME");
+                    }
+                    Err(err) => {
+                        warn!(system_id = %sys_id, error = %err, "failed to deliver SMPP receipt to ESME");
+                    }
+                }
+            });
+        }
+    }
+}

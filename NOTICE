@@ -1,0 +1,10 @@
+smsg-rs
+Copyright (c) 2026 Rozak Buhari
+
+This project is an independent clean-room Rust implementation inspired by and
+client-API compatible with Jasmin SMS Gateway (https://github.com/jookies/jasmin,
+Copyright 2014-2016 Jookies LTD, licensed under the Apache License, Version 2.0).
+
+smsg-rs is NOT affiliated with, sponsored by, or endorsed by Jookies LTD.
+GSM 03.38 character tables are implemented directly from the public 3GPP TS 23.038
+specification.

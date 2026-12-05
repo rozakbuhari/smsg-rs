@@ -1,0 +1,322 @@
+//! High-speed SMSC simulator, pipelined ESME SMPP load generator, HTTP load
+//! generator, and webhook sink for end-to-end testing and benchmarking of `smsg`.
+
+pub mod esme;
+pub mod http_load;
+pub mod smsc;
+pub mod webhook_sink;
+
+pub use esme::{EsmeLoadConfig, EsmeLoadError, EsmeLoadReport, run_esme_load};
+pub use http_load::{HttpLoadConfig, HttpLoadError, HttpLoadReport, run_http_load};
+pub use smsc::{
+    DlrIdMode, SmscSimConfig, SmscSimError, SmscSimulator, SmscStats, SmscStatsSnapshot,
+};
+pub use webhook_sink::{SinkStats, WebhookSink};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    use axum::http::StatusCode;
+    use bytes::{Bytes, BytesMut};
+    use compact_str::CompactString;
+    use smallvec::smallvec;
+    use smsg_smpp::{
+        BindRequest, CommandId, CommandStatus, Pdu, PduBody, PduHeader, SmppCodec, SubmitSm, Tlv,
+        tlv_tag,
+    };
+    use smsg_sms::parse_dlr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio_util::codec::{Decoder, Encoder};
+
+    #[tokio::test]
+    async fn smsc_esme_loopback_roundtrip_with_dlrs() {
+        let smsc = SmscSimulator::start(SmscSimConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            dlr_enabled: true,
+            ..Default::default()
+        })
+        .await
+        .expect("start smsc");
+
+        let report = run_esme_load(EsmeLoadConfig {
+            target: smsc.local_addr(),
+            system_id: "loadgen".to_owned(),
+            password: "secret".to_owned(),
+            binds: 2,
+            window: 64,
+            rate: 0,
+            duration: Duration::from_millis(200),
+            request_dlr: true,
+            source_addr: "TEST".to_owned(),
+            dest_addr: "62811111111".to_owned(),
+            message: "ping".to_owned(),
+        })
+        .await
+        .expect("run esme load");
+
+        let sim_stats = smsc.stats().snapshot();
+        assert_eq!(sim_stats.binds, 2);
+        assert!(
+            report.total_sent > 100,
+            "expected high loopback throughput, got {}",
+            report.total_sent
+        );
+        assert_eq!(report.total_ok, report.total_sent);
+        assert_eq!(report.total_err, 0);
+        assert!(report.dlrs_received > 0, "expected DLRs to be received");
+        assert!(report.throughput_mps > 0.0);
+        assert!(report.p99_ms >= report.p95_ms);
+        assert!(report.p95_ms >= report.p50_ms);
+        assert_eq!(sim_stats.submits_ok, report.total_ok);
+        assert!(sim_stats.dlrs_sent >= report.dlrs_received);
+
+        smsc.shutdown();
+    }
+
+    #[tokio::test]
+    async fn smsc_dlr_before_resp_and_id_modes_and_mo_injection() {
+        let smsc = SmscSimulator::start(SmscSimConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            dlr_enabled: true,
+            dlr_before_resp_prob: 1.0,
+            dlr_id_mode: DlrIdMode::RespHexDlrDec,
+            ..Default::default()
+        })
+        .await
+        .expect("start smsc");
+
+        let mut stream = TcpStream::connect(smsc.local_addr())
+            .await
+            .expect("connect");
+        let mut codec = SmppCodec::default();
+        let mut out = BytesMut::new();
+        let mut inp = BytesMut::with_capacity(4096);
+
+        // Bind transceiver
+        codec
+            .encode(
+                &Pdu {
+                    header: PduHeader::new(CommandId::BindTransceiver, CommandStatus::EsmeRok, 1),
+                    body: PduBody::BindRequest(BindRequest {
+                        system_id: CompactString::const_new("esme"),
+                        ..Default::default()
+                    }),
+                },
+                &mut out,
+            )
+            .unwrap();
+        stream.write_all(&out).await.unwrap();
+        out.clear();
+
+        let bind_resp = read_next_pdu(&mut stream, &mut codec, &mut inp).await;
+        assert_eq!(bind_resp.header.command_id, CommandId::BindTransceiverResp);
+
+        // Submit SM requesting DLR
+        codec
+            .encode(
+                &Pdu {
+                    header: PduHeader::new(CommandId::SubmitSm, CommandStatus::EsmeRok, 2),
+                    body: PduBody::SubmitSm(Box::new(SubmitSm {
+                        source_addr: CompactString::const_new("SENDER"),
+                        destination_addr: CompactString::const_new("628999"),
+                        registered_delivery: 1,
+                        short_message: Bytes::from_static(b"hello"),
+                        ..Default::default()
+                    })),
+                },
+                &mut out,
+            )
+            .unwrap();
+        stream.write_all(&out).await.unwrap();
+        out.clear();
+
+        // With dlr_before_resp_prob = 1.0, DeliverSm MUST arrive before SubmitSmResp!
+        let first = read_next_pdu(&mut stream, &mut codec, &mut inp).await;
+        let second = read_next_pdu(&mut stream, &mut codec, &mut inp).await;
+        assert_eq!(first.header.command_id, CommandId::DeliverSm);
+        assert_eq!(second.header.command_id, CommandId::SubmitSmResp);
+
+        let PduBody::DeliverSm(deliver) = first.body else {
+            panic!("expected DeliverSm");
+        };
+        let PduBody::SubmitSmResp(resp) = second.body else {
+            panic!("expected SubmitSmResp");
+        };
+        let parsed = parse_dlr(&deliver.short_message, None, None, None).expect("parse DLR");
+        let resp_num = u64::from_str_radix(&resp.message_id, 16).expect("resp hex");
+        let dlr_num: u64 = parsed.id.parse().expect("dlr dec");
+        assert_eq!(resp_num, dlr_num);
+
+        // Inject out-of-order 2-part MO (part 2 before part 1)
+        let sent = smsc
+            .send_mo(
+                "628999",
+                "1234",
+                vec![
+                    (
+                        Bytes::from_static(b"world"),
+                        0x00,
+                        smallvec![
+                            Tlv::u16(tlv_tag::SAR_MSG_REF_NUM, 7),
+                            Tlv::u8(tlv_tag::SAR_TOTAL_SEGMENTS, 2),
+                            Tlv::u8(tlv_tag::SAR_SEGMENT_SEQNUM, 2),
+                        ],
+                    ),
+                    (
+                        Bytes::from_static(b"hello "),
+                        0x00,
+                        smallvec![
+                            Tlv::u16(tlv_tag::SAR_MSG_REF_NUM, 7),
+                            Tlv::u8(tlv_tag::SAR_TOTAL_SEGMENTS, 2),
+                            Tlv::u8(tlv_tag::SAR_SEGMENT_SEQNUM, 1),
+                        ],
+                    ),
+                ],
+            )
+            .await
+            .expect("send_mo");
+        assert_eq!(sent, 2);
+
+        let mo1 = read_next_pdu(&mut stream, &mut codec, &mut inp).await;
+        let mo2 = read_next_pdu(&mut stream, &mut codec, &mut inp).await;
+        let PduBody::DeliverSm(m1) = mo1.body else {
+            panic!("expected DeliverSm");
+        };
+        let PduBody::DeliverSm(m2) = mo2.body else {
+            panic!("expected DeliverSm");
+        };
+        assert_eq!(m1.short_message.as_ref(), b"world");
+        assert_eq!(m2.short_message.as_ref(), b"hello ");
+        assert_eq!(smsc.stats().snapshot().mos_sent, 2);
+
+        smsc.shutdown();
+    }
+
+    #[tokio::test]
+    async fn webhook_sink_tracks_duplicates_mo_and_custom_status() {
+        let sink = WebhookSink::start(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("start webhook sink");
+        let base = sink.base_url();
+        let client = reqwest::Client::new();
+
+        // First DLR via GET /dlr
+        let r1 = client
+            .get(format!("{base}/dlr?id=msg-1&message_status=DELIVRD"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(r1.text().await.unwrap(), "ACK/Jasmin");
+
+        // Duplicate DLR via POST /callback
+        let r2 = client
+            .post(format!("{base}/callback"))
+            .body("id=msg-1&message_status=DELIVRD")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(r2.text().await.unwrap(), "ACK/Jasmin");
+
+        // Second distinct DLR via POST /dlr JSON
+        let r3 = client
+            .post(format!("{base}/dlr"))
+            .json(&serde_json::json!({ "id": "msg-2", "stat": "UNDELIV" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+
+        // MO via POST /mo
+        let r4 = client
+            .post(format!("{base}/mo"))
+            .body("from=628111&to=1234&content=HI")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+
+        let stats = sink.stats();
+        assert_eq!(stats.total_dlr, 3);
+        assert_eq!(stats.unique_dlr_keys, 2);
+        assert_eq!(stats.duplicate_dlr, 1);
+        assert_eq!(stats.total_mo, 1);
+        assert_eq!(stats.mo_payloads, vec!["from=628111&to=1234&content=HI"]);
+
+        // Switch to 503 for retry testing
+        sink.set_response_status(StatusCode::SERVICE_UNAVAILABLE);
+        let r5 = client
+            .get(format!("{base}/dlr?id=msg-3&message_status=DELIVRD"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r5.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Reset back to 200 and run a short HTTP load test against /callback
+        sink.set_response_status(StatusCode::OK);
+        let http_report = run_http_load(HttpLoadConfig {
+            url: format!("{base}/callback?id=bench&stat=DELIVRD"),
+            concurrency: 4,
+            duration: Duration::from_millis(150),
+        })
+        .await
+        .expect("run http load");
+        assert!(http_report.total_ok > 50);
+        assert_eq!(http_report.total_err, 0);
+        assert!(http_report.rps > 0.0);
+
+        sink.shutdown();
+    }
+
+    #[tokio::test]
+    async fn smsc_enforces_max_submits_and_error_injection() {
+        let smsc = SmscSimulator::start(SmscSimConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            dlr_enabled: false,
+            max_submits: Some(10),
+            ..Default::default()
+        })
+        .await
+        .expect("start smsc");
+
+        let report = run_esme_load(EsmeLoadConfig {
+            target: smsc.local_addr(),
+            binds: 1,
+            window: 16,
+            rate: 0,
+            duration: Duration::from_millis(80),
+            request_dlr: false,
+            ..Default::default()
+        })
+        .await
+        .expect("run esme load");
+
+        assert_eq!(report.total_ok, 10);
+        assert!(
+            report.total_err > 0,
+            "expected throttled errors past max_submits"
+        );
+        assert_eq!(smsc.stats().snapshot().submits_ok, 10);
+
+        smsc.shutdown();
+    }
+
+    async fn read_next_pdu(
+        stream: &mut TcpStream,
+        codec: &mut SmppCodec,
+        buf: &mut BytesMut,
+    ) -> Pdu {
+        loop {
+            if let Some(pdu) = codec.decode(buf).expect("decode") {
+                return pdu;
+            }
+            let n = stream.read_buf(buf).await.expect("read");
+            assert!(n > 0, "unexpected EOF");
+        }
+    }
+}

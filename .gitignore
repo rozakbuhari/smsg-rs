@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.pdb
+*.db
+*.db-shm
+*.db-wal
+/fuzz/artifacts
+/fuzz/corpus
+/crates/*/fuzz/artifacts
+/crates/*/fuzz/corpus
+/data
+/.env

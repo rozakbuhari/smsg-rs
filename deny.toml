@@ -1,0 +1,39 @@
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[advisories]
+ignore = [
+    # Unmaintained crate advisories (tracked for Phase 4 cleanup to rustls-pki-types/postcard/jiff)
+    "RUSTSEC-2025-0134", # rustls-pemfile
+    "RUSTSEC-2025-0141", # bincode 1.x
+    "RUSTSEC-2026-0543", # chrono
+    # Local-only / non-panicking key comparator advisories in pinned MSRV 1.90 deps
+    "RUSTSEC-2026-0205", # scc 2.x (requires user Eq/Ord panic; we only use non-panicking String/u64 keys)
+    "RUSTSEC-2026-0459", # sqlx 0.8 bundled sqlite (only affects opening untrusted -wal files; local private data_dir)
+]
+
+[licenses]
+allow = [
+    "0BSD",
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "Unlicense",
+    "CC0-1.0",
+    "BSL-1.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

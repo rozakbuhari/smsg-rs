@@ -1,0 +1,242 @@
+use crate::config::EngineConfig;
+use crate::security::{build_ssrf_safe_client, validate_webhook_url};
+use compact_str::CompactString;
+use smsg_core::{Cid, CustomTlv, DlrLevel, HttpMethod};
+use smsg_sms::decode_text;
+use std::time::Duration;
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+pub const DLR_THROWER_USER_AGENT: &str = "Jasmin gateway/1.0 DLRThrower";
+pub const MO_THROWER_USER_AGENT: &str = "Jasmin gateway/1.0 deliverSmThrower";
+pub const JASMIN_ACK_BODY: &str = "ACK/Jasmin";
+
+/// Payload for an HTTP DLR callback (Levels 1, 2, or 3).
+#[derive(Debug, Clone)]
+pub struct HttpDlrPayload {
+    pub id: Uuid,
+    pub id_smsc: CompactString,
+    pub message_status: CompactString,
+    pub level: DlrLevel,
+    /// Origin connector ID (fixed across all DLR levels 1, 2, 3).
+    pub connector: Cid,
+    pub sub: Option<CompactString>,
+    pub dlvrd: Option<CompactString>,
+    pub submit_date: Option<CompactString>,
+    pub done_date: Option<CompactString>,
+    pub err: Option<CompactString>,
+    pub text: Option<CompactString>,
+}
+
+/// Payload for an HTTP MO (`deliverSmThrower`) callback.
+#[derive(Debug, Clone)]
+pub struct HttpMoPayload {
+    pub id: Uuid,
+    pub from: CompactString,
+    pub to: CompactString,
+    pub origin_connector: Cid,
+    pub raw_content: Vec<u8>,
+    pub priority: u8,
+    pub coding: u8,
+    pub validity: Option<CompactString>,
+    pub custom_tlvs: Vec<CustomTlv>,
+}
+
+/// Dispatches an HTTP DLR webhook (GET or POST) enforcing SSRF validation,
+/// `User-Agent: Jasmin gateway/1.0 DLRThrower`, HTTP `< 400` + trimmed body `== "ACK/Jasmin"`,
+/// non-retry on `404`, and bounded retries.
+pub async fn throw_http_dlr(
+    url: &str,
+    method: HttpMethod,
+    payload: &HttpDlrPayload,
+    config: &EngineConfig,
+) -> bool {
+    let timeout = Duration::from_secs(config.dlr_http_timeout_secs.max(1));
+    let client = build_ssrf_safe_client(
+        config.allow_private_webhooks,
+        &config.allowed_webhook_cidrs,
+        timeout,
+    );
+
+    let level_str = match payload.level {
+        DlrLevel::SmscOnly => "1",
+        DlrLevel::TerminalOnly => "2",
+        DlrLevel::All => "3",
+    };
+
+    let mut params: Vec<(&str, String)> = vec![
+        ("id", payload.id.to_string()),
+        ("id_smsc", payload.id_smsc.to_string()),
+        ("message_status", payload.message_status.to_string()),
+        ("level", level_str.to_owned()),
+        ("connector", payload.connector.as_str().to_owned()),
+    ];
+    if let Some(ref sub) = payload.sub {
+        params.push(("sub", sub.to_string()));
+    }
+    if let Some(ref dlvrd) = payload.dlvrd {
+        params.push(("dlvrd", dlvrd.to_string()));
+    }
+    if let Some(ref subdate) = payload.submit_date {
+        params.push(("subdate", subdate.to_string()));
+    }
+    if let Some(ref donedate) = payload.done_date {
+        params.push(("donedate", donedate.to_string()));
+    }
+    if let Some(ref err) = payload.err {
+        params.push(("err", err.to_string()));
+    }
+    if let Some(ref text) = payload.text {
+        params.push(("text", text.to_string()));
+    }
+
+    throw_with_retries(
+        &client,
+        url,
+        method,
+        DLR_THROWER_USER_AGENT,
+        &params,
+        config.allow_private_webhooks,
+        &config.allowed_webhook_cidrs,
+        config.dlr_max_retries,
+        Duration::from_secs(config.dlr_retry_delay_secs),
+    )
+    .await
+}
+
+/// Dispatches an HTTP MO webhook (`deliverSmThrower`, GET or POST) with exact Jasmin
+/// parameter names (`id`, `from`, `to`, `origin-connector`, `content`, `binary`, `priority`,
+/// `coding`, `validity`, `custom_tlvs`), SSRF validation, `ACK/Jasmin` check, `404` non-retry,
+/// and bounded retries.
+pub async fn throw_http_mo(
+    url: &str,
+    method: HttpMethod,
+    payload: &HttpMoPayload,
+    config: &EngineConfig,
+) -> bool {
+    let timeout = Duration::from_secs(config.mo_http_timeout_secs.max(1));
+    let client = build_ssrf_safe_client(
+        config.allow_private_webhooks,
+        &config.allowed_webhook_cidrs,
+        timeout,
+    );
+
+    let decoded_content = decode_text(&payload.raw_content, payload.coding);
+    let binary_hex = hex::encode(&payload.raw_content);
+
+    let mut params: Vec<(&str, String)> = vec![
+        ("id", payload.id.to_string()),
+        ("from", payload.from.to_string()),
+        ("to", payload.to.to_string()),
+        (
+            "origin-connector",
+            payload.origin_connector.as_str().to_owned(),
+        ),
+        ("content", decoded_content),
+        ("binary", binary_hex),
+        ("priority", payload.priority.to_string()),
+        ("coding", payload.coding.to_string()),
+        (
+            "validity",
+            payload
+                .validity
+                .as_ref()
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        ),
+    ];
+
+    if !payload.custom_tlvs.is_empty()
+        && let Ok(json) = serde_json::to_string(&payload.custom_tlvs)
+    {
+        params.push(("custom_tlvs", json));
+    }
+
+    throw_with_retries(
+        &client,
+        url,
+        method,
+        MO_THROWER_USER_AGENT,
+        &params,
+        config.allow_private_webhooks,
+        &config.allowed_webhook_cidrs,
+        config.mo_max_retries,
+        Duration::from_secs(config.mo_retry_delay_secs),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn throw_with_retries(
+    client: &reqwest::Client,
+    raw_url: &str,
+    method: HttpMethod,
+    user_agent: &str,
+    params: &[(&str, String)],
+    allow_private: bool,
+    allowed_cidrs: &[ipnet::IpNet],
+    max_retries: u32,
+    retry_delay: Duration,
+) -> bool {
+    let total_attempts = max_retries.saturating_add(1);
+
+    for attempt in 1..=total_attempts {
+        let validated_url = match validate_webhook_url(raw_url, allow_private, allowed_cidrs).await
+        {
+            Ok(u) => u,
+            Err(err) => {
+                warn!(url = %raw_url, error = %err, "webhook callback blocked by SSRF/URL validation");
+                return false;
+            }
+        };
+
+        let req = match method {
+            HttpMethod::Get => client
+                .get(validated_url)
+                .header(reqwest::header::USER_AGENT, user_agent)
+                .query(params),
+            HttpMethod::Post => client
+                .post(validated_url)
+                .header(reqwest::header::USER_AGENT, user_agent)
+                .form(params),
+        };
+
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    warn!(url = %raw_url, "webhook returned 404 Not Found; not retrying");
+                    return false;
+                }
+                let body = resp.text().await.unwrap_or_default();
+                if status.as_u16() < 400 && body.trim() == JASMIN_ACK_BODY {
+                    debug!(url = %raw_url, attempt, "webhook acknowledged with ACK/Jasmin");
+                    return true;
+                }
+                warn!(
+                    url = %raw_url,
+                    attempt,
+                    total_attempts,
+                    %status,
+                    body = %body.trim(),
+                    "webhook did not return <400 with ACK/Jasmin"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    url = %raw_url,
+                    attempt,
+                    total_attempts,
+                    error = %err,
+                    "webhook HTTP request failed"
+                );
+            }
+        }
+
+        if attempt < total_attempts && !retry_delay.is_zero() {
+            tokio::time::sleep(retry_delay).await;
+        }
+    }
+
+    false
+}

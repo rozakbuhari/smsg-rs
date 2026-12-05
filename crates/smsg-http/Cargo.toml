@@ -1,0 +1,37 @@
+[package]
+name = "smsg-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+compact_str.workspace = true
+hex.workspace = true
+http.workspace = true
+metrics.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smsg-core.workspace = true
+smsg-engine.workspace = true
+smsg-router.workspace = true
+smsg-smpp.workspace = true
+smsg-sms.workspace = true
+smsg-store.workspace = true
+socket2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio-util.workspace = true

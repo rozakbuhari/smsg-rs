@@ -1,0 +1,34 @@
+[package]
+name = "smsg-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bincode.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+compact_str.workspace = true
+fjall.workspace = true
+futures-core.workspace = true
+moka.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+smsg-core.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "store_bench"
+harness = false

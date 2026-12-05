@@ -1,0 +1,71 @@
+# smsg — High-Performance Rust SMS Gateway Example Configuration
+mode = "standalone"
+data_dir = "/var/lib/smsg"
+
+[http]
+legacy_bind = "0.0.0.0:1401"
+rest_bind = "0.0.0.0:1402"
+
+[smpp_server]
+bind = "0.0.0.0:2775"
+# tls_bind = "0.0.0.0:2776"
+# cert_path = "/etc/smsg/tls/server.crt"
+# key_path = "/etc/smsg/tls/server.key"
+system_id = "smsg"
+bind_timeout_secs = 30
+enquire_link_interval_secs = 30
+inactivity_timeout_secs = 300
+response_timeout_secs = 60
+pdu_read_timeout_secs = 10
+max_unauthenticated_conns = 256
+
+[admin]
+bind = "127.0.0.1:8991"
+# Set token here or via SMSG_ADMIN_TOKEN environment variable.
+token = "change-me-to-a-strong-random-token"
+insecure_dev_admin = false
+
+[security]
+allow_private_webhooks = false
+allowed_webhook_cidrs = []
+
+[compat]
+jasmin_rest_quirks = true
+long_content_max_parts = 5
+long_content_split = "sar"
+dlr_pdu_mode = "deliver_sm"
+smpp_receipt_on_success_submit_sm_resp = false
+billing_http = true
+billing_smpps = true
+
+[logging]
+level = "info"
+json = false
+log_privacy = true
+
+# Optional declarative bootstrap entities (applied idempotently on startup)
+# [[bootstrap.groups]]
+# gid = "default"
+# enabled = true
+#
+# [[bootstrap.users]]
+# uid = "u1"
+# gid = "default"
+# username = "demo"
+# password = "change-me"
+#
+# [[bootstrap.smpp_connectors]]
+# cid = "carrier_a"
+# host = "127.0.0.1"
+# port = 2776
+# binds = 2
+# max_window = 256
+# username = "smppclient"
+# password = "password"
+# submit_throughput = 0.0
+#
+# [[bootstrap.mt_routes]]
+# order = 0
+# kind = "default"
+# cid = "carrier_a"
+# rate = 0.01

@@ -1,0 +1,665 @@
+//! HTTP/REST/v2/Admin/Metrics surfaces for `smsg`.
+//!
+//! - [`legacy_router`]: Jasmin Legacy HTTP API (`:1401`) — `/`, `/ping`, `/metrics`,
+//!   `/balance`, `/rate`, `/send`.
+//! - [`rest_router`]: Jasmin REST API + modern v2 JSON API (`:1402`) — `/ping`,
+//!   `/secure/balance`, `/secure/rate`, `/secure/send`, `/secure/sendbatch`,
+//!   `/v2/messages`, `/v2/messages:batch`.
+//! - [`admin_router`]: Admin REST API (`127.0.0.1:8991`) — constant-time Bearer auth +
+//!   full CRUD for groups, users, quotas, connectors, filters, routes, interceptors, stats.
+
+pub mod admin;
+pub mod legacy;
+pub mod rest;
+pub mod v2;
+
+use axum::Router;
+use smsg_engine::GatewayEngine;
+use socket2::{Domain, Protocol, Socket, Type};
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+
+/// Builds the Jasmin Legacy HTTP API router (`:1401`).
+pub fn legacy_router(engine: Arc<GatewayEngine>) -> Router {
+    legacy::router(engine)
+}
+
+/// Builds the combined Jasmin REST + modern v2 JSON API router (`:1402`).
+pub fn rest_router(engine: Arc<GatewayEngine>) -> Router {
+    rest::router(engine.clone()).merge(v2::router(engine))
+}
+
+/// Builds the Admin REST API router (`127.0.0.1:8991`).
+pub fn admin_router(
+    engine: Arc<GatewayEngine>,
+    admin_token: Option<String>,
+    insecure_dev_admin: bool,
+) -> Router {
+    admin::router(engine, admin_token, insecure_dev_admin)
+}
+
+/// Binds a `socket2` TCP listener with `SO_REUSEADDR`, `SO_REUSEPORT` (Unix), and `TCP_NODELAY`.
+pub fn bind_reuseport_listener(addr: SocketAddr) -> io::Result<TcpListener> {
+    let domain = match addr {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
+    };
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
+    socket.set_reuse_port(true)?;
+    let _ = socket.set_nodelay(true);
+    if addr.is_ipv6() {
+        let _ = socket.set_only_v6(false);
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(4096)?;
+    let std_listener: std::net::TcpListener = socket.into();
+    TcpListener::from_std(std_listener)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Method, Request, StatusCode, header};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use smsg_core::{Cid, Gid, Group, Money, PasswordHash, SmppClientConfig, Uid, User};
+    use smsg_engine::EngineConfig;
+    use smsg_router::{MtRoute, MtRouteKind};
+    use smsg_store::{ConfigStore, Ledger, MtRouteRecord, QuotaOp};
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+
+    async fn spawn_mock_smsc() -> (u16, tokio::task::JoinHandle<()>) {
+        use bytes::BytesMut;
+        use smsg_smpp::{
+            BindResp, CommandId, CommandStatus, Pdu, PduBody, PduHeader, SmppCodec, SubmitSmResp,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_util::codec::{Decoder, Encoder};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut codec = SmppCodec::default();
+                    let mut inp = BytesMut::with_capacity(4096);
+                    let mut out = BytesMut::with_capacity(4096);
+                    let mut seq = 1u64;
+                    loop {
+                        match stream.read_buf(&mut inp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        while let Ok(Some(pdu)) = codec.decode(&mut inp) {
+                            let resp = match pdu.header.command_id {
+                                CommandId::BindTransceiver => Some(Pdu {
+                                    header: PduHeader::new(
+                                        CommandId::BindTransceiverResp,
+                                        CommandStatus::EsmeRok,
+                                        pdu.header.sequence_number,
+                                    ),
+                                    body: PduBody::BindResp(BindResp {
+                                        system_id: "mock".into(),
+                                        tlvs: Default::default(),
+                                    }),
+                                }),
+                                CommandId::SubmitSm => {
+                                    let id = format!("{seq:x}");
+                                    seq += 1;
+                                    Some(Pdu {
+                                        header: PduHeader::new(
+                                            CommandId::SubmitSmResp,
+                                            CommandStatus::EsmeRok,
+                                            pdu.header.sequence_number,
+                                        ),
+                                        body: PduBody::SubmitSmResp(SubmitSmResp {
+                                            message_id: id.into(),
+                                            tlvs: Default::default(),
+                                        }),
+                                    })
+                                }
+                                CommandId::Unbind => Some(Pdu {
+                                    header: PduHeader::new(
+                                        CommandId::UnbindResp,
+                                        CommandStatus::EsmeRok,
+                                        pdu.header.sequence_number,
+                                    ),
+                                    body: PduBody::Empty,
+                                }),
+                                _ => None,
+                            };
+                            if let Some(r) = resp {
+                                codec.encode(&r, &mut out).unwrap();
+                                let _ = stream.write_all(&out).await;
+                                out.clear();
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    async fn setup_engine(
+        quirks: bool,
+        with_smsc: bool,
+    ) -> (
+        TempDir,
+        Arc<GatewayEngine>,
+        Option<tokio::task::JoinHandle<()>>,
+    ) {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = EngineConfig {
+            jasmin_rest_quirks: quirks,
+            allow_private_webhooks: true,
+            ..Default::default()
+        };
+        let engine = GatewayEngine::open(dir.path(), cfg)
+            .await
+            .expect("open engine");
+
+        let gid = Gid::new("g1").unwrap();
+        engine
+            .config_store
+            .upsert_group(&Group::new(gid.clone()))
+            .await
+            .unwrap();
+
+        let mut user = User::new(
+            Uid::new("u1").unwrap(),
+            gid,
+            "alice",
+            PasswordHash::from_legacy_md5_plain("secret"),
+        );
+        user.mt.quotas.balance = Some(Money::from_f64_rounded(10.0));
+        user.mt.quotas.submit_sm_count = Some(100);
+        engine.config_store.upsert_user(&user).await.unwrap();
+
+        let (port, smsc_handle) = if with_smsc {
+            let (p, h) = spawn_mock_smsc().await;
+            (p, Some(h))
+        } else {
+            (19999, None)
+        };
+
+        let cid = Cid::new("smsc1").unwrap();
+        let mut conn = SmppClientConfig::new(cid.clone(), "127.0.0.1", port);
+        conn.enabled = with_smsc;
+        engine
+            .config_store
+            .upsert_smpp_connector(&conn)
+            .await
+            .unwrap();
+
+        let route = MtRoute {
+            order: 0,
+            filters: vec![],
+            kind: MtRouteKind::Default(cid.clone()),
+            rate: Money::from_f64_rounded(0.05),
+        };
+        engine
+            .config_store
+            .upsert_mt_route(&MtRouteRecord {
+                order: 0,
+                kind: "mt_route".into(),
+                payload_json: serde_json::to_string(&route).unwrap(),
+            })
+            .await
+            .unwrap();
+
+        engine.reload_snapshot().await.unwrap();
+        if with_smsc {
+            for _ in 0..50 {
+                if engine.connectors.is_bound(&cid) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(engine.connectors.is_bound(&cid), "mock SMSC should bind");
+        }
+        (dir, engine, smsc_handle)
+    }
+
+    async fn body_str(resp: axum::response::Response) -> String {
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn legacy_root_ping_and_metrics() {
+        let (_dir, engine, _h) = setup_engine(true, false).await;
+        let app = legacy_router(engine.clone());
+
+        let r = app
+            .clone()
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(body_str(r).await, env!("CARGO_PKG_VERSION"));
+
+        let r = app
+            .clone()
+            .oneshot(Request::get("/ping").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(body_str(r).await, "Jasmin/PONG");
+
+        let r = app
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let text = body_str(r).await;
+        // Verify representative counters from all 3 Jasmin families + smsg_*
+        for metric in [
+            "httpapi_request_count",
+            "httpapi_send_count",
+            "httpapi_balance_count",
+            "httpapi_rate_count",
+            "smppsapi_bound_connections_count",
+            "smppsapi_submit_sm_count",
+            "smppc_submit_sm_count",
+            "smppc_bound_count",
+            "smsg_wal_pending_messages",
+            "smsg_snapshot_version",
+        ] {
+            assert!(text.contains(metric), "missing metric {metric}");
+        }
+        assert!(text.contains("cid=\"smsc1\""));
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_balance_and_rate_and_method_restrictions() {
+        let (_dir, engine, _h) = setup_engine(true, false).await;
+        let app = legacy_router(engine.clone());
+
+        // POST /balance -> 405
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/balance?username=alice&password=secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        // Unknown param -> 400
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/balance?username=alice&password=secret&bogus=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+        // Valid GET /balance -> 200 JSON
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/balance?username=alice&password=secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(v["balance"], 10.0);
+        assert_eq!(v["sms_count"], 100);
+
+        // POST /rate -> 405
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/rate?username=alice&password=secret&to=628111")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        // Valid GET /rate -> 200 JSON
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/rate?username=alice&password=secret&to=628111&content=hello+world")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(v["unit_rate"], 0.05);
+        assert_eq!(v["submit_sm_count"], 1);
+
+        // Both content & hex-content -> 400
+        let r = app
+            .oneshot(
+                Request::get(
+                    "/rate?username=alice&password=secret&to=628111&content=hi&hex-content=6869",
+                )
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_send_validation_and_unknown_params() {
+        let (_dir, engine, smsc_h) = setup_engine(true, true).await;
+        let app = legacy_router(engine.clone());
+
+        // Unknown param -> 400 text/plain Error "..."
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/send?username=alice&password=secret&to=628111&content=hi&nope=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(body_str(r).await.starts_with("Error \""));
+
+        // Valid GET /send reaches route resolution and succeeds (Default route returns cid even if unbound).
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/send?username=alice&password=secret&to=628111&content=hello+world")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let txt = body_str(r).await;
+        assert!(txt.starts_with("Success \""), "got {txt}");
+
+        // Valid POST /send JSON with custom_tlvs
+        let r = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/send")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "username": "alice",
+                            "password": "secret",
+                            "to": "628111",
+                            "content": "hello",
+                            "custom_tlvs": { "0x1401:OctetString": "abc" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let txt = body_str(r).await;
+        assert!(txt.starts_with("Success \""), "got {txt}");
+
+        engine.shutdown().await;
+        if let Some(h) = smsc_h {
+            h.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn rest_and_v2_auth_accept_quirks_and_send() {
+        let (_dir, engine, smsc_h) = setup_engine(true, true).await;
+        let app = rest_router(engine.clone());
+        let basic = format!("Basic {}", BASE64_STANDARD.encode("alice:secret"));
+
+        // Accept: text/xml -> 415
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ping")
+                    .header(header::ACCEPT, "text/xml")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // Missing Basic auth -> 401
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/secure/balance")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+        // POST /secure/send with jasmin_rest_quirks=true
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/secure/send")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::AUTHORIZATION, &basic)
+                    .body(Body::from(
+                        serde_json::json!({
+                            "to": "628111",
+                            "content": "hello",
+                            "validity_period": "60"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        let data = v["data"].as_str().unwrap();
+        assert!(
+            data.starts_with("Success \""),
+            "expected quirk prefix, got {data}"
+        );
+        assert!(
+            !data.ends_with('"'),
+            "expected Jasmin quirk missing trailing quote, got {data}"
+        );
+
+        // POST /v2/messages -> 202 Accepted { id, parts }
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/messages")
+                    .header(header::AUTHORIZATION, &basic)
+                    .body(Body::from(
+                        serde_json::json!({
+                            "to": "628111",
+                            "content": "hello v2"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        let v: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert!(v["id"].as_str().is_some());
+        assert_eq!(v["parts"], 1);
+
+        // POST /v2/messages:batch -> 202 Accepted
+        let r = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/messages:batch")
+                    .header(header::AUTHORIZATION, &basic)
+                    .body(Body::from(
+                        serde_json::json!([
+                            { "to": "628111", "content": "msg1" },
+                            { "to": "628222", "content": "msg2" }
+                        ])
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        let v: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(v["accepted"], 2);
+        assert_eq!(v["failed"], 0);
+
+        engine.shutdown().await;
+        if let Some(h) = smsc_h {
+            h.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_auth_and_crud_flow() {
+        let (_dir, engine, _h) = setup_engine(false, false).await;
+        let app = admin_router(engine.clone(), Some("super-secret-token".into()), false);
+
+        // No token -> 401
+        let r = app
+            .clone()
+            .oneshot(Request::get("/admin/groups").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong token -> 401
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/groups")
+                    .header(header::AUTHORIZATION, "Bearer wrong-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+        let auth = "Bearer super-secret-token";
+
+        // Create group g2
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/groups")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"gid":"g2"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // Disable group g2
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/groups/g2/disable")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(
+            !engine
+                .snapshots
+                .load_full()
+                .is_group_enabled(&Gid::new("g2").unwrap())
+        );
+
+        // Adjust user u1 quotas via ledger
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/users/u1/quotas")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&QuotaOp::AdjustBalance(Money::from_f64_rounded(
+                            5.0,
+                        )))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let q = engine
+            .ledger
+            .get_quotas(&Uid::new("u1").unwrap())
+            .expect("live quotas");
+        assert_eq!(q.balance, Some(Money::from_f64_rounded(15.0)));
+
+        // GET /admin/stats
+        let r = app
+            .oneshot(
+                Request::get("/admin/stats")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let stats: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert!(stats["http"].is_object());
+        assert!(stats["smpps"].is_object());
+        assert!(stats["smpp_connectors"]["smsc1"].is_object());
+
+        engine.shutdown().await;
+    }
+}

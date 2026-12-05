@@ -1,0 +1,32 @@
+[package]
+name = "smsg-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+argon2.workspace = true
+bitflags.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+compact_str.workspace = true
+governor.workspace = true
+hex.workspace = true
+http.workspace = true
+ipnet.workspace = true
+md-5.workspace = true
+moka.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+regex.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

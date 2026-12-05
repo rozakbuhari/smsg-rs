@@ -1,0 +1,40 @@
+[package]
+name = "smsg-smpp-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+bytes = "1.10"
+compact_str = "0.9"
+libfuzzer-sys = "0.4"
+smsg-core = { path = "../../smsg-core" }
+smsg-smpp = { path = ".." }
+tokio = { version = "1.44", features = ["rt", "io-util", "time", "macros"] }
+tokio-util = { version = "0.7", features = ["codec", "rt"] }
+
+[[bin]]
+name = "decode_pdu"
+path = "fuzz_targets/decode_pdu.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_then_encode_roundtrip"
+path = "fuzz_targets/decode_then_encode_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_smpp_server_session"
+path = "fuzz_targets/fuzz_smpp_server_session.rs"
+test = false
+doc = false
+bench = false

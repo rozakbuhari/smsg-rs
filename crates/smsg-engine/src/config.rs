@@ -1,0 +1,69 @@
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+use smsg_sms::{DlrPduMode, SplitMethod};
+
+/// Core runtime configuration for [`crate::GatewayEngine`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineConfig {
+    /// Charge user balance / SMS count on HTTP `/send` submissions.
+    pub billing_http: bool,
+    /// Charge user balance / SMS count on SMPP Server `submit_sm` / `data_sm`.
+    pub billing_smpps: bool,
+    /// Maximum multipart segments allowed when splitting long HTTP SMS content.
+    pub long_content_max_parts: usize,
+    /// Multipart segmentation strategy (`Sar` or `Udh8`).
+    pub long_content_split: SplitMethod,
+    /// Outbound SMPP PDU mode for ESME delivery receipts (`DeliverSm` or `DataSm`).
+    pub dlr_pdu_mode: DlrPduMode,
+    /// If `true`, emit a synthetic `ACCEPTD` receipt to the ESME on upstream `submit_sm_resp` OK.
+    pub smpp_receipt_on_success_submit_sm_resp: bool,
+    /// HTTP DLR webhook request timeout in seconds.
+    pub dlr_http_timeout_secs: u64,
+    /// Delay between HTTP DLR webhook retries in seconds.
+    pub dlr_retry_delay_secs: u64,
+    /// Maximum retry attempts for HTTP DLR webhooks.
+    pub dlr_max_retries: u32,
+    /// HTTP MO webhook request timeout in seconds.
+    pub mo_http_timeout_secs: u64,
+    /// Delay between HTTP MO webhook retries in seconds.
+    pub mo_retry_delay_secs: u64,
+    /// Maximum retry attempts for HTTP MO webhooks.
+    pub mo_max_retries: u32,
+    /// Retry delay in seconds when an upstream connector is not currently bound/ready.
+    pub submit_not_ready_retry_secs: u64,
+    /// Maximum message age in seconds while waiting for a connector to become ready before dead-lettering.
+    pub submit_not_ready_max_age_secs: u64,
+    /// Allow webhook/interceptor/MO/DLR callbacks to private/loopback/link-local IPs.
+    pub allow_private_webhooks: bool,
+    /// Additional CIDRs explicitly allowed for webhook callbacks when `allow_private_webhooks` is `false`.
+    pub allowed_webhook_cidrs: Vec<IpNet>,
+    /// Redact message content in logs as `** <N> byte content **`.
+    pub log_privacy: bool,
+    /// Preserve Jasmin REST API compatibility quirks.
+    pub jasmin_rest_quirks: bool,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            billing_http: true,
+            billing_smpps: true,
+            long_content_max_parts: 5,
+            long_content_split: SplitMethod::Sar,
+            dlr_pdu_mode: DlrPduMode::DeliverSm,
+            smpp_receipt_on_success_submit_sm_resp: false,
+            dlr_http_timeout_secs: 30,
+            dlr_retry_delay_secs: 30,
+            dlr_max_retries: 3,
+            mo_http_timeout_secs: 30,
+            mo_retry_delay_secs: 30,
+            mo_max_retries: 3,
+            submit_not_ready_retry_secs: 30,
+            submit_not_ready_max_age_secs: 1200,
+            allow_private_webhooks: false,
+            allowed_webhook_cidrs: Vec::new(),
+            log_privacy: true,
+            jasmin_rest_quirks: true,
+        }
+    }
+}

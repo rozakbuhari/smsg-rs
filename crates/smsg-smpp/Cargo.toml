@@ -1,0 +1,44 @@
+[package]
+name = "smsg-smpp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+compact_str.workspace = true
+futures-util.workspace = true
+governor.workspace = true
+hex.workspace = true
+ipnet.workspace = true
+metrics.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+scc.workspace = true
+serde.workspace = true
+slab.workspace = true
+smallvec.workspace = true
+smsg-core.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+rcgen.workspace = true
+rusmpp.workspace = true
+tokio = { workspace = true, features = ["full", "test-util"] }
+
+[[bench]]
+name = "smpp_bench"
+harness = false
