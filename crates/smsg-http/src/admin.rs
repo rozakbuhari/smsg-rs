@@ -1,5 +1,5 @@
 use axum::Router;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{ConnectInfo, Extension, Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
@@ -11,7 +11,7 @@ use smsg_core::{
     Cid, Fid, Gid, Group, HttpConnector, MoConnectorRef, MtCredential, PasswordHash,
     SmppClientConfig, SmppsCredential, Uid, User, validate_username,
 };
-use smsg_engine::GatewayEngine;
+use smsg_engine::{AuditEvent, GatewayEngine};
 use smsg_router::{
     FilterContext, FilterDef, InterceptorRule, MoRoute, MoRouteKind, MtRoute, MtRouteKind,
     select_mo_connector, select_mt_connector,
@@ -103,7 +103,8 @@ pub fn router(
             "/admin/interceptors/mo/{order}",
             delete(delete_mo_interceptor),
         )
-        // Cluster, DLQ & Stats
+        // Audit, Cluster, DLQ & Stats
+        .route("/admin/audit", get(list_audit_events))
         .route("/admin/cluster", get(get_cluster_info))
         .route("/admin/dlq", get(list_dlq).delete(purge_dlq))
         .route("/admin/dlq/{id}/replay", post(replay_dlq))
@@ -114,12 +115,89 @@ pub fn router(
     crate::ui::router().merge(api_router)
 }
 
-async fn bearer_auth_mw(State(state): State<AdminState>, req: Request, next: Next) -> Response {
+#[derive(Clone)]
+struct AuditContext {
+    actor: &'static str,
+    source_ip: Option<String>,
+}
+
+fn extract_source_ip(req: &Request) -> Option<String> {
+    if let Some(xff) = req
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(xff.to_owned());
+    }
+    if let Some(real_ip) = req
+        .headers()
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(real_ip.to_owned());
+    }
+    req.extensions()
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+}
+
+fn record_audit(
+    state: &AdminState,
+    ctx: Option<&AuditContext>,
+    event: &str,
+    resource_type: &str,
+    resource_id: impl Into<String>,
+    outcome: &str,
+    detail: Option<String>,
+) {
+    let actor = ctx.map(|c| c.actor).unwrap_or(if state.insecure_dev_admin {
+        "admin_dev"
+    } else {
+        "admin_bearer"
+    });
+    let source_ip = ctx.and_then(|c| c.source_ip.clone());
+    state.engine.audit.record(AuditEvent {
+        ts: Utc::now(),
+        event: event.to_owned(),
+        actor: actor.to_owned(),
+        source_ip,
+        resource_type: resource_type.to_owned(),
+        resource_id: resource_id.into(),
+        outcome: outcome.to_owned(),
+        detail,
+    });
+}
+
+async fn bearer_auth_mw(State(state): State<AdminState>, mut req: Request, next: Next) -> Response {
+    let source_ip = extract_source_ip(&req);
+
     if state.insecure_dev_admin {
+        req.extensions_mut().insert(AuditContext {
+            actor: "admin_dev",
+            source_ip,
+        });
         return next.run(req).await;
     }
 
     let Some(expected) = state.admin_token.as_deref().filter(|t| !t.is_empty()) else {
+        let ctx = AuditContext {
+            actor: "admin_bearer",
+            source_ip,
+        };
+        record_audit(
+            &state,
+            Some(&ctx),
+            "admin.auth_denied",
+            "admin",
+            req.uri().path(),
+            "denied",
+            Some("admin token not configured".to_owned()),
+        );
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "Admin token not configured" })),
@@ -141,6 +219,24 @@ async fn bearer_auth_mw(State(state): State<AdminState>, req: Request, next: Nex
         provided.is_some_and(|tok| bool::from(tok.as_bytes().ct_eq(expected.as_bytes())));
 
     if !authorized {
+        let ctx = AuditContext {
+            actor: "admin_bearer",
+            source_ip,
+        };
+        let reason = if provided.is_some() {
+            "invalid bearer token"
+        } else {
+            "missing bearer token"
+        };
+        record_audit(
+            &state,
+            Some(&ctx),
+            "admin.auth_denied",
+            "admin",
+            req.uri().path(),
+            "denied",
+            Some(reason.to_owned()),
+        );
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "Unauthorized" })),
@@ -148,6 +244,10 @@ async fn bearer_auth_mw(State(state): State<AdminState>, req: Request, next: Nex
             .into_response();
     }
 
+    req.extensions_mut().insert(AuditContext {
+        actor: "admin_bearer",
+        source_ip,
+    });
     next.run(req).await
 }
 
@@ -179,7 +279,11 @@ async fn list_groups(State(state): State<AdminState>) -> Response {
     }
 }
 
-async fn upsert_group(State(state): State<AdminState>, Json(input): Json<GroupInput>) -> Response {
+async fn upsert_group(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Json(input): Json<GroupInput>,
+) -> Response {
     let gid = match Gid::new(input.gid) {
         Ok(g) => g,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
@@ -189,15 +293,52 @@ async fn upsert_group(State(state): State<AdminState>, Json(input): Json<GroupIn
         enabled: input.enabled,
     };
     if let Err(e) = state.engine.config_store.upsert_group(&group).await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "group.upsert",
+            "group",
+            group.gid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if let Err(e) = state.engine.reload_snapshot().await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "group.upsert",
+            "group",
+            group.gid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    record_audit(
+        &state,
+        audit_ctx.as_deref(),
+        "group.upsert",
+        "group",
+        group.gid.as_str(),
+        "ok",
+        Some(format!("enabled={}", group.enabled)),
+    );
     ok_json(group)
 }
 
-async fn set_group_enabled(state: &AdminState, raw_gid: String, enabled: bool) -> Response {
+async fn set_group_enabled(
+    state: &AdminState,
+    ctx: Option<&AuditContext>,
+    raw_gid: String,
+    enabled: bool,
+) -> Response {
+    let event = if enabled {
+        "group.enable"
+    } else {
+        "group.disable"
+    };
     let gid = match Gid::new(raw_gid) {
         Ok(g) => g,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
@@ -209,23 +350,54 @@ async fn set_group_enabled(state: &AdminState, raw_gid: String, enabled: bool) -
     };
     group.enabled = enabled;
     if let Err(e) = state.engine.config_store.upsert_group(&group).await {
+        record_audit(
+            state,
+            ctx,
+            event,
+            "group",
+            gid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if let Err(e) = state.engine.reload_snapshot().await {
+        record_audit(
+            state,
+            ctx,
+            event,
+            "group",
+            gid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    record_audit(state, ctx, event, "group", gid.as_str(), "ok", None);
     ok_json(group)
 }
 
-async fn enable_group(State(state): State<AdminState>, Path(gid): Path<String>) -> Response {
-    set_group_enabled(&state, gid, true).await
+async fn enable_group(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Path(gid): Path<String>,
+) -> Response {
+    set_group_enabled(&state, audit_ctx.as_deref(), gid, true).await
 }
 
-async fn disable_group(State(state): State<AdminState>, Path(gid): Path<String>) -> Response {
-    set_group_enabled(&state, gid, false).await
+async fn disable_group(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Path(gid): Path<String>,
+) -> Response {
+    set_group_enabled(&state, audit_ctx.as_deref(), gid, false).await
 }
 
-async fn delete_group(State(state): State<AdminState>, Path(raw_gid): Path<String>) -> Response {
+async fn delete_group(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Path(raw_gid): Path<String>,
+) -> Response {
     let gid = match Gid::new(raw_gid) {
         Ok(g) => g,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
@@ -233,8 +405,26 @@ async fn delete_group(State(state): State<AdminState>, Path(raw_gid): Path<Strin
     match state.engine.config_store.delete_group(&gid).await {
         Ok(true) => {
             if let Err(e) = state.engine.reload_snapshot().await {
+                record_audit(
+                    &state,
+                    audit_ctx.as_deref(),
+                    "group.delete",
+                    "group",
+                    gid.as_str(),
+                    "error",
+                    Some(e.to_string()),
+                );
                 return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
             }
+            record_audit(
+                &state,
+                audit_ctx.as_deref(),
+                "group.delete",
+                "group",
+                gid.as_str(),
+                "ok",
+                None,
+            );
             ok_json(serde_json::json!({ "deleted": true, "gid": gid }))
         }
         Ok(false) => err_resp(StatusCode::NOT_FOUND, format!("Group '{gid}' not found")),
@@ -296,7 +486,11 @@ async fn get_user(State(state): State<AdminState>, Path(raw_uid): Path<String>) 
     }
 }
 
-async fn upsert_user(State(state): State<AdminState>, Json(input): Json<UserInput>) -> Response {
+async fn upsert_user(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Json(input): Json<UserInput>,
+) -> Response {
     let uid = match Uid::new(input.uid) {
         Ok(u) => u,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
@@ -348,15 +542,56 @@ async fn upsert_user(State(state): State<AdminState>, Json(input): Json<UserInpu
     };
 
     if let Err(e) = state.engine.config_store.upsert_user(&user).await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "user.upsert",
+            "user",
+            user.uid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if let Err(e) = state.engine.reload_snapshot().await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "user.upsert",
+            "user",
+            user.uid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::BAD_REQUEST, e.to_string());
     }
+    // Never include plaintext password or password hash in audit detail.
+    record_audit(
+        &state,
+        audit_ctx.as_deref(),
+        "user.upsert",
+        "user",
+        user.uid.as_str(),
+        "ok",
+        Some(format!(
+            "gid={} username={} enabled={}",
+            user.gid, user.username, user.enabled
+        )),
+    );
     ok_json(user)
 }
 
-async fn set_user_enabled(state: &AdminState, raw_uid: String, enabled: bool) -> Response {
+async fn set_user_enabled(
+    state: &AdminState,
+    ctx: Option<&AuditContext>,
+    raw_uid: String,
+    enabled: bool,
+) -> Response {
+    let event = if enabled {
+        "user.enable"
+    } else {
+        "user.disable"
+    };
     let uid = match Uid::new(raw_uid) {
         Ok(u) => u,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
@@ -372,32 +607,76 @@ async fn set_user_enabled(state: &AdminState, raw_uid: String, enabled: bool) ->
         state.engine.smpp_registry.unban_user(uid.as_str());
     }
     if let Err(e) = state.engine.config_store.upsert_user(&user).await {
+        record_audit(
+            state,
+            ctx,
+            event,
+            "user",
+            uid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if let Err(e) = state.engine.reload_snapshot().await {
+        record_audit(
+            state,
+            ctx,
+            event,
+            "user",
+            uid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    record_audit(state, ctx, event, "user", uid.as_str(), "ok", None);
     ok_json(user)
 }
 
-async fn enable_user(State(state): State<AdminState>, Path(uid): Path<String>) -> Response {
-    set_user_enabled(&state, uid, true).await
+async fn enable_user(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Path(uid): Path<String>,
+) -> Response {
+    set_user_enabled(&state, audit_ctx.as_deref(), uid, true).await
 }
 
-async fn disable_user(State(state): State<AdminState>, Path(uid): Path<String>) -> Response {
-    set_user_enabled(&state, uid, false).await
+async fn disable_user(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Path(uid): Path<String>,
+) -> Response {
+    set_user_enabled(&state, audit_ctx.as_deref(), uid, false).await
 }
 
-async fn unbind_user(State(state): State<AdminState>, Path(raw_uid): Path<String>) -> Response {
+async fn unbind_user(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Path(raw_uid): Path<String>,
+) -> Response {
     let uid = match Uid::new(raw_uid) {
         Ok(u) => u,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
     };
     let kicked = state.engine.smpp_registry.unbind_user(uid.as_str(), false);
+    record_audit(
+        &state,
+        audit_ctx.as_deref(),
+        "user.unbind",
+        "user",
+        uid.as_str(),
+        "ok",
+        Some(format!("unbound_sessions={kicked}")),
+    );
     ok_json(serde_json::json!({ "uid": uid, "unbound_sessions": kicked }))
 }
 
-async fn ban_user(State(state): State<AdminState>, Path(raw_uid): Path<String>) -> Response {
+async fn ban_user(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Path(raw_uid): Path<String>,
+) -> Response {
     let uid = match Uid::new(raw_uid) {
         Ok(u) => u,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
@@ -409,6 +688,15 @@ async fn ban_user(State(state): State<AdminState>, Path(raw_uid): Path<String>) 
         let _ = state.engine.config_store.upsert_user(&user).await;
         let _ = state.engine.reload_snapshot().await;
     }
+    record_audit(
+        &state,
+        audit_ctx.as_deref(),
+        "user.ban",
+        "user",
+        uid.as_str(),
+        "ok",
+        Some(format!("unbound_sessions={kicked}")),
+    );
     ok_json(serde_json::json!({ "uid": uid, "banned": true, "unbound_sessions": kicked }))
 }
 
@@ -421,6 +709,7 @@ enum QuotaOpsInput {
 
 async fn update_user_quotas(
     State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
     Path(raw_uid): Path<String>,
     Json(input): Json<QuotaOpsInput>,
 ) -> Response {
@@ -443,25 +732,68 @@ async fn update_user_quotas(
         return err_resp(StatusCode::BAD_REQUEST, "at least one quota op is required");
     }
 
+    let ops_len = ops.len();
     let mut updated_quotas = user.mt.quotas.clone();
     for op in ops {
         match state.engine.ledger.apply_quota_change(&uid, op).await {
             Ok(q) => updated_quotas = q,
-            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            Err(e) => {
+                record_audit(
+                    &state,
+                    audit_ctx.as_deref(),
+                    "user.quotas",
+                    "user",
+                    uid.as_str(),
+                    "error",
+                    Some(e.to_string()),
+                );
+                return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
         }
     }
 
     user.mt.quotas = updated_quotas.clone();
     if let Err(e) = state.engine.config_store.upsert_user(&user).await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "user.quotas",
+            "user",
+            uid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if let Err(e) = state.engine.reload_snapshot().await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "user.quotas",
+            "user",
+            uid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    record_audit(
+        &state,
+        audit_ctx.as_deref(),
+        "user.quotas",
+        "user",
+        uid.as_str(),
+        "ok",
+        Some(format!("ops={ops_len}")),
+    );
     ok_json(updated_quotas)
 }
 
-async fn delete_user(State(state): State<AdminState>, Path(raw_uid): Path<String>) -> Response {
+async fn delete_user(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Path(raw_uid): Path<String>,
+) -> Response {
     let uid = match Uid::new(raw_uid) {
         Ok(u) => u,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
@@ -469,8 +801,26 @@ async fn delete_user(State(state): State<AdminState>, Path(raw_uid): Path<String
     match state.engine.config_store.delete_user(&uid).await {
         Ok(true) => {
             if let Err(e) = state.engine.reload_snapshot().await {
+                record_audit(
+                    &state,
+                    audit_ctx.as_deref(),
+                    "user.delete",
+                    "user",
+                    uid.as_str(),
+                    "error",
+                    Some(e.to_string()),
+                );
                 return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
             }
+            record_audit(
+                &state,
+                audit_ctx.as_deref(),
+                "user.delete",
+                "user",
+                uid.as_str(),
+                "ok",
+                None,
+            );
             ok_json(serde_json::json!({ "deleted": true, "uid": uid }))
         }
         Ok(false) => err_resp(StatusCode::NOT_FOUND, format!("User '{uid}' not found")),
@@ -489,25 +839,62 @@ async fn list_smpp_connectors(State(state): State<AdminState>) -> Response {
 
 async fn upsert_smpp_connector(
     State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
     Json(cfg): Json<SmppClientConfig>,
 ) -> Response {
     if let Err(e) = Cid::new(cfg.cid.as_str()) {
         return err_resp(StatusCode::BAD_REQUEST, e.to_string());
     }
     if let Err(e) = state.engine.config_store.upsert_smpp_connector(&cfg).await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "connector.smpp.upsert",
+            "smpp_connector",
+            cfg.cid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if let Err(e) = state.engine.reload_snapshot().await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "connector.smpp.upsert",
+            "smpp_connector",
+            cfg.cid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    record_audit(
+        &state,
+        audit_ctx.as_deref(),
+        "connector.smpp.upsert",
+        "smpp_connector",
+        cfg.cid.as_str(),
+        "ok",
+        Some(format!(
+            "host={}:{} enabled={}",
+            cfg.host, cfg.port, cfg.enabled
+        )),
+    );
     ok_json(cfg)
 }
 
 async fn set_smpp_connector_enabled(
     state: &AdminState,
+    ctx: Option<&AuditContext>,
     raw_cid: String,
     enabled: bool,
 ) -> Response {
+    let event = if enabled {
+        "connector.smpp.start"
+    } else {
+        "connector.smpp.stop"
+    };
     let cid = match Cid::new(raw_cid) {
         Ok(c) => c,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
@@ -524,27 +911,60 @@ async fn set_smpp_connector_enabled(
     };
     cfg.enabled = enabled;
     if let Err(e) = state.engine.config_store.upsert_smpp_connector(&cfg).await {
+        record_audit(
+            state,
+            ctx,
+            event,
+            "smpp_connector",
+            cid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if let Err(e) = state.engine.reload_snapshot().await {
+        record_audit(
+            state,
+            ctx,
+            event,
+            "smpp_connector",
+            cid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    record_audit(
+        state,
+        ctx,
+        event,
+        "smpp_connector",
+        cid.as_str(),
+        "ok",
+        None,
+    );
     ok_json(cfg)
 }
 
 async fn start_smpp_connector(
     State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
     Path(cid): Path<String>,
 ) -> Response {
-    set_smpp_connector_enabled(&state, cid, true).await
+    set_smpp_connector_enabled(&state, audit_ctx.as_deref(), cid, true).await
 }
 
-async fn stop_smpp_connector(State(state): State<AdminState>, Path(cid): Path<String>) -> Response {
-    set_smpp_connector_enabled(&state, cid, false).await
+async fn stop_smpp_connector(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Path(cid): Path<String>,
+) -> Response {
+    set_smpp_connector_enabled(&state, audit_ctx.as_deref(), cid, false).await
 }
 
 async fn delete_smpp_connector(
     State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
     Path(raw_cid): Path<String>,
 ) -> Response {
     let cid = match Cid::new(raw_cid) {
@@ -554,8 +974,26 @@ async fn delete_smpp_connector(
     match state.engine.config_store.delete_smpp_connector(&cid).await {
         Ok(true) => {
             if let Err(e) = state.engine.reload_snapshot().await {
+                record_audit(
+                    &state,
+                    audit_ctx.as_deref(),
+                    "connector.smpp.delete",
+                    "smpp_connector",
+                    cid.as_str(),
+                    "error",
+                    Some(e.to_string()),
+                );
                 return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
             }
+            record_audit(
+                &state,
+                audit_ctx.as_deref(),
+                "connector.smpp.delete",
+                "smpp_connector",
+                cid.as_str(),
+                "ok",
+                None,
+            );
             ok_json(serde_json::json!({ "deleted": true, "cid": cid }))
         }
         Ok(false) => err_resp(
@@ -577,22 +1015,51 @@ async fn list_http_connectors(State(state): State<AdminState>) -> Response {
 
 async fn upsert_http_connector(
     State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
     Json(cfg): Json<HttpConnector>,
 ) -> Response {
     if let Err(e) = Cid::new(cfg.cid.as_str()) {
         return err_resp(StatusCode::BAD_REQUEST, e.to_string());
     }
     if let Err(e) = state.engine.config_store.upsert_http_connector(&cfg).await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "connector.http.upsert",
+            "http_connector",
+            cfg.cid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if let Err(e) = state.engine.reload_snapshot().await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "connector.http.upsert",
+            "http_connector",
+            cfg.cid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    record_audit(
+        &state,
+        audit_ctx.as_deref(),
+        "connector.http.upsert",
+        "http_connector",
+        cfg.cid.as_str(),
+        "ok",
+        Some(format!("method={:?}", cfg.method)),
+    );
     ok_json(cfg)
 }
 
 async fn delete_http_connector(
     State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
     Path(raw_cid): Path<String>,
 ) -> Response {
     let cid = match Cid::new(raw_cid) {
@@ -602,8 +1069,26 @@ async fn delete_http_connector(
     match state.engine.config_store.delete_http_connector(&cid).await {
         Ok(true) => {
             if let Err(e) = state.engine.reload_snapshot().await {
+                record_audit(
+                    &state,
+                    audit_ctx.as_deref(),
+                    "connector.http.delete",
+                    "http_connector",
+                    cid.as_str(),
+                    "error",
+                    Some(e.to_string()),
+                );
                 return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
             }
+            record_audit(
+                &state,
+                audit_ctx.as_deref(),
+                "connector.http.delete",
+                "http_connector",
+                cid.as_str(),
+                "ok",
+                None,
+            );
             ok_json(serde_json::json!({ "deleted": true, "cid": cid }))
         }
         Ok(false) => err_resp(
@@ -631,6 +1116,7 @@ async fn list_filters(State(state): State<AdminState>) -> Response {
 
 async fn upsert_filter(
     State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
     Json(input): Json<FilterInput>,
 ) -> Response {
     let fid = match Fid::new(input.fid) {
@@ -647,15 +1133,46 @@ async fn upsert_filter(
         payload_json,
     };
     if let Err(e) = state.engine.config_store.upsert_filter(&record).await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "filter.upsert",
+            "filter",
+            record.fid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if let Err(e) = state.engine.reload_snapshot().await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "filter.upsert",
+            "filter",
+            record.fid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    record_audit(
+        &state,
+        audit_ctx.as_deref(),
+        "filter.upsert",
+        "filter",
+        record.fid.as_str(),
+        "ok",
+        None,
+    );
     ok_json(record)
 }
 
-async fn delete_filter(State(state): State<AdminState>, Path(raw_fid): Path<String>) -> Response {
+async fn delete_filter(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Path(raw_fid): Path<String>,
+) -> Response {
     let fid = match Fid::new(raw_fid) {
         Ok(f) => f,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
@@ -663,8 +1180,26 @@ async fn delete_filter(State(state): State<AdminState>, Path(raw_fid): Path<Stri
     match state.engine.config_store.delete_filter(&fid).await {
         Ok(true) => {
             if let Err(e) = state.engine.reload_snapshot().await {
+                record_audit(
+                    &state,
+                    audit_ctx.as_deref(),
+                    "filter.delete",
+                    "filter",
+                    fid.as_str(),
+                    "error",
+                    Some(e.to_string()),
+                );
                 return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
             }
+            record_audit(
+                &state,
+                audit_ctx.as_deref(),
+                "filter.delete",
+                "filter",
+                fid.as_str(),
+                "ok",
+                None,
+            );
             ok_json(serde_json::json!({ "deleted": true, "fid": fid }))
         }
         Ok(false) => err_resp(StatusCode::NOT_FOUND, format!("Filter '{fid}' not found")),
@@ -687,7 +1222,11 @@ async fn list_mt_routes(State(state): State<AdminState>) -> Response {
     }
 }
 
-async fn upsert_mt_route(State(state): State<AdminState>, Json(route): Json<MtRoute>) -> Response {
+async fn upsert_mt_route(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Json(route): Json<MtRoute>,
+) -> Response {
     if let Err(e) = route.validate() {
         return err_resp(StatusCode::BAD_REQUEST, e.to_string());
     }
@@ -701,20 +1240,69 @@ async fn upsert_mt_route(State(state): State<AdminState>, Json(route): Json<MtRo
         payload_json,
     };
     if let Err(e) = state.engine.config_store.upsert_mt_route(&rec).await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "route.mt.upsert",
+            "mt_route",
+            route.order.to_string(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if let Err(e) = state.engine.reload_snapshot().await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "route.mt.upsert",
+            "mt_route",
+            route.order.to_string(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::BAD_REQUEST, e.to_string());
     }
+    record_audit(
+        &state,
+        audit_ctx.as_deref(),
+        "route.mt.upsert",
+        "mt_route",
+        route.order.to_string(),
+        "ok",
+        None,
+    );
     ok_json(route)
 }
 
-async fn delete_mt_route(State(state): State<AdminState>, Path(order): Path<u32>) -> Response {
+async fn delete_mt_route(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Path(order): Path<u32>,
+) -> Response {
     match state.engine.config_store.delete_mt_route(order).await {
         Ok(true) => {
             if let Err(e) = state.engine.reload_snapshot().await {
+                record_audit(
+                    &state,
+                    audit_ctx.as_deref(),
+                    "route.mt.delete",
+                    "mt_route",
+                    order.to_string(),
+                    "error",
+                    Some(e.to_string()),
+                );
                 return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
             }
+            record_audit(
+                &state,
+                audit_ctx.as_deref(),
+                "route.mt.delete",
+                "mt_route",
+                order.to_string(),
+                "ok",
+                None,
+            );
             ok_json(serde_json::json!({ "deleted": true, "order": order }))
         }
         Ok(false) => err_resp(StatusCode::NOT_FOUND, format!("MT route {order} not found")),
@@ -735,7 +1323,11 @@ async fn list_mo_routes(State(state): State<AdminState>) -> Response {
     }
 }
 
-async fn upsert_mo_route(State(state): State<AdminState>, Json(route): Json<MoRoute>) -> Response {
+async fn upsert_mo_route(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Json(route): Json<MoRoute>,
+) -> Response {
     if let Err(e) = route.validate() {
         return err_resp(StatusCode::BAD_REQUEST, e.to_string());
     }
@@ -749,20 +1341,69 @@ async fn upsert_mo_route(State(state): State<AdminState>, Json(route): Json<MoRo
         payload_json,
     };
     if let Err(e) = state.engine.config_store.upsert_mo_route(&rec).await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "route.mo.upsert",
+            "mo_route",
+            route.order.to_string(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if let Err(e) = state.engine.reload_snapshot().await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "route.mo.upsert",
+            "mo_route",
+            route.order.to_string(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::BAD_REQUEST, e.to_string());
     }
+    record_audit(
+        &state,
+        audit_ctx.as_deref(),
+        "route.mo.upsert",
+        "mo_route",
+        route.order.to_string(),
+        "ok",
+        None,
+    );
     ok_json(route)
 }
 
-async fn delete_mo_route(State(state): State<AdminState>, Path(order): Path<u32>) -> Response {
+async fn delete_mo_route(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Path(order): Path<u32>,
+) -> Response {
     match state.engine.config_store.delete_mo_route(order).await {
         Ok(true) => {
             if let Err(e) = state.engine.reload_snapshot().await {
+                record_audit(
+                    &state,
+                    audit_ctx.as_deref(),
+                    "route.mo.delete",
+                    "mo_route",
+                    order.to_string(),
+                    "error",
+                    Some(e.to_string()),
+                );
                 return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
             }
+            record_audit(
+                &state,
+                audit_ctx.as_deref(),
+                "route.mo.delete",
+                "mo_route",
+                order.to_string(),
+                "ok",
+                None,
+            );
             ok_json(serde_json::json!({ "deleted": true, "order": order }))
         }
         Ok(false) => err_resp(StatusCode::NOT_FOUND, format!("MO route {order} not found")),
@@ -787,9 +1428,14 @@ async fn list_interceptors_dir(state: &AdminState, dir: InterceptorDirection) ->
 
 async fn upsert_interceptor_dir(
     state: &AdminState,
+    ctx: Option<&AuditContext>,
     dir: InterceptorDirection,
     rule: InterceptorRule,
 ) -> Response {
+    let (event, res_type) = match dir {
+        InterceptorDirection::Mt => ("interceptor.mt.upsert", "mt_interceptor"),
+        InterceptorDirection::Mo => ("interceptor.mo.upsert", "mo_interceptor"),
+    };
     if let Err(e) = rule.validate() {
         return err_resp(StatusCode::BAD_REQUEST, e.to_string());
     }
@@ -804,19 +1450,51 @@ async fn upsert_interceptor_dir(
         payload_json,
     };
     if let Err(e) = state.engine.config_store.upsert_interceptor(&rec).await {
+        record_audit(
+            state,
+            ctx,
+            event,
+            res_type,
+            rule.order.to_string(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     if let Err(e) = state.engine.reload_snapshot().await {
+        record_audit(
+            state,
+            ctx,
+            event,
+            res_type,
+            rule.order.to_string(),
+            "error",
+            Some(e.to_string()),
+        );
         return err_resp(StatusCode::BAD_REQUEST, e.to_string());
     }
+    record_audit(
+        state,
+        ctx,
+        event,
+        res_type,
+        rule.order.to_string(),
+        "ok",
+        None,
+    );
     ok_json(rule)
 }
 
 async fn delete_interceptor_dir(
     state: &AdminState,
+    ctx: Option<&AuditContext>,
     dir: InterceptorDirection,
     order: u32,
 ) -> Response {
+    let (event, res_type) = match dir {
+        InterceptorDirection::Mt => ("interceptor.mt.delete", "mt_interceptor"),
+        InterceptorDirection::Mo => ("interceptor.mo.delete", "mo_interceptor"),
+    };
     match state
         .engine
         .config_store
@@ -825,8 +1503,18 @@ async fn delete_interceptor_dir(
     {
         Ok(true) => {
             if let Err(e) = state.engine.reload_snapshot().await {
+                record_audit(
+                    state,
+                    ctx,
+                    event,
+                    res_type,
+                    order.to_string(),
+                    "error",
+                    Some(e.to_string()),
+                );
                 return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
             }
+            record_audit(state, ctx, event, res_type, order.to_string(), "ok", None);
             ok_json(serde_json::json!({ "deleted": true, "order": order }))
         }
         Ok(false) => err_resp(
@@ -843,16 +1531,24 @@ async fn list_mt_interceptors(State(state): State<AdminState>) -> Response {
 
 async fn upsert_mt_interceptor(
     State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
     Json(rule): Json<InterceptorRule>,
 ) -> Response {
-    upsert_interceptor_dir(&state, InterceptorDirection::Mt, rule).await
+    upsert_interceptor_dir(&state, audit_ctx.as_deref(), InterceptorDirection::Mt, rule).await
 }
 
 async fn delete_mt_interceptor(
     State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
     Path(order): Path<u32>,
 ) -> Response {
-    delete_interceptor_dir(&state, InterceptorDirection::Mt, order).await
+    delete_interceptor_dir(
+        &state,
+        audit_ctx.as_deref(),
+        InterceptorDirection::Mt,
+        order,
+    )
+    .await
 }
 
 async fn list_mo_interceptors(State(state): State<AdminState>) -> Response {
@@ -861,16 +1557,39 @@ async fn list_mo_interceptors(State(state): State<AdminState>) -> Response {
 
 async fn upsert_mo_interceptor(
     State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
     Json(rule): Json<InterceptorRule>,
 ) -> Response {
-    upsert_interceptor_dir(&state, InterceptorDirection::Mo, rule).await
+    upsert_interceptor_dir(&state, audit_ctx.as_deref(), InterceptorDirection::Mo, rule).await
 }
 
 async fn delete_mo_interceptor(
     State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
     Path(order): Path<u32>,
 ) -> Response {
-    delete_interceptor_dir(&state, InterceptorDirection::Mo, order).await
+    delete_interceptor_dir(
+        &state,
+        audit_ctx.as_deref(),
+        InterceptorDirection::Mo,
+        order,
+    )
+    .await
+}
+
+// ── Audit Log ────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct AuditListQuery {
+    limit: Option<usize>,
+}
+
+async fn list_audit_events(
+    State(state): State<AdminState>,
+    Query(query): Query<AuditListQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(100).clamp(1, 1000);
+    ok_json(state.engine.audit.recent(limit))
 }
 
 // ── Stats ────────────────────────────────────────────────────────────────────
@@ -1013,16 +1732,43 @@ async fn list_dlq(State(state): State<AdminState>, Query(query): Query<DlqListQu
     }
 }
 
-async fn replay_dlq(State(state): State<AdminState>, Path(id): Path<String>) -> Response {
+async fn replay_dlq(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Path(id): Path<String>,
+) -> Response {
     match state.engine.message_log.replay_dlq(&id).await {
-        Ok(true) => ok_json(serde_json::json!({ "replayed": true, "id": id })),
+        Ok(true) => {
+            record_audit(
+                &state,
+                audit_ctx.as_deref(),
+                "dlq.replay",
+                "dlq",
+                id.as_str(),
+                "ok",
+                None,
+            );
+            ok_json(serde_json::json!({ "replayed": true, "id": id }))
+        }
         Ok(false) => err_resp(StatusCode::NOT_FOUND, format!("DLQ entry '{id}' not found")),
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => {
+            record_audit(
+                &state,
+                audit_ctx.as_deref(),
+                "dlq.replay",
+                "dlq",
+                id.as_str(),
+                "error",
+                Some(e.to_string()),
+            );
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
     }
 }
 
 async fn purge_dlq(
     State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
     Query(query): Query<DlqPurgeQuery>,
 ) -> Response {
     let cid = match query
@@ -1037,9 +1783,35 @@ async fn purge_dlq(
         },
         None => None,
     };
+    let resource_id = cid
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "*".to_owned());
     match state.engine.message_log.purge_dlq(cid.as_ref()).await {
-        Ok(count) => ok_json(serde_json::json!({ "purged": count, "cid": cid })),
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Ok(count) => {
+            record_audit(
+                &state,
+                audit_ctx.as_deref(),
+                "dlq.purge",
+                "dlq",
+                resource_id,
+                "ok",
+                Some(format!("purged={count}")),
+            );
+            ok_json(serde_json::json!({ "purged": count, "cid": cid }))
+        }
+        Err(e) => {
+            record_audit(
+                &state,
+                audit_ctx.as_deref(),
+                "dlq.purge",
+                "dlq",
+                resource_id,
+                "error",
+                Some(e.to_string()),
+            );
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
     }
 }
 

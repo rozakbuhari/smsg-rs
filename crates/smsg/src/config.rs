@@ -39,6 +39,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub logging: LoggingConfig,
     #[serde(default)]
+    pub telemetry: TelemetryConfig,
+    #[serde(default)]
     pub bootstrap: BootstrapConfig,
 }
 
@@ -263,6 +265,10 @@ pub struct SecurityConfig {
     pub allow_private_webhooks: bool,
     #[serde(default)]
     pub allowed_webhook_cidrs: Vec<IpNet>,
+    /// Optional HMAC-SHA256 shared secret for signing outbound webhooks.
+    /// Overridden by `SMSG_WEBHOOK_SIGNING_SECRET` when set and non-empty.
+    #[serde(default)]
+    pub webhook_signing_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -318,6 +324,10 @@ pub struct LoggingConfig {
     pub json: bool,
     #[serde(default = "default_true")]
     pub log_privacy: bool,
+    /// Optional append-only JSONL file path for structured security & control-plane audit logs.
+    /// Overridden by `SMSG_AUDIT_LOG_PATH` when set and non-empty.
+    #[serde(default)]
+    pub audit_log_path: Option<PathBuf>,
 }
 
 fn default_level() -> String {
@@ -330,6 +340,40 @@ impl Default for LoggingConfig {
             level: default_level(),
             json: false,
             log_privacy: true,
+            audit_log_path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryConfig {
+    /// Optional OTLP HTTP trace exporter endpoint (e.g. `http://127.0.0.1:4318/v1/traces`).
+    /// Overridden by `OTEL_EXPORTER_OTLP_ENDPOINT` when set and non-empty.
+    #[serde(default)]
+    pub otlp_endpoint: Option<String>,
+    /// Logical OpenTelemetry `service.name` resource attribute.
+    /// Overridden by `OTEL_SERVICE_NAME` when set and non-empty.
+    #[serde(default = "default_service_name")]
+    pub service_name: String,
+    /// Trace sampling ratio in `0.0..=1.0` (defaults to `1.0`).
+    #[serde(default = "default_sample_ratio")]
+    pub sample_ratio: f64,
+}
+
+fn default_service_name() -> String {
+    "smsg-rs".to_owned()
+}
+
+fn default_sample_ratio() -> f64 {
+    1.0
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            otlp_endpoint: None,
+            service_name: default_service_name(),
+            sample_ratio: default_sample_ratio(),
         }
     }
 }
@@ -487,6 +531,30 @@ impl AppConfig {
             cfg.admin.token = Some(env_tok);
         }
 
+        if let Ok(env_secret) = std::env::var("SMSG_WEBHOOK_SIGNING_SECRET")
+            && !env_secret.is_empty()
+        {
+            cfg.security.webhook_signing_secret = Some(env_secret);
+        }
+
+        if let Ok(env_audit_path) = std::env::var("SMSG_AUDIT_LOG_PATH")
+            && !env_audit_path.is_empty()
+        {
+            cfg.logging.audit_log_path = Some(PathBuf::from(env_audit_path));
+        }
+
+        if let Ok(env_otlp) = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+            && !env_otlp.is_empty()
+        {
+            cfg.telemetry.otlp_endpoint = Some(env_otlp);
+        }
+
+        if let Ok(env_service) = std::env::var("OTEL_SERVICE_NAME")
+            && !env_service.is_empty()
+        {
+            cfg.telemetry.service_name = env_service;
+        }
+
         if let Some(ref mut cluster) = cfg.cluster {
             if let Ok(env_node_id) = std::env::var("SMSG_NODE_ID")
                 && !env_node_id.is_empty()
@@ -545,6 +613,14 @@ impl AppConfig {
         {
             bail!("[smpp_server].tls_bind requires both cert_path and key_path");
         }
+        if !self.telemetry.sample_ratio.is_finite()
+            || !(0.0..=1.0).contains(&self.telemetry.sample_ratio)
+        {
+            bail!(
+                "invalid [telemetry].sample_ratio {}: must be within 0.0..=1.0",
+                self.telemetry.sample_ratio
+            );
+        }
         let _ = self.parse_split_method()?;
         let _ = self.parse_dlr_pdu_mode()?;
         Ok(())
@@ -582,6 +658,17 @@ impl AppConfig {
             allowed_webhook_cidrs: self.security.allowed_webhook_cidrs.clone(),
             log_privacy: self.logging.log_privacy,
             jasmin_rest_quirks: self.compat.jasmin_rest_quirks,
+            webhook_signing_secret: self
+                .security
+                .webhook_signing_secret
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            audit_log_path: self
+                .logging
+                .audit_log_path
+                .clone()
+                .filter(|p| !p.as_os_str().is_empty()),
             ..Default::default()
         })
     }

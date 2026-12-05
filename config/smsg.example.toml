@@ -45,6 +45,9 @@ insecure_dev_admin = false
 [security]
 allow_private_webhooks = false
 allowed_webhook_cidrs = []
+# Optional HMAC-SHA256 shared secret for signing outbound DLR, MO, and interceptor webhooks.
+# Override via SMSG_WEBHOOK_SIGNING_SECRET environment variable.
+# webhook_signing_secret = "change-me-to-a-strong-webhook-secret"
 
 [compat]
 jasmin_rest_quirks = true
@@ -59,6 +62,17 @@ billing_smpps = true
 level = "info"
 json = false
 log_privacy = true
+# Optional append-only JSONL file for structured security & control-plane audit logs.
+# Override via SMSG_AUDIT_LOG_PATH environment variable.
+# audit_log_path = "/var/log/smsg/audit.jsonl"
+
+# Optional OpenTelemetry OTLP distributed tracing (zero overhead when otlp_endpoint is unset):
+# [telemetry]
+# # Override via OTEL_EXPORTER_OTLP_ENDPOINT environment variable.
+# otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
+# # Override via OTEL_SERVICE_NAME environment variable.
+# service_name = "smsg-rs"
+# sample_ratio = 1.0
 
 # Optional declarative bootstrap entities (applied idempotently on startup)
 # [[bootstrap.groups]]

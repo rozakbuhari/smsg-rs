@@ -1,4 +1,6 @@
-use crate::legacy::{apply_mt_json_map, validate_mt_request_completeness};
+use crate::legacy::{
+    apply_mt_json_map, attach_traceparent, extract_traceparent, validate_mt_request_completeness,
+};
 use crate::rest::extract_basic_auth;
 use axum::Router;
 use axum::body::Bytes;
@@ -10,6 +12,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use compact_str::CompactString;
 use serde::Serialize;
+use smsg_core::TraceContext;
 use smsg_engine::{GatewayEngine, MtSource, MtSubmitRequest};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -114,6 +117,7 @@ async fn handle_v2_send(
         username: CompactString::new(username),
         password: Some(CompactString::new(password)),
         peer_ip: peer_ip_opt(&extensions),
+        traceparent: extract_traceparent(&headers),
         ..Default::default()
     };
 
@@ -147,7 +151,9 @@ async fn handle_v2_send(
                 parts: res.parts,
             })
             .unwrap_or_default();
-            json_resp(StatusCode::ACCEPTED, body)
+            let mut resp = json_resp(StatusCode::ACCEPTED, body);
+            attach_traceparent(&mut resp, res.traceparent.as_deref());
+            resp
         }
         Err(err) => {
             engine
@@ -218,6 +224,8 @@ async fn handle_v2_batch(
     };
 
     let peer_ip = peer_ip_opt(&extensions);
+    let batch_traceparent =
+        TraceContext::from_header_or_new(extract_traceparent(&headers).as_deref()).to_traceparent();
     let mut results = Vec::with_capacity(items.len());
     let mut accepted = 0usize;
     let mut failed = 0usize;
@@ -242,6 +250,7 @@ async fn handle_v2_batch(
             username: CompactString::new(&username),
             password: Some(CompactString::new(&password)),
             peer_ip,
+            traceparent: Some(batch_traceparent.clone()),
             ..Default::default()
         };
 
@@ -296,5 +305,7 @@ async fn handle_v2_batch(
         results,
     })
     .unwrap_or_default();
-    json_resp(StatusCode::ACCEPTED, body)
+    let mut resp = json_resp(StatusCode::ACCEPTED, body);
+    attach_traceparent(&mut resp, Some(&batch_traceparent));
+    resp
 }

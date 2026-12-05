@@ -986,6 +986,7 @@ mod tests {
                 sar_ref: None,
                 created_at: Utc::now(),
                 expires_at: None,
+                traceparent: None,
             };
             engine
                 .message_log
@@ -1088,5 +1089,441 @@ mod tests {
         assert_eq!(purged["cid"], "smsc1");
 
         engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn admin_audit_trail_records_events_and_jsonl_without_leaking_secrets() {
+        use smsg_engine::AuditEvent;
+
+        let dir = TempDir::new().expect("tempdir");
+        let audit_path = dir.path().join("audit").join("control-plane.jsonl");
+        let cfg = EngineConfig {
+            allow_private_webhooks: true,
+            audit_log_path: Some(audit_path.clone()),
+            ..Default::default()
+        };
+        let engine = GatewayEngine::open(dir.path(), cfg)
+            .await
+            .expect("open engine");
+
+        let admin_secret = "adm_super_secret_token_987";
+        let wrong_secret = "wrong_leaked_bearer_456";
+        let user_plain_pw = "UltraSecretUserPassword!23";
+        let app = admin_router(engine.clone(), Some(admin_secret.into()), false);
+        let auth = format!("Bearer {admin_secret}");
+
+        // 1. Auth rejection -> records admin.auth_denied without leaking wrong token.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/audit")
+                    .header(header::AUTHORIZATION, format!("Bearer {wrong_secret}"))
+                    .header("x-forwarded-for", "203.0.113.7")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. group.upsert
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/groups")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"gid":"audit_grp"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // 3. user.upsert with plaintext password -> must NOT leak password or hash.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/users")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "uid": "u_audit",
+                            "gid": "audit_grp",
+                            "username": "bob_audit",
+                            "password": user_plain_pw,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // 4. user.ban
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/users/u_audit/ban")
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // 5. dlq.purge
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/admin/dlq")
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // 6. Query GET /admin/audit -> newest-first list containing all 5 events.
+        let r = app
+            .oneshot(
+                Request::get("/admin/audit?limit=50")
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let raw_json = body_str(r).await;
+        assert!(!raw_json.contains(admin_secret));
+        assert!(!raw_json.contains(wrong_secret));
+        assert!(!raw_json.contains(user_plain_pw));
+        assert!(!raw_json.contains("$argon2"));
+
+        let events: Vec<AuditEvent> = serde_json::from_str(&raw_json).unwrap();
+        let names: Vec<&str> = events.iter().map(|e| e.event.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "dlq.purge",
+                "user.ban",
+                "user.upsert",
+                "group.upsert",
+                "admin.auth_denied",
+            ]
+        );
+        assert_eq!(events[4].outcome, "denied");
+        assert_eq!(events[4].source_ip.as_deref(), Some("203.0.113.7"));
+        assert_eq!(events[2].resource_type, "user");
+        assert_eq!(events[2].resource_id, "u_audit");
+
+        // 7. Verify append-only JSONL file persistence and secret hygiene.
+        let file_contents = std::fs::read_to_string(&audit_path).expect("read audit jsonl");
+        assert!(!file_contents.contains(admin_secret));
+        assert!(!file_contents.contains(wrong_secret));
+        assert!(!file_contents.contains(user_plain_pw));
+        assert!(!file_contents.contains("$argon2"));
+        let lines: Vec<AuditEvent> = file_contents
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid audit jsonl line"))
+            .collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0].event, "admin.auth_denied");
+        assert_eq!(lines[4].event, "dlq.purge");
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn outbound_webhooks_send_valid_hmac_signature_and_traceparent() {
+        use axum::extract::Request as AxumRequest;
+        use axum::routing::{get, post};
+        use bytes::Bytes;
+        use chrono::Utc;
+        use compact_str::CompactString;
+        use smsg_core::{DlrLevel, HttpMethod, RoutableMt};
+        use smsg_engine::{
+            HttpDlrPayload, HttpMoPayload, InterceptorClient, InterceptorMode, JASMIN_ACK_BODY,
+            TRACEPARENT_HEADER, WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER, throw_http_dlr,
+            throw_http_mo, verify_webhook_signature,
+        };
+        use smsg_router::InterceptorRule;
+        use std::sync::Mutex;
+        use uuid::Uuid;
+
+        #[derive(Debug, Clone)]
+        struct CapturedWebhook {
+            method: String,
+            query: String,
+            body: Vec<u8>,
+            timestamp: Option<String>,
+            signature: Option<String>,
+            traceparent: Option<String>,
+        }
+
+        let captured: Arc<Mutex<Vec<CapturedWebhook>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_dlr = captured.clone();
+        let cap_int = captured.clone();
+
+        let sink_app = Router::new()
+            .route(
+                "/hook",
+                get({
+                    let cap = cap_dlr.clone();
+                    move |req: AxumRequest| {
+                        let cap = cap.clone();
+                        async move {
+                            let query = req.uri().query().unwrap_or("").to_owned();
+                            let headers = req.headers().clone();
+                            let ts = headers
+                                .get(WEBHOOK_TIMESTAMP_HEADER)
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToOwned::to_owned);
+                            let sig = headers
+                                .get(WEBHOOK_SIGNATURE_HEADER)
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToOwned::to_owned);
+                            let tp = headers
+                                .get(TRACEPARENT_HEADER)
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToOwned::to_owned);
+                            cap.lock().unwrap().push(CapturedWebhook {
+                                method: "GET".to_owned(),
+                                query,
+                                body: Vec::new(),
+                                timestamp: ts,
+                                signature: sig,
+                                traceparent: tp,
+                            });
+                            JASMIN_ACK_BODY
+                        }
+                    }
+                })
+                .post({
+                    let cap = cap_dlr.clone();
+                    move |req: AxumRequest| {
+                        let cap = cap.clone();
+                        async move {
+                            let query = req.uri().query().unwrap_or("").to_owned();
+                            let headers = req.headers().clone();
+                            let body = to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+                            let ts = headers
+                                .get(WEBHOOK_TIMESTAMP_HEADER)
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToOwned::to_owned);
+                            let sig = headers
+                                .get(WEBHOOK_SIGNATURE_HEADER)
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToOwned::to_owned);
+                            let tp = headers
+                                .get(TRACEPARENT_HEADER)
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToOwned::to_owned);
+                            cap.lock().unwrap().push(CapturedWebhook {
+                                method: "POST".to_owned(),
+                                query,
+                                body: body.to_vec(),
+                                timestamp: ts,
+                                signature: sig,
+                                traceparent: tp,
+                            });
+                            JASMIN_ACK_BODY
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/intercept",
+                post(move |req: AxumRequest| {
+                    let cap = cap_int.clone();
+                    async move {
+                        let headers = req.headers().clone();
+                        let body = to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+                        let ts = headers
+                            .get(WEBHOOK_TIMESTAMP_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        let sig = headers
+                            .get(WEBHOOK_SIGNATURE_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        let tp = headers
+                            .get(TRACEPARENT_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        cap.lock().unwrap().push(CapturedWebhook {
+                            method: "POST".to_owned(),
+                            query: String::new(),
+                            body: body.to_vec(),
+                            timestamp: ts,
+                            signature: sig,
+                            traceparent: tp,
+                        });
+                        axum::Json(serde_json::json!({ "action": "continue" }))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, sink_app).await;
+        });
+
+        let secret = "whsec_e2e_signing_secret_42";
+        let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let cfg = EngineConfig {
+            allow_private_webhooks: true,
+            dlr_max_retries: 0,
+            mo_max_retries: 0,
+            webhook_signing_secret: Some(secret.to_owned()),
+            ..Default::default()
+        };
+
+        let dlr_payload = HttpDlrPayload {
+            id: Uuid::now_v7(),
+            id_smsc: CompactString::new("smsc-99"),
+            message_status: CompactString::new("DELIVRD"),
+            level: DlrLevel::All,
+            connector: Cid::new("smsc1").unwrap(),
+            sub: Some(CompactString::new("001")),
+            dlvrd: Some(CompactString::new("001")),
+            submit_date: Some(CompactString::new("2612051200")),
+            done_date: Some(CompactString::new("2612051201")),
+            err: Some(CompactString::new("000")),
+            text: Some(CompactString::new("hello")),
+        };
+
+        let hook_url = format!("http://{addr}/hook");
+        assert!(
+            throw_http_dlr(
+                &hook_url,
+                HttpMethod::Post,
+                &dlr_payload,
+                Some(traceparent),
+                &cfg
+            )
+            .await
+        );
+        assert!(
+            throw_http_dlr(
+                &hook_url,
+                HttpMethod::Get,
+                &dlr_payload,
+                Some(traceparent),
+                &cfg
+            )
+            .await
+        );
+
+        let mo_payload = HttpMoPayload {
+            id: Uuid::now_v7(),
+            from: CompactString::new("628111"),
+            to: CompactString::new("9988"),
+            origin_connector: Cid::new("smsc1").unwrap(),
+            raw_content: b"STOP".to_vec(),
+            priority: 0,
+            coding: 0,
+            validity: None,
+            custom_tlvs: Vec::new(),
+        };
+        assert!(
+            throw_http_mo(
+                &hook_url,
+                HttpMethod::Post,
+                &mo_payload,
+                Some(traceparent),
+                &cfg
+            )
+            .await
+        );
+
+        let int_client = InterceptorClient::new_with_signing(true, vec![], Some(secret.to_owned()));
+        let rule = InterceptorRule {
+            order: 1,
+            filters: vec![],
+            url: format!("http://{addr}/intercept"),
+            timeout_ms: 5_000,
+            fail_open: false,
+        };
+        let mut routable = RoutableMt {
+            uid: Uid::new("u1").unwrap(),
+            gid: Gid::new("g1").unwrap(),
+            username: CompactString::new("alice"),
+            source_addr: CompactString::new("ACME"),
+            destination_addr: CompactString::new("628111"),
+            short_message: Bytes::from_static(b"hi"),
+            data_coding: 0,
+            esm_class: 0,
+            priority_flag: 0,
+            registered_delivery: 0,
+            validity_period: None,
+            schedule_delivery_time: None,
+            protocol_id: 0,
+            replace_if_present_flag: 0,
+            sm_default_msg_id: 0,
+            service_type: CompactString::default(),
+            source_addr_ton: 5,
+            source_addr_npi: 0,
+            dest_addr_ton: 1,
+            dest_addr_npi: 1,
+            tags: Default::default(),
+            custom_tlvs: Default::default(),
+            locks: Default::default(),
+            datetime: Utc::now(),
+        };
+        int_client
+            .intercept_mt_with_traceparent(
+                &rule,
+                InterceptorMode::Send,
+                &mut routable,
+                Some(traceparent),
+            )
+            .await
+            .expect("interceptor ok");
+
+        server_handle.abort();
+
+        let now = Utc::now().timestamp();
+        let records = captured.lock().unwrap().clone();
+        assert_eq!(records.len(), 4);
+
+        for rec in &records {
+            assert_eq!(rec.traceparent.as_deref(), Some(traceparent));
+            let ts: i64 = rec
+                .timestamp
+                .as_deref()
+                .expect("missing X-Smsg-Timestamp")
+                .parse()
+                .expect("numeric timestamp");
+            let sig = rec.signature.as_deref().expect("missing X-Smsg-Signature");
+            let signed_bytes = if rec.method == "GET" {
+                rec.query.as_bytes()
+            } else {
+                rec.body.as_slice()
+            };
+            assert!(
+                verify_webhook_signature(secret, ts, signed_bytes, sig, now, 60),
+                "HMAC verification failed for {} webhook",
+                rec.method
+            );
+            assert!(
+                !verify_webhook_signature("wrong-secret", ts, signed_bytes, sig, now, 60),
+                "wrong secret must fail verification"
+            );
+        }
     }
 }

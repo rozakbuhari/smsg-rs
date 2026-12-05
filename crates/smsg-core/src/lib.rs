@@ -5,6 +5,7 @@ pub mod group;
 pub mod ids;
 pub mod money;
 pub mod routable;
+pub mod trace;
 pub mod user;
 
 pub use auth::{AuthCache, AuthSuccess};
@@ -17,6 +18,7 @@ pub use group::Group;
 pub use ids::{Cid, Fid, Gid, IdError, Uid, validate_username};
 pub use money::Money;
 pub use routable::{DlrLevel, PduParamLocks, RoutableMo, RoutableMt};
+pub use trace::{TRACEPARENT_HEADER, TraceContext};
 pub use user::{
     CompiledValueFilters, MtAuthorizations, MtCredential, MtDefaults, MtQuotas, MtValueFilters,
     PasswordHash, SmppsCredential, User,

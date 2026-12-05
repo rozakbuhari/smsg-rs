@@ -1,5 +1,9 @@
-use crate::security::{build_ssrf_safe_client, validate_webhook_url};
+use crate::security::{
+    TRACEPARENT_HEADER, WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER, build_ssrf_safe_client,
+    sign_webhook_payload, validate_webhook_url,
+};
 use bytes::Bytes;
+use chrono::Utc;
 use compact_str::CompactString;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -157,15 +161,25 @@ pub struct InterceptorClient {
     client: reqwest::Client,
     allow_private: bool,
     allowed_cidrs: Vec<IpNet>,
+    webhook_signing_secret: Option<String>,
 }
 
 impl InterceptorClient {
     pub fn new(allow_private: bool, allowed_cidrs: Vec<IpNet>) -> Self {
+        Self::new_with_signing(allow_private, allowed_cidrs, None)
+    }
+
+    pub fn new_with_signing(
+        allow_private: bool,
+        allowed_cidrs: Vec<IpNet>,
+        webhook_signing_secret: Option<String>,
+    ) -> Self {
         let client = build_ssrf_safe_client(allow_private, &allowed_cidrs, Duration::from_secs(30));
         Self {
             client,
             allow_private,
             allowed_cidrs,
+            webhook_signing_secret,
         }
     }
 
@@ -173,6 +187,7 @@ impl InterceptorClient {
         &self,
         rule: &InterceptorRule,
         payload: &InterceptorPayload,
+        traceparent: Option<&str>,
     ) -> Result<Option<InterceptorResponse>, GatewayError> {
         let url = match validate_webhook_url(&rule.url, self.allow_private, &self.allowed_cidrs)
             .await
@@ -187,15 +202,34 @@ impl InterceptorClient {
             }
         };
 
+        let body_bytes = serde_json::to_vec(payload).map_err(|err| {
+            GatewayError::InterceptorFailed(format!(
+                "failed to serialize interceptor payload: {err}"
+            ))
+        })?;
+
         let timeout = Duration::from_millis(rule.timeout_ms.max(1));
-        let resp = match self
+        let mut req = self
             .client
             .post(url)
             .timeout(timeout)
-            .json(payload)
-            .send()
-            .await
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        if let Some(secret) = self
+            .webhook_signing_secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
         {
+            let ts = Utc::now().timestamp();
+            let sig = sign_webhook_payload(secret, ts, &body_bytes);
+            req = req
+                .header(WEBHOOK_TIMESTAMP_HEADER, ts.to_string())
+                .header(WEBHOOK_SIGNATURE_HEADER, sig);
+        }
+        if let Some(tp) = traceparent.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header(TRACEPARENT_HEADER, tp);
+        }
+
+        let resp = match req.body(body_bytes).send().await {
             Ok(r) => r,
             Err(err) => {
                 if rule.fail_open {
@@ -245,8 +279,21 @@ impl InterceptorClient {
         mode: InterceptorMode,
         routable: &mut RoutableMt,
     ) -> Result<InterceptOutcome, GatewayError> {
+        self.intercept_mt_with_traceparent(rule, mode, routable, None)
+            .await
+    }
+
+    /// Executes an MT webhook interceptor rule against `routable`, propagating an optional
+    /// W3C `traceparent` header.
+    pub async fn intercept_mt_with_traceparent(
+        &self,
+        rule: &InterceptorRule,
+        mode: InterceptorMode,
+        routable: &mut RoutableMt,
+        traceparent: Option<&str>,
+    ) -> Result<InterceptOutcome, GatewayError> {
         let payload = InterceptorPayload::from_mt(mode, routable);
-        let Some(resp) = self.invoke(rule, &payload).await? else {
+        let Some(resp) = self.invoke(rule, &payload, traceparent).await? else {
             return Ok(InterceptOutcome::Continue {
                 mutated_body_or_coding: false,
             });
@@ -305,8 +352,20 @@ impl InterceptorClient {
         rule: &InterceptorRule,
         routable: &mut RoutableMo,
     ) -> Result<InterceptOutcome, GatewayError> {
+        self.intercept_mo_with_traceparent(rule, routable, None)
+            .await
+    }
+
+    /// Executes an MO webhook interceptor rule against `routable`, propagating an optional
+    /// W3C `traceparent` header.
+    pub async fn intercept_mo_with_traceparent(
+        &self,
+        rule: &InterceptorRule,
+        routable: &mut RoutableMo,
+        traceparent: Option<&str>,
+    ) -> Result<InterceptOutcome, GatewayError> {
         let payload = InterceptorPayload::from_mo(routable);
-        let Some(resp) = self.invoke(rule, &payload).await? else {
+        let Some(resp) = self.invoke(rule, &payload, traceparent).await? else {
             return Ok(InterceptOutcome::Continue {
                 mutated_body_or_coding: false,
             });

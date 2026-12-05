@@ -1,6 +1,6 @@
 use crate::legacy::{
-    apply_mt_json_map, format_balance_value, format_rate_value, scan_form_into_mt_request,
-    validate_mt_request_completeness,
+    apply_mt_json_map, attach_traceparent, extract_traceparent, format_balance_value,
+    format_rate_value, scan_form_into_mt_request, validate_mt_request_completeness,
 };
 use axum::Router;
 use axum::body::Bytes;
@@ -13,6 +13,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
 use compact_str::CompactString;
 use serde::Deserialize;
+use smsg_core::TraceContext;
 use smsg_engine::{
     GatewayEngine, MtSource, MtSubmitRequest, build_ssrf_safe_client, validate_webhook_url,
 };
@@ -249,6 +250,7 @@ async fn handle_secure_send(
         username: CompactString::new(username),
         password: Some(CompactString::new(password)),
         peer_ip: peer_ip_opt(&extensions),
+        traceparent: extract_traceparent(&headers),
         ..Default::default()
     };
 
@@ -290,7 +292,9 @@ async fn handle_secure_send(
             } else {
                 id_str
             };
-            json_resp(StatusCode::OK, serde_json::json!({ "data": data }))
+            let mut resp = json_resp(StatusCode::OK, serde_json::json!({ "data": data }));
+            attach_traceparent(&mut resp, res.traceparent.as_deref());
+            resp
         }
         Err(err) => {
             engine
@@ -369,11 +373,16 @@ async fn handle_secure_sendbatch(
     // Parse optional schedule_at (ISO-8601 RFC3339 or relative seconds).
     let delay = parse_schedule_at(payload.batch_config.schedule_at.as_deref());
 
+    // Resolve W3C trace context for the batch so every message inherits the same trace_id.
+    let batch_traceparent =
+        TraceContext::from_header_or_new(extract_traceparent(&headers).as_deref()).to_traceparent();
+
     // Build expanded MtSubmitRequest items (each `to` can be a string or an array of strings).
     let mut base_req = MtSubmitRequest {
         username: CompactString::new(&username),
         password: Some(CompactString::new(&password)),
         peer_ip,
+        traceparent: Some(batch_traceparent.clone()),
         ..Default::default()
     };
     if let Err(err) = apply_mt_json_map(&mut base_req, &payload.globals, false, true) {
@@ -491,7 +500,7 @@ async fn handle_secure_sendbatch(
         }
     });
 
-    json_resp(
+    let mut resp = json_resp(
         StatusCode::OK,
         serde_json::json!({
             "data": {
@@ -499,7 +508,9 @@ async fn handle_secure_sendbatch(
                 "messageCount": message_count,
             }
         }),
-    )
+    );
+    attach_traceparent(&mut resp, Some(&batch_traceparent));
+    resp
 }
 
 fn parse_schedule_at(raw: Option<&str>) -> Option<Duration> {

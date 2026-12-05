@@ -43,6 +43,7 @@ fn make_envelope(cid: &Cid) -> IngressEnvelope {
             sar_ref: None,
             created_at: Utc::now(),
             expires_at: None,
+            traceparent: None,
         }],
         charge: None,
         dlr_origin: None,
@@ -137,6 +138,7 @@ fn bench_dlr_out_of_order_correlation(c: &mut Criterion) {
                         method: HttpMethod::Post,
                         level: DlrLevel::All,
                         connector: cid,
+                        traceparent: None,
                     },
                     expiry_secs: 3600,
                 };

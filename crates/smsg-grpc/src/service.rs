@@ -6,11 +6,13 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use compact_str::CompactString;
 use futures_util::stream::{self, StreamExt};
-use smsg_core::{CustomTlv, GatewayError, HttpMethod, Money, TlvValueType, smpp_status};
+use smsg_core::{
+    CustomTlv, GatewayError, HttpMethod, Money, TRACEPARENT_HEADER, TlvValueType, smpp_status,
+};
 use smsg_engine::{GatewayEngine, MtSource, MtSubmitRequest};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::metadata::MetadataMap;
+use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::proto::smsg_gateway_server::SmsgGateway;
@@ -144,11 +146,21 @@ fn map_custom_tlv(tlv: CustomTlvProto) -> Result<CustomTlv, GatewayError> {
     })
 }
 
+fn extract_traceparent(metadata: &MetadataMap) -> Option<String> {
+    metadata
+        .get(TRACEPARENT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 fn map_submit_request(
     req: SubmitRequest,
     username: &str,
     password: &str,
     peer_ip: Option<IpAddr>,
+    traceparent: Option<String>,
 ) -> Result<MtSubmitRequest, GatewayError> {
     let coding = req
         .coding
@@ -213,6 +225,7 @@ fn map_submit_request(
         dlr_method,
         tags,
         custom_tlvs,
+        traceparent,
         ..Default::default()
     })
 }
@@ -270,9 +283,10 @@ async fn submit_to_ack(
     username: &str,
     password: &str,
     peer_ip: Option<IpAddr>,
+    traceparent: Option<String>,
 ) -> SubmitAck {
     let client_ref = req.client_ref.clone();
-    let mt_req = match map_submit_request(req, username, password, peer_ip) {
+    let mt_req = match map_submit_request(req, username, password, peer_ip, traceparent) {
         Ok(r) => r,
         Err(err) => {
             return SubmitAck {
@@ -366,8 +380,15 @@ impl SmsgGateway for SmsgGatewayService {
     ) -> Result<Response<SubmitResponse>, Status> {
         let peer_ip = request.remote_addr().map(|a| a.ip());
         let (username, password) = extract_credentials(request.metadata())?;
-        let mt_req = map_submit_request(request.into_inner(), &username, &password, peer_ip)
-            .map_err(gateway_error_to_status)?;
+        let traceparent = extract_traceparent(request.metadata());
+        let mt_req = map_submit_request(
+            request.into_inner(),
+            &username,
+            &password,
+            peer_ip,
+            traceparent,
+        )
+        .map_err(gateway_error_to_status)?;
         let res = self
             .engine
             .submit_mt(MtSource::Http, mt_req)
@@ -379,11 +400,17 @@ impl SmsgGateway for SmsgGatewayService {
             .map(|s| s.into_string())
             .unwrap_or_else(|| res.msg_id.to_string());
 
-        Ok(Response::new(SubmitResponse {
+        let mut resp = Response::new(SubmitResponse {
             message_id,
             parts: res.parts as u32,
             unit_rate: res.unit_rate.to_f64(),
-        }))
+        });
+        if let Some(tp) = res.traceparent.as_deref()
+            && let Ok(val) = MetadataValue::try_from(tp)
+        {
+            resp.metadata_mut().insert(TRACEPARENT_HEADER, val);
+        }
+        Ok(resp)
     }
 
     async fn submit_batch(
@@ -392,6 +419,7 @@ impl SmsgGateway for SmsgGatewayService {
     ) -> Result<Response<SubmitBatchResponse>, Status> {
         let peer_ip = request.remote_addr().map(|a| a.ip());
         let (username, password) = extract_credentials(request.metadata())?;
+        let traceparent = extract_traceparent(request.metadata());
         let messages = request.into_inner().messages;
         let engine = Arc::clone(&self.engine);
         let user_arc: Arc<str> = Arc::from(username);
@@ -402,7 +430,8 @@ impl SmsgGateway for SmsgGatewayService {
                 let engine = Arc::clone(&engine);
                 let user = Arc::clone(&user_arc);
                 let pass = Arc::clone(&pass_arc);
-                async move { submit_to_ack(&engine, msg, &user, &pass, peer_ip).await }
+                let tp = traceparent.clone();
+                async move { submit_to_ack(&engine, msg, &user, &pass, peer_ip, tp).await }
             })
             .buffer_unordered(BATCH_CONCURRENCY)
             .collect()
@@ -431,6 +460,7 @@ impl SmsgGateway for SmsgGatewayService {
     ) -> Result<Response<Self::StreamSubmitStream>, Status> {
         let peer_ip = request.remote_addr().map(|a| a.ip());
         let (username, password) = extract_credentials(request.metadata())?;
+        let traceparent = extract_traceparent(request.metadata());
         let mut inbound = request.into_inner();
 
         let (ack_tx, ack_rx) = mpsc::channel::<Result<SubmitAck, Status>>(STREAM_ACK_CHANNEL_CAP);
@@ -449,10 +479,11 @@ impl SmsgGateway for SmsgGatewayService {
                         let engine = Arc::clone(&engine);
                         let user = Arc::clone(&user_arc);
                         let pass = Arc::clone(&pass_arc);
+                        let tp = traceparent.clone();
                         let tx = ack_tx.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            let ack = submit_to_ack(&engine, msg, &user, &pass, peer_ip).await;
+                            let ack = submit_to_ack(&engine, msg, &user, &pass, peer_ip, tp).await;
                             let _ = tx.send(Ok(ack)).await;
                         });
                     }

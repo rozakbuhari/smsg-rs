@@ -134,6 +134,7 @@ pub async fn dispatch_level1_dlr(
             method,
             level,
             connector,
+            traceparent,
         } => {
             if !matches!(level, DlrLevel::SmscOnly | DlrLevel::All) {
                 return;
@@ -153,9 +154,10 @@ pub async fn dispatch_level1_dlr(
             };
             let url_owned = url.clone();
             let method_copy = *method;
+            let tp_owned = traceparent.clone();
             let cfg = config.clone();
             tokio::spawn(async move {
-                throw_http_dlr(&url_owned, method_copy, &payload, &cfg).await;
+                throw_http_dlr(&url_owned, method_copy, &payload, tp_owned.as_deref(), &cfg).await;
             });
         }
         DlrOrigin::Smpps { .. } => {
@@ -210,6 +212,7 @@ pub async fn dispatch_dlr_receipt(
             method,
             level,
             connector,
+            traceparent,
         } => {
             if matches!(level, DlrLevel::SmscOnly) {
                 // Level 1 only wants submit_sm_resp callbacks, not terminal SMSC receipts.
@@ -230,9 +233,10 @@ pub async fn dispatch_dlr_receipt(
             };
             let url_owned = url.clone();
             let method_copy = *method;
+            let tp_owned = traceparent.clone();
             let cfg = config.clone();
             tokio::spawn(async move {
-                throw_http_dlr(&url_owned, method_copy, &payload, &cfg).await;
+                throw_http_dlr(&url_owned, method_copy, &payload, tp_owned.as_deref(), &cfg).await;
             });
         }
         DlrOrigin::Smpps {

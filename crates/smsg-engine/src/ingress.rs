@@ -11,7 +11,7 @@ use parking_lot::RwLock;
 use smallvec::SmallVec;
 use smsg_core::{
     AuthCache, CustomTlv, DlrLevel, GatewayError, HttpMethod, Money, MtQuotas, PasswordHash,
-    PduParamLocks, RoutableMt, Uid, User,
+    PduParamLocks, RoutableMt, TraceContext, Uid, User,
 };
 use smsg_router::{
     FilterContext, GatewaySnapshot, SnapshotStore, calculate_bill, select_mt_connector,
@@ -28,7 +28,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::time::Duration;
-use tracing::{debug, warn};
+use tracing::{Instrument, debug, info_span, warn};
 use uuid::Uuid;
 
 type DirectRateLimiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;
@@ -77,6 +77,8 @@ pub struct MtSubmitRequest {
     pub tags: SmallVec<[CompactString; 4]>,
     pub custom_tlvs: SmallVec<[CustomTlv; 4]>,
     pub sar_ref: Option<u16>,
+    /// Optional incoming W3C `traceparent` header value for distributed tracing.
+    pub traceparent: Option<String>,
 }
 
 /// Successful MT submission result.
@@ -87,6 +89,8 @@ pub struct MtSubmitResult {
     pub unit_rate: Money,
     pub short_circuit: bool,
     pub custom_message_id: Option<CompactString>,
+    /// W3C `traceparent` propagated for this submission.
+    pub traceparent: Option<String>,
 }
 
 /// Result of a `/rate` check (no balance charged, no message enqueued).
@@ -199,6 +203,24 @@ pub(crate) async fn execute_submit_mt(
     source: MtSource,
     req: MtSubmitRequest,
 ) -> Result<MtSubmitResult, GatewayError> {
+    let trace_ctx = TraceContext::from_header_or_new(req.traceparent.as_deref());
+    let traceparent = trace_ctx.to_traceparent();
+    let trace_id = trace_ctx.trace_id_hex();
+    let span = info_span!("ingress_submit", ?source, trace_id = %trace_id);
+
+    execute_submit_mt_inner(ctx, source, req, traceparent, trace_id)
+        .instrument(span)
+        .await
+}
+
+async fn execute_submit_mt_inner(
+    ctx: &IngressContext<'_>,
+    source: MtSource,
+    req: MtSubmitRequest,
+    traceparent: String,
+    trace_id: String,
+) -> Result<MtSubmitResult, GatewayError> {
+    debug!(trace_id = %trace_id, ?source, "processing MT submission");
     let snapshot = ctx.snapshots.load_full();
 
     // ── Step 1: Authenticate & verify user.enabled && group.enabled ──
@@ -270,7 +292,12 @@ pub(crate) async fn execute_submit_mt(
     {
         match ctx
             .interceptor_client
-            .intercept_mt(rule, InterceptorMode::Send, &mut routable)
+            .intercept_mt_with_traceparent(
+                rule,
+                InterceptorMode::Send,
+                &mut routable,
+                Some(traceparent.as_str()),
+            )
             .await?
         {
             InterceptOutcome::ShortCircuitOk { message_id } => {
@@ -280,6 +307,7 @@ pub(crate) async fn execute_submit_mt(
                     unit_rate: Money::ZERO,
                     short_circuit: true,
                     custom_message_id: Some(message_id),
+                    traceparent: Some(traceparent),
                 });
             }
             InterceptOutcome::Continue {
@@ -364,6 +392,7 @@ pub(crate) async fn execute_submit_mt(
             sar_ref: seg.sar_ref,
             created_at: now,
             expires_at,
+            traceparent: Some(traceparent.clone()),
         });
     }
 
@@ -373,6 +402,7 @@ pub(crate) async fn execute_submit_mt(
             method,
             level,
             connector: cid.clone(),
+            traceparent: Some(traceparent.clone()),
         }),
         MtSource::Smpps => {
             if routable.registered_delivery != 0 {
@@ -419,6 +449,7 @@ pub(crate) async fn execute_submit_mt(
         unit_rate: route.rate,
         short_circuit: false,
         custom_message_id: None,
+        traceparent: Some(traceparent),
     })
 }
 

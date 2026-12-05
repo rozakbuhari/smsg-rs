@@ -1,5 +1,9 @@
 use crate::config::EngineConfig;
-use crate::security::{build_ssrf_safe_client, validate_webhook_url};
+use crate::security::{
+    TRACEPARENT_HEADER, WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER, build_ssrf_safe_client,
+    sign_webhook_payload, validate_webhook_url,
+};
+use chrono::Utc;
 use compact_str::CompactString;
 use smsg_core::{Cid, CustomTlv, DlrLevel, HttpMethod};
 use smsg_sms::decode_text;
@@ -44,11 +48,13 @@ pub struct HttpMoPayload {
 
 /// Dispatches an HTTP DLR webhook (GET or POST) enforcing SSRF validation,
 /// `User-Agent: Jasmin gateway/1.0 DLRThrower`, HTTP `< 400` + trimmed body `== "ACK/Jasmin"`,
-/// non-retry on `404`, and bounded retries.
+/// non-retry on `404`, bounded retries, optional HMAC-SHA256 signing, and optional W3C
+/// `traceparent` propagation.
 pub async fn throw_http_dlr(
     url: &str,
     method: HttpMethod,
     payload: &HttpDlrPayload,
+    traceparent: Option<&str>,
     config: &EngineConfig,
 ) -> bool {
     let timeout = Duration::from_secs(config.dlr_http_timeout_secs.max(1));
@@ -96,6 +102,8 @@ pub async fn throw_http_dlr(
         method,
         DLR_THROWER_USER_AGENT,
         &params,
+        traceparent,
+        config.webhook_signing_secret.as_deref(),
         config.allow_private_webhooks,
         &config.allowed_webhook_cidrs,
         config.dlr_max_retries,
@@ -107,11 +115,12 @@ pub async fn throw_http_dlr(
 /// Dispatches an HTTP MO webhook (`deliverSmThrower`, GET or POST) with exact Jasmin
 /// parameter names (`id`, `from`, `to`, `origin-connector`, `content`, `binary`, `priority`,
 /// `coding`, `validity`, `custom_tlvs`), SSRF validation, `ACK/Jasmin` check, `404` non-retry,
-/// and bounded retries.
+/// bounded retries, optional HMAC-SHA256 signing, and optional W3C `traceparent` propagation.
 pub async fn throw_http_mo(
     url: &str,
     method: HttpMethod,
     payload: &HttpMoPayload,
+    traceparent: Option<&str>,
     config: &EngineConfig,
 ) -> bool {
     let timeout = Duration::from_secs(config.mo_http_timeout_secs.max(1));
@@ -158,12 +167,22 @@ pub async fn throw_http_mo(
         method,
         MO_THROWER_USER_AGENT,
         &params,
+        traceparent,
+        config.webhook_signing_secret.as_deref(),
         config.allow_private_webhooks,
         &config.allowed_webhook_cidrs,
         config.mo_max_retries,
         Duration::from_secs(config.mo_retry_delay_secs),
     )
     .await
+}
+
+fn serialize_form_params(params: &[(&str, String)]) -> String {
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in params {
+        ser.append_pair(k, v);
+    }
+    ser.finish()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -173,12 +192,16 @@ async fn throw_with_retries(
     method: HttpMethod,
     user_agent: &str,
     params: &[(&str, String)],
+    traceparent: Option<&str>,
+    signing_secret: Option<&str>,
     allow_private: bool,
     allowed_cidrs: &[ipnet::IpNet],
     max_retries: u32,
     retry_delay: Duration,
 ) -> bool {
     let total_attempts = max_retries.saturating_add(1);
+    let active_secret = signing_secret.filter(|s| !s.is_empty());
+    let active_traceparent = traceparent.map(str::trim).filter(|s| !s.is_empty());
 
     for attempt in 1..=total_attempts {
         let validated_url = match validate_webhook_url(raw_url, allow_private, allowed_cidrs).await
@@ -190,16 +213,45 @@ async fn throw_with_retries(
             }
         };
 
-        let req = match method {
-            HttpMethod::Get => client
-                .get(validated_url)
-                .header(reqwest::header::USER_AGENT, user_agent)
-                .query(params),
-            HttpMethod::Post => client
-                .post(validated_url)
-                .header(reqwest::header::USER_AGENT, user_agent)
-                .form(params),
+        let (mut req, signed_payload) = match method {
+            HttpMethod::Get => {
+                let mut target_url = validated_url;
+                {
+                    let mut qp = target_url.query_pairs_mut();
+                    for (k, v) in params {
+                        qp.append_pair(k, v);
+                    }
+                }
+                let query_bytes = target_url.query().unwrap_or("").as_bytes().to_vec();
+                let req = client
+                    .get(target_url)
+                    .header(reqwest::header::USER_AGENT, user_agent);
+                (req, query_bytes)
+            }
+            HttpMethod::Post => {
+                let body_bytes = serialize_form_params(params).into_bytes();
+                let req = client
+                    .post(validated_url)
+                    .header(reqwest::header::USER_AGENT, user_agent)
+                    .header(
+                        reqwest::header::CONTENT_TYPE,
+                        "application/x-www-form-urlencoded",
+                    )
+                    .body(body_bytes.clone());
+                (req, body_bytes)
+            }
         };
+
+        if let Some(secret) = active_secret {
+            let ts = Utc::now().timestamp();
+            let sig = sign_webhook_payload(secret, ts, &signed_payload);
+            req = req
+                .header(WEBHOOK_TIMESTAMP_HEADER, ts.to_string())
+                .header(WEBHOOK_SIGNATURE_HEADER, sig);
+        }
+        if let Some(tp) = active_traceparent {
+            req = req.header(TRACEPARENT_HEADER, tp);
+        }
 
         match req.send().await {
             Ok(resp) => {

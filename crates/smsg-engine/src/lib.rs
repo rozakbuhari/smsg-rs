@@ -2,6 +2,7 @@
 //! egress worker, DLR correlation & throwers, MO reassembly & throwers, webhook
 //! interceptors, SSRF protection, and SMPP server handler integration.
 
+pub mod audit;
 pub mod cluster_ha;
 pub mod config;
 pub mod dlr;
@@ -14,6 +15,7 @@ pub mod security;
 pub mod smpp_handler;
 pub mod throwers;
 
+pub use audit::{AuditEvent, AuditLogger};
 pub use cluster_ha::{ClusterEsmeRouter, ConnectorLeaseController};
 pub use config::EngineConfig;
 pub use egress::{ConnectorManager, submit_error_retrial_policy};
@@ -25,7 +27,11 @@ pub use interceptor::{
     InterceptOutcome, InterceptorClient, InterceptorMode, InterceptorPayload, InterceptorResponse,
 };
 pub use privacy::redact_content;
-pub use security::{build_ssrf_safe_client, is_ip_blocked, normalize_ip, validate_webhook_url};
+pub use security::{
+    TRACEPARENT_HEADER, WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER, build_ssrf_safe_client,
+    is_ip_blocked, normalize_ip, sign_webhook_payload, validate_webhook_url,
+    verify_webhook_signature,
+};
 pub use smpp_handler::EngineSmppServerHandler;
 pub use throwers::{
     DLR_THROWER_USER_AGENT, HttpDlrPayload, HttpMoPayload, JASMIN_ACK_BODY, MO_THROWER_USER_AGENT,
@@ -67,6 +73,7 @@ pub struct GatewayEngine {
     pub smpp_registry: Arc<SmppServerRegistry>,
     pub smpp_stats: Arc<SmppServerStats>,
     pub http_stats: Arc<HttpApiStats>,
+    pub audit: Arc<AuditLogger>,
     pub interceptor_client: Arc<InterceptorClient>,
     pub mo_reassembler: Arc<MoReassembler>,
     pub cluster_mode: bool,
@@ -111,9 +118,11 @@ impl GatewayEngine {
         let smpp_registry = Arc::new(SmppServerRegistry::new());
         let smpp_stats = Arc::new(SmppServerStats::new());
         let http_stats = Arc::new(HttpApiStats::default());
-        let interceptor_client = Arc::new(InterceptorClient::new(
+        let audit = Arc::new(AuditLogger::new(config.audit_log_path.as_deref()));
+        let interceptor_client = Arc::new(InterceptorClient::new_with_signing(
             config.allow_private_webhooks,
             config.allowed_webhook_cidrs.clone(),
+            config.webhook_signing_secret.clone(),
         ));
         let mo_reassembler = Arc::new(MoReassembler::default());
         let rate_limiters = Arc::new(UserRateLimiters::default());
@@ -142,6 +151,7 @@ impl GatewayEngine {
             smpp_registry,
             smpp_stats,
             http_stats,
+            audit,
             interceptor_client,
             mo_reassembler,
             cluster_mode: false,
@@ -285,9 +295,11 @@ impl GatewayEngine {
         let smpp_registry = Arc::new(SmppServerRegistry::new());
         let smpp_stats = Arc::new(SmppServerStats::new());
         let http_stats = Arc::new(HttpApiStats::default());
-        let interceptor_client = Arc::new(InterceptorClient::new(
+        let audit = Arc::new(AuditLogger::new(config.audit_log_path.as_deref()));
+        let interceptor_client = Arc::new(InterceptorClient::new_with_signing(
             config.allow_private_webhooks,
             config.allowed_webhook_cidrs.clone(),
+            config.webhook_signing_secret.clone(),
         ));
         let mo_reassembler = Arc::new(MoReassembler::default());
         let rate_limiters = Arc::new(UserRateLimiters::default());
@@ -340,6 +352,7 @@ impl GatewayEngine {
             smpp_registry,
             smpp_stats,
             http_stats,
+            audit,
             interceptor_client,
             mo_reassembler,
             cluster_mode: true,

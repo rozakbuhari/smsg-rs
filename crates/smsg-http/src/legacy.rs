@@ -1,11 +1,12 @@
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
+use axum::http::header::HeaderName;
 use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use compact_str::CompactString;
-use smsg_core::{CustomTlv, GatewayError, HttpMethod, TlvValueType};
+use smsg_core::{CustomTlv, GatewayError, HttpMethod, TRACEPARENT_HEADER, TlvValueType};
 use smsg_engine::{BalanceResult, GatewayEngine, MtSource, MtSubmitRequest, RateCheckResult};
 use smsg_store::{MessageLog, PartitionKey};
 use std::borrow::Cow;
@@ -568,6 +569,26 @@ fn peer_ip_opt(extensions: &Extensions) -> Option<IpAddr> {
         .map(|ConnectInfo(addr)| addr.ip())
 }
 
+/// Extracts an optional incoming W3C `traceparent` HTTP header value.
+pub(crate) fn extract_traceparent(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(TRACEPARENT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Echoes the propagated W3C `traceparent` value on an HTTP response when present.
+pub(crate) fn attach_traceparent(resp: &mut Response, traceparent: Option<&str>) {
+    if let Some(tp) = traceparent
+        && let Ok(val) = HeaderValue::from_str(tp)
+    {
+        resp.headers_mut()
+            .insert(HeaderName::from_static(TRACEPARENT_HEADER), val);
+    }
+}
+
 /// `GET /balance` (GET-only).
 async fn handle_balance(
     State(engine): State<Arc<GatewayEngine>>,
@@ -672,6 +693,7 @@ async fn handle_rate(
 async fn handle_send_get(
     State(engine): State<Arc<GatewayEngine>>,
     extensions: Extensions,
+    headers: HeaderMap,
     uri: Uri,
 ) -> Response {
     engine
@@ -682,6 +704,7 @@ async fn handle_send_get(
 
     let mut req = MtSubmitRequest {
         peer_ip: peer_ip_opt(&extensions),
+        traceparent: extract_traceparent(&headers),
         ..Default::default()
     };
 
@@ -714,6 +737,7 @@ async fn handle_send_post(
 
     let mut req = MtSubmitRequest {
         peer_ip: peer_ip_opt(&extensions),
+        traceparent: extract_traceparent(&headers),
         ..Default::default()
     };
 
@@ -794,7 +818,9 @@ async fn finish_legacy_send(engine: &GatewayEngine, req: MtSubmitRequest) -> Res
                 .custom_message_id
                 .map(|s| s.into_string())
                 .unwrap_or_else(|| res.msg_id.to_string());
-            text_response(StatusCode::OK, format!("Success \"{id_str}\""))
+            let mut resp = text_response(StatusCode::OK, format!("Success \"{id_str}\""));
+            attach_traceparent(&mut resp, res.traceparent.as_deref());
+            resp
         }
         Err(err) => {
             engine

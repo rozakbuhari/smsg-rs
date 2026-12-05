@@ -45,6 +45,7 @@ fn sample_part(cid: &str, priority: u8, parent: Uuid, part_no: u8) -> MtPart {
         sar_ref: None,
         created_at: Utc::now(),
         expires_at: None,
+        traceparent: None,
     }
 }
 
@@ -78,6 +79,7 @@ fn sample_dlr_origin(cid: &str) -> DlrOrigin {
         method: HttpMethod::Post,
         level: DlrLevel::All,
         connector: Cid::new(cid).unwrap(),
+        traceparent: None,
     }
 }
 

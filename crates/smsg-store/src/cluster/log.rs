@@ -14,7 +14,7 @@ use futures_util::future::try_join_all;
 use futures_util::{FutureExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use smsg_core::{Cid, Uid};
+use smsg_core::{Cid, TRACEPARENT_HEADER, Uid};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -529,6 +529,9 @@ impl MessageLog for ClusterMessageLog {
                 NATS_MSG_ID_HEADER,
                 format!("{}:{}", part.parent_msg_id, part.part_no),
             );
+            if let Some(ref tp) = part.traceparent {
+                headers.insert(TRACEPARENT_HEADER, tp.as_str());
+            }
 
             let payload = ClusterQueuePayload {
                 part,
@@ -597,7 +600,7 @@ impl MessageLog for ClusterMessageLog {
 
         let mut leased = Vec::with_capacity(raw_msgs.len());
         for msg in raw_msgs {
-            let payload: ClusterQueuePayload = match bincode::deserialize(&msg.payload) {
+            let mut payload: ClusterQueuePayload = match bincode::deserialize(&msg.payload) {
                 Ok(p) => p,
                 Err(e) => {
                     warn!(partition = ?key, error = %e, "corrupt MT payload in JetStream; terminating");
@@ -605,6 +608,15 @@ impl MessageLog for ClusterMessageLog {
                     continue;
                 }
             };
+            if payload.part.traceparent.is_none()
+                && let Some(tp) = msg
+                    .headers
+                    .as_ref()
+                    .and_then(|h| h.get(TRACEPARENT_HEADER))
+                    .map(|v| v.as_str().to_owned())
+            {
+                payload.part.traceparent = Some(tp);
+            }
 
             let attempts = msg
                 .info()

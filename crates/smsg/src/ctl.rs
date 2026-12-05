@@ -85,6 +85,12 @@ pub enum CtlCommand {
         #[command(subcommand)]
         cmd: DlqCommand,
     },
+    /// Show recent structured security and control-plane audit events.
+    Audit {
+        /// Maximum number of recent audit events to fetch.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// Start an interactive jcli-style admin shell.
     Shell,
 }
@@ -457,6 +463,42 @@ struct BanResponse {
     unbound_sessions: usize,
 }
 
+#[derive(Debug, Deserialize)]
+struct AuditEventDto {
+    #[serde(default)]
+    ts: String,
+    #[serde(default)]
+    event: String,
+    #[serde(default)]
+    actor: String,
+    #[serde(default)]
+    resource_type: String,
+    #[serde(default)]
+    resource_id: String,
+    #[serde(default)]
+    resource: Option<String>,
+    #[serde(default)]
+    outcome: String,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+impl AuditEventDto {
+    fn resource_display(&self) -> String {
+        if let Some(ref r) = self.resource
+            && !r.is_empty()
+        {
+            return r.clone();
+        }
+        match (self.resource_type.is_empty(), self.resource_id.is_empty()) {
+            (false, false) => format!("{}:{}", self.resource_type, self.resource_id),
+            (false, true) => self.resource_type.clone(),
+            (true, false) => self.resource_id.clone(),
+            (true, true) => "-".to_owned(),
+        }
+    }
+}
+
 // ── HTTP Client ──────────────────────────────────────────────────────────────
 
 /// HTTP client for the `smsg` Admin REST API.
@@ -660,6 +702,7 @@ pub async fn execute_command(client: &AdminClient, cmd: &CtlCommand, json: bool)
         CtlCommand::Connectors { cmd } => execute_connectors(client, cmd, json).await,
         CtlCommand::Routes { cmd } => execute_routes(client, cmd, json).await,
         CtlCommand::Dlq { cmd } => execute_dlq(client, cmd, json).await,
+        CtlCommand::Audit { limit } => execute_audit(client, *limit, json).await,
         CtlCommand::Shell => bail!("interactive shell must be started via run_ctl"),
     }
 }
@@ -1206,6 +1249,44 @@ async fn execute_dlq(client: &AdminClient, cmd: &DlqCommand, json: bool) -> Resu
     }
 }
 
+async fn execute_audit(client: &AdminClient, limit: Option<usize>, json: bool) -> Result<String> {
+    let mut query = Vec::new();
+    if let Some(n) = limit {
+        query.push(("limit", n.to_string()));
+    }
+    let val = client.get(&["admin", "audit"], &query).await?;
+    if json {
+        return pretty_json(&val);
+    }
+    let events_val = match &val {
+        Value::Array(_) => val,
+        Value::Object(map) => map
+            .get("events")
+            .or_else(|| map.get("entries"))
+            .cloned()
+            .unwrap_or(Value::Array(Vec::new())),
+        _ => Value::Array(Vec::new()),
+    };
+    let events: Vec<AuditEventDto> =
+        serde_json::from_value(events_val).context("failed to decode audit events list")?;
+    let mut table = AsciiTable::new(["TS", "EVENT", "ACTOR", "RESOURCE", "OUTCOME", "DETAIL"]);
+    for e in &events {
+        table.add_row([
+            e.ts.clone(),
+            e.event.clone(),
+            e.actor.clone(),
+            e.resource_display(),
+            e.outcome.clone(),
+            e.detail
+                .as_deref()
+                .filter(|d| !d.is_empty())
+                .unwrap_or("-")
+                .to_owned(),
+        ]);
+    }
+    Ok(table.render_with_empty("No audit events recorded."))
+}
+
 // ── Interactive Shell (jcli-style REPL) ──────────────────────────────────────
 
 const SHELL_HELP: &str = "\
@@ -1217,6 +1298,7 @@ Available commands:
   connectors list|start|stop|delete ...
   routes list-mt|list-mo|delete-mt|delete-mo|test ...
   dlq list|replay|purge ...
+  audit [--limit <n>]                    Show recent security and control-plane audit events
   <cmd> --help                           Show detailed flags for a command
   help                                   Show this message
   exit | quit                            Exit the shell";
@@ -2323,6 +2405,42 @@ mod tests {
                         },
                     ),
                 )
+                .route(
+                    "/admin/audit",
+                    get(
+                        |State(st): State<MockState>,
+                         headers: HeaderMap,
+                         Query(q): Query<HashMap<String, String>>| async move {
+                            if let Err(r) = check_auth(&headers, &st.expected_token) {
+                                return r;
+                            }
+                            let limit: usize =
+                                q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(50);
+                            let mut events = vec![
+                                serde_json::json!({
+                                    "ts": "2026-12-05T14:00:00Z",
+                                    "event": "user.ban",
+                                    "actor": "admin_token",
+                                    "resource_type": "user",
+                                    "resource_id": "u1",
+                                    "outcome": "ok",
+                                    "detail": "unbound_sessions=2"
+                                }),
+                                serde_json::json!({
+                                    "ts": "2026-12-05T13:55:00Z",
+                                    "event": "admin.auth_failed",
+                                    "actor": "anonymous",
+                                    "resource_type": "admin_api",
+                                    "resource_id": "/admin/users",
+                                    "outcome": "denied",
+                                    "detail": null
+                                }),
+                            ];
+                            events.truncate(limit);
+                            Json(events).into_response()
+                        },
+                    ),
+                )
                 .with_state(state.clone());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
@@ -2715,5 +2833,57 @@ exit
         assert!(stdout.contains("\"node_id\": \"node-a\""));
         assert!(stderr.contains("User 'ghost' not found"));
         assert!(stderr.contains("Already inside interactive shell."));
+    }
+
+    #[tokio::test]
+    async fn e2e_audit_table_and_json_output() {
+        let parsed = SmsgctlCli::try_parse_from(["smsgctl", "audit", "--limit", "10"])
+            .expect("parse smsgctl audit");
+        assert!(matches!(
+            parsed.args.command,
+            CtlCommand::Audit { limit: Some(10) }
+        ));
+
+        let (base_url, _state) = spawn_mock_admin("audit-token").await;
+        let client = AdminClient::new(
+            &base_url,
+            Some("audit-token".to_owned()),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let table = execute_command(&client, &CtlCommand::Audit { limit: Some(10) }, false)
+            .await
+            .expect("audit table");
+        for expected in [
+            "TS",
+            "EVENT",
+            "ACTOR",
+            "RESOURCE",
+            "OUTCOME",
+            "DETAIL",
+            "2026-12-05T14:00:00Z",
+            "user.ban",
+            "admin_token",
+            "user:u1",
+            "ok",
+            "unbound_sessions=2",
+            "admin.auth_failed",
+            "admin_api:/admin/users",
+            "denied",
+        ] {
+            assert!(
+                table.contains(expected),
+                "expected '{expected}' in audit table:\n{table}"
+            );
+        }
+
+        // Respects --limit query param and --json mode
+        let json_out = execute_command(&client, &CtlCommand::Audit { limit: Some(1) }, true)
+            .await
+            .expect("audit json");
+        let arr: Vec<Value> = serde_json::from_str(&json_out).expect("valid json array");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["event"], "user.ban");
     }
 }

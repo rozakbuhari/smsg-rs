@@ -54,6 +54,8 @@ pub enum DlrOrigin {
         method: HttpMethod,
         level: DlrLevel,
         connector: Cid,
+        #[serde(default)]
+        traceparent: Option<String>,
     },
     Smpps {
         system_id: CompactString,
@@ -96,6 +98,9 @@ pub struct MtPart {
     pub sar_ref: Option<u16>,
     pub created_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
+    /// Optional W3C `traceparent` header propagated across ingress -> queue -> egress -> DLR.
+    #[serde(default)]
+    pub traceparent: Option<String>,
 }
 
 /// Atomic ingress submission envelope containing 1..N segments plus optional billing/DLR metadata.

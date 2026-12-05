@@ -41,6 +41,9 @@ credit_lease_chunk = 100
 [security]
 allow_private_webhooks = false
 allowed_webhook_cidrs = []
+# Optional HMAC-SHA256 shared secret for signing outbound DLR, MO, and interceptor webhooks.
+# Override in production via SMSG_WEBHOOK_SIGNING_SECRET environment variable.
+# webhook_signing_secret = "change-me-to-a-strong-webhook-secret"
 
 [compat]
 jasmin_rest_quirks = true
@@ -55,3 +58,14 @@ billing_smpps = true
 level = "info"
 json = true
 log_privacy = true
+# Optional append-only JSONL file for structured security & control-plane audit logs.
+# Override in production via SMSG_AUDIT_LOG_PATH environment variable.
+# audit_log_path = "/var/log/smsg/audit.jsonl"
+
+# Optional OpenTelemetry OTLP distributed tracing (zero overhead when otlp_endpoint is unset):
+# [telemetry]
+# # Override in production via OTEL_EXPORTER_OTLP_ENDPOINT environment variable.
+# otlp_endpoint = "http://otel-collector:4318/v1/traces"
+# # Override via OTEL_SERVICE_NAME environment variable.
+# service_name = "smsg-rs"
+# sample_ratio = 1.0

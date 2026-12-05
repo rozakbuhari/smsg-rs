@@ -144,7 +144,15 @@ async fn dispatch_mo_failover(
                     warn!(http_cid = %http_cid, "MO HTTP connector not found in snapshot");
                     continue;
                 };
-                if throw_http_mo(&http_conn.base_url, http_conn.method, &payload, config).await {
+                if throw_http_mo(
+                    &http_conn.base_url,
+                    http_conn.method,
+                    &payload,
+                    None,
+                    config,
+                )
+                .await
+                {
                     return;
                 }
             }
@@ -202,7 +210,14 @@ async fn dispatch_mo_target(
                 return;
             };
             let payload = build_http_mo_payload(routable, final_body);
-            let _ = throw_http_mo(&http_conn.base_url, http_conn.method, &payload, config).await;
+            let _ = throw_http_mo(
+                &http_conn.base_url,
+                http_conn.method,
+                &payload,
+                None,
+                config,
+            )
+            .await;
         }
     }
 }

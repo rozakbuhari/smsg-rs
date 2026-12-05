@@ -328,7 +328,8 @@ cargo llvm-cov nextest -p smsg-smpp -p smsg-engine -E 'not binary(cluster_ha_and
 
 - **Zero `pickle` execution:** `smsg-rs` refuses Python pickle payloads (CWE-502) at every boundary.
 - **Credential hardening:** Argon2id hashing with bounded concurrency (`Semaphore`), keyed-BLAKE3 `auth_epoch` verification cache (`0 ms` revocation lag), and per-IP failure rate limiting.
-- **SSRF-safe webhooks:** Outbound DLR, MO, and interceptor webhooks block private, loopback, link-local, CGNAT/Tailscale, and IPv4-mapped IPv6 targets with redirects disabled by default (`[security].allow_private_webhooks = false`).
+- **SSRF-safe, HMAC-signed webhooks:** Outbound DLR, MO, and interceptor webhooks block private, loopback, link-local, CGNAT/Tailscale, and IPv4-mapped IPv6 targets with redirects disabled by default (`[security].allow_private_webhooks = false`), and support optional HMAC-SHA256 signing (`X-Smsg-Timestamp` + `X-Smsg-Signature`) via `[security].webhook_signing_secret` / `SMSG_WEBHOOK_SIGNING_SECRET`.
+- **Structured audit trail & OpenTelemetry tracing:** Every Admin API mutation and auth denial is recorded under `target = "smsg_audit"`, queryable via `GET /admin/audit` / `smsgctl audit`, and optionally persisted to an append-only JSONL file (`[logging].audit_log_path`) without logging secrets. W3C `traceparent` headers propagate end-to-end across HTTP/REST/gRPC/SMPP → WAL/JetStream → SMSC → outbound webhooks, with optional OTLP HTTP/protobuf export (`[telemetry].otlp_endpoint` / `OTEL_EXPORTER_OTLP_ENDPOINT`).
 - **Privacy by default:** `[logging].log_privacy = true` redacts SMS message bodies and credentials from structured logs.
 - **Supply chain:** `cargo-deny` enforces `MIT OR Apache-2.0` licensing (blocking GPL/AGPL/MPL crates) and RustSec advisory checks on every commit.
 

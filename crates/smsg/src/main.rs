@@ -4,6 +4,11 @@ mod migrate;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use config::AppConfig;
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_otlp::WithExportConfig;
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::propagation::TraceContextPropagator;
+use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 use smsg_core::PasswordHash;
 use smsg_engine::GatewayEngine;
 use smsg_http::{admin_router, bind_reuseport_listener, legacy_router, rest_router};
@@ -18,6 +23,8 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Parser)]
 #[command(
@@ -240,8 +247,29 @@ async fn main() -> Result<()> {
     }
 }
 
-fn init_tracing(level: &str, json: bool) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
+struct TelemetryGuard {
+    tracer_provider: Option<SdkTracerProvider>,
+}
+
+impl TelemetryGuard {
+    fn shutdown(mut self) {
+        if let Some(provider) = self.tracer_provider.take()
+            && let Err(err) = provider.shutdown()
+        {
+            eprintln!("warning: failed to shut down OpenTelemetry tracer provider: {err}");
+        }
+    }
+}
+
+impl Drop for TelemetryGuard {
+    fn drop(&mut self) {
+        if let Some(provider) = self.tracer_provider.take() {
+            let _ = provider.shutdown();
+        }
+    }
+}
+
+fn init_plain_tracing(filter: EnvFilter, json: bool) {
     if json {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
@@ -249,6 +277,82 @@ fn init_tracing(level: &str, json: bool) {
             .try_init();
     } else {
         let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    }
+}
+
+fn init_tracing(
+    level: &str,
+    json: bool,
+    telemetry: Option<&config::TelemetryConfig>,
+) -> TelemetryGuard {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
+
+    let Some(tel) = telemetry else {
+        init_plain_tracing(filter, json);
+        return TelemetryGuard {
+            tracer_provider: None,
+        };
+    };
+
+    let Some(endpoint) = tel
+        .otlp_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        init_plain_tracing(filter, json);
+        return TelemetryGuard {
+            tracer_provider: None,
+        };
+    };
+
+    let exporter = match opentelemetry_otlp::SpanExporter::builder()
+        .with_http()
+        .with_endpoint(endpoint)
+        .build()
+    {
+        Ok(exp) => exp,
+        Err(err) => {
+            eprintln!(
+                "warning: failed to initialize OTLP span exporter ({endpoint}): {err}; falling back to plain tracing"
+            );
+            init_plain_tracing(filter, json);
+            return TelemetryGuard {
+                tracer_provider: None,
+            };
+        }
+    };
+
+    opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+
+    let resource = Resource::builder()
+        .with_service_name(tel.service_name.clone())
+        .build();
+    let provider = SdkTracerProvider::builder()
+        .with_batch_exporter(exporter)
+        .with_sampler(Sampler::TraceIdRatioBased(tel.sample_ratio))
+        .with_resource(resource)
+        .build();
+    opentelemetry::global::set_tracer_provider(provider.clone());
+
+    let otel_layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("smsg-rs"));
+
+    if json {
+        let _ = tracing_subscriber::registry()
+            .with(filter)
+            .with(otel_layer)
+            .with(tracing_subscriber::fmt::layer().json())
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::registry()
+            .with(filter)
+            .with(otel_layer)
+            .with(tracing_subscriber::fmt::layer())
+            .try_init();
+    }
+
+    TelemetryGuard {
+        tracer_provider: Some(provider),
     }
 }
 
@@ -275,7 +379,11 @@ async fn wait_for_shutdown_signal() {
 
 async fn cmd_run(config_path: PathBuf) -> Result<()> {
     let app_cfg = AppConfig::load(&config_path)?;
-    init_tracing(&app_cfg.logging.level, app_cfg.logging.json);
+    let telemetry_guard = init_tracing(
+        &app_cfg.logging.level,
+        app_cfg.logging.json,
+        Some(&app_cfg.telemetry),
+    );
 
     let engine_cfg = app_cfg.to_engine_config()?;
     let engine = if app_cfg.mode == "cluster" {
@@ -447,11 +555,12 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
 
     engine.shutdown().await;
     info!("smsg shutdown complete");
+    telemetry_guard.shutdown();
     Ok(())
 }
 
 async fn cmd_sim(sim: SimCommands) -> Result<()> {
-    init_tracing("info", false);
+    let _telemetry_guard = init_tracing("info", false, None);
     match sim {
         SimCommands::Smsc {
             bind,
@@ -770,5 +879,64 @@ postgres_url = "postgres://smsg:smsg@127.0.0.1:5432/smsg"
             }
             _ => panic!("expected Commands::Ctl"),
         }
+    }
+
+    #[test]
+    fn telemetry_security_and_audit_config_parses_and_validates() {
+        let tmp = std::env::temp_dir().join("smsg-test-telemetry-valid.toml");
+        std::fs::write(
+            &tmp,
+            r#"
+mode = "standalone"
+data_dir = "/tmp/smsg-test-data"
+[admin]
+insecure_dev_admin = true
+[security]
+webhook_signing_secret = "whsec-test-123"
+[logging]
+audit_log_path = "/tmp/smsg-test-audit.jsonl"
+[telemetry]
+otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
+service_name = "smsg-test"
+sample_ratio = 0.25
+"#,
+        )
+        .unwrap();
+        let cfg = AppConfig::load(&tmp).expect("valid telemetry config");
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(
+            cfg.telemetry.otlp_endpoint.as_deref(),
+            Some("http://127.0.0.1:4318/v1/traces")
+        );
+        assert_eq!(cfg.telemetry.service_name, "smsg-test");
+        assert!((cfg.telemetry.sample_ratio - 0.25).abs() < f64::EPSILON);
+
+        let eng_cfg = cfg.to_engine_config().expect("to_engine_config");
+        assert_eq!(
+            eng_cfg.webhook_signing_secret.as_deref(),
+            Some("whsec-test-123")
+        );
+        assert_eq!(
+            eng_cfg.audit_log_path.as_deref(),
+            Some(std::path::Path::new("/tmp/smsg-test-audit.jsonl"))
+        );
+
+        // Invalid sample_ratio > 1.0 must be rejected.
+        let tmp_bad = std::env::temp_dir().join("smsg-test-telemetry-bad-ratio.toml");
+        std::fs::write(
+            &tmp_bad,
+            r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[telemetry]
+sample_ratio = 1.5
+"#,
+        )
+        .unwrap();
+        let bad_res = AppConfig::load(&tmp_bad);
+        let _ = std::fs::remove_file(&tmp_bad);
+        assert!(bad_res.is_err());
     }
 }

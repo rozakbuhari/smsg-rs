@@ -1,6 +1,7 @@
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use smsg_sms::{DlrPduMode, SplitMethod};
+use std::path::PathBuf;
 
 /// Core runtime configuration for [`crate::GatewayEngine`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +42,12 @@ pub struct EngineConfig {
     pub log_privacy: bool,
     /// Preserve Jasmin REST API compatibility quirks.
     pub jasmin_rest_quirks: bool,
+    /// Optional shared secret for signing outbound DLR, MO, and interceptor webhooks with HMAC-SHA256.
+    #[serde(default)]
+    pub webhook_signing_secret: Option<String>,
+    /// Optional append-only JSONL file path for structured security & control-plane audit logs.
+    #[serde(default)]
+    pub audit_log_path: Option<PathBuf>,
 }
 
 impl Default for EngineConfig {
@@ -64,6 +71,8 @@ impl Default for EngineConfig {
             allowed_webhook_cidrs: Vec::new(),
             log_privacy: true,
             jasmin_rest_quirks: true,
+            webhook_signing_secret: None,
+            audit_log_path: None,
         }
     }
 }

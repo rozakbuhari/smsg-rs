@@ -3,7 +3,7 @@ use crate::ingress::{MtSource, MtSubmitRequest, schedule_md5_upgrade};
 use bytes::Bytes;
 use compact_str::CompactString;
 use smallvec::SmallVec;
-use smsg_core::{BindMode, CustomTlv, TlvValueType, Uid};
+use smsg_core::{BindMode, CustomTlv, TlvValueType, TraceContext, Uid};
 use smsg_smpp::{
     BindAuthResult, BindRequest, CommandStatus, DataSm, SessionInfo, SmppServerHandler, SubmitSm,
     SubmitSmOutcome, Tlv, find_tlv, tlv_tag,
@@ -131,6 +131,7 @@ impl SmppServerHandler for EngineSmppServerHandler {
             tags: SmallVec::new(),
             custom_tlvs,
             sar_ref,
+            traceparent: Some(TraceContext::new_root().to_traceparent()),
         };
 
         map_submit_result(self.engine.submit_mt(MtSource::Smpps, req).await)
@@ -172,6 +173,7 @@ impl SmppServerHandler for EngineSmppServerHandler {
             tags: SmallVec::new(),
             custom_tlvs,
             sar_ref,
+            traceparent: Some(TraceContext::new_root().to_traceparent()),
         };
 
         map_submit_result(self.engine.submit_mt(MtSource::Smpps, req).await)

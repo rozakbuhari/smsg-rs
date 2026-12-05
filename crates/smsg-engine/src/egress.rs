@@ -7,7 +7,7 @@ use crate::privacy::redact_content;
 use chrono::{Duration as ChronoDuration, Utc};
 use compact_str::CompactString;
 use parking_lot::RwLock;
-use smsg_core::{Cid, DlrMsgIdBase, Money, SmppClientConfig};
+use smsg_core::{Cid, DlrMsgIdBase, Money, SmppClientConfig, TraceContext};
 use smsg_router::{GatewaySnapshot, SnapshotStore};
 use smsg_smpp::{
     CommandStatus, PduBody, SmppClientError, SmppClientHandle, SmppClientSession, SmppClientState,
@@ -26,7 +26,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{Instrument, debug, info, info_span, warn};
 
 /// Returns Jasmin's `submit_error_retrial` policy `(max_retries, delay_secs)` for an SMPP status code.
 ///
@@ -666,6 +666,26 @@ async fn run_connector_egress_worker(
 }
 
 async fn process_leased_part(leased: LeasedPart, ctx: &EgressWorkerCtx) {
+    let trace_id = leased
+        .part
+        .traceparent
+        .as_deref()
+        .and_then(TraceContext::parse)
+        .map(|tc| tc.trace_id_hex());
+    let span = info_span!(
+        "egress_submit",
+        cid = %ctx.cfg.cid,
+        msg_id = %leased.part.parent_msg_id,
+        part_no = leased.part.part_no,
+        trace_id = trace_id.as_deref().unwrap_or("")
+    );
+
+    process_leased_part_inner(leased, ctx)
+        .instrument(span)
+        .await;
+}
+
+async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
     let cfg = &ctx.cfg;
     let handles = &ctx.handles;
     let rr_cursor = &ctx.rr_cursor;
