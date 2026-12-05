@@ -1,65 +1,330 @@
 # smsg-rs
 
-High-throughput, carrier-grade SMS gateway written in Rust, designed as a client-level drop-in replacement for [Jasmin SMS Gateway](https://github.com/jookies/jasmin) with modern performance, horizontal scalability, and high availability.
+[![CI](https://github.com/rozakbuhari/smsg-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/rozakbuhari/smsg-rs/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/tag/rozakbuhari/smsg-rs?label=release)](https://github.com/rozakbuhari/smsg-rs/tags)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![Rust](https://img.shields.io/badge/rust-1.90%2B%20(edition%202024)-orange.svg)](rust-toolchain.toml)
 
-> **Non-Affiliation Notice:** `smsg-rs` is an independent clean-room Rust implementation inspired by Jasmin SMS Gateway (Apache-2.0). It is not affiliated with or endorsed by Jookies LTD.
+**High-throughput, carrier-grade SMS gateway in Rust** — built as a client-level drop-in replacement for [Jasmin SMS Gateway](https://github.com/jookies/jasmin) with modern multi-core performance, horizontal active-active scaling, fenced High Availability, and a streaming gRPC v2 API.
 
-## Key Capabilities (Milestone 1 — Standalone Engine)
+> **Non-Affiliation Notice:** `smsg-rs` is an independent clean-room Rust implementation inspired by Jasmin SMS Gateway (Apache-2.0). It is not affiliated with or endorsed by Jookies LTD. See [NOTICE](NOTICE).
 
-- **Single Static Binary:** Replaces Jasmin's 7-process Python/Twisted/RabbitMQ/Redis/Celery topology with one multi-core Tokio binary (`fjall` rotating WAL + SQLite).
-- **Jasmin Client Drop-In Compatibility:**
-  - Legacy HTTP API (`:1401`): `/send`, `/rate`, `/balance`, `/ping`, `/metrics` (exact Grafana dashboard metric names)
-  - REST API (`:1402`): `/ping`, `/secure/{balance,rate,send,sendbatch}` + native high-speed batch execution
-  - Modern HTTP/2 `/v2/messages` & `/v2/messages:batch`, plus Bearer-authenticated Admin API (`:8991`)
-  - SMPP v3.4/v5.0 Server (`:2775`, optional TLS `:2776`) & Multi-Bind Client Connectors
-  - Outbound HTTP DLR & MO Throwers (`ACK/Jasmin` contract, SSRF-guarded)
-- **Carrier-Grade Engineering:**
-  - Lenient zero-copy SMPP codec tolerating real-world carrier quirks
-  - Lock-free compiled routing (`ArcSwap`: 10-way E.164 digit trie + `RegexSet` + `RoaringBitmap`)
-  - Zero-tombstone rotating WAL segments with dual-buffer ping-pong group commit
-  - Hourly Bloom-filtered DLR rendezvous store (race-free `deliver_sm`-before-`submit_sm_resp` + duplicate-safe `Dispatched` sentinel)
-  - Clean-room 3GPP TS 23.038 GSM-7 / UCS-2 / Latin-1 codecs with escape/surrogate-safe splitting and any-order MO reassembly
+---
 
-## Key Capabilities (Milestone 2 — Active-Active Cluster & gRPC v2)
+## Table of Contents
 
-- **Two modes, one binary:** `mode = "standalone"` (`fjall` + SQLite) or `mode = "cluster"`, where any number of identical nodes share **NATS JetStream** (WorkQueue `SMSG_MT`, KV `SMSG_LEASES` / `SMSG_NODES` / DLR rendezvous) and **PostgreSQL** (control plane + billing ledger).
-- **Fenced SMSC bind leasing:** every connector bind slot is a CAS-renewed JetStream KV lease.
-  - Fair split across live nodes (8 binds on 2 nodes = 4 + 4), rebalanced automatically when a node joins or leaves.
-  - Proactive self-fencing before the lease TTL, and unbind-before-release, so single-bind SMSCs never see `ESME_RALYBND`.
-- **Cross-node DLR/MO return routing:** receipts are correlated wherever they arrive, even before `submit_sm_resp`. Deliveries for an ESME bound on another node go through the `SMSG_ESME_DELIVER` stream.
-- **Credit-lease billing:** each node spends a local `AtomicI64` credit chunk leased from PostgreSQL. A `FOR UPDATE SKIP LOCKED` reaper returns credit from crashed nodes.
-- **gRPC v2 API (`:50051`, `proto/smsg/v2/gateway.proto`):** `Ping`, `GetBalance`, `CheckRate`, `Submit`, `SubmitBatch`, and pipelined bidirectional `StreamSubmit`.
-- **Deployment:** `deploy/docker/Dockerfile`, `deploy/docker-compose.cluster.yml` (2 smsg nodes + 3-node NATS JetStream cluster + Postgres + HAProxy + Prometheus), and a Helm chart in `deploy/helm/smsg-rs`.
+- [Why smsg-rs?](#why-smsg-rs)
+- [Architecture](#architecture)
+- [Features](#features)
+- [Benchmarks](#benchmarks)
+- [Quick Start](#quick-start)
+  - [Standalone Mode (Single Binary)](#standalone-mode-single-binary)
+  - [Active-Active Cluster (Docker Compose)](#active-active-cluster-docker-compose)
+  - [Kubernetes (Helm)](#kubernetes-helm)
+  - [Built-in Simulators & Load Generators](#built-in-simulators--load-generators)
+- [API Examples](#api-examples)
+- [Migrating from Jasmin](#migrating-from-jasmin)
+- [Workspace Layout](#workspace-layout)
+- [Documentation](#documentation)
+- [Development & Testing](#development--testing)
+- [Security](#security)
+- [Contributing](#contributing)
+- [License](#license)
 
-## Key Capabilities (Milestone 3 — Egress Optimization, Migration & Operations)
+---
 
-- **Persistent JetStream Pull Egress:** Dedicated egress NATS connection, lazy per-partition pull streams with non-blocking `try_recv()`, zero-lost-wakeup arrival signals, 64-way sharded in-flight tracking, and immediate unleased-message NAKs on slot release/shutdown — pushing 2-node cluster egress drain to **145k–155k msg/s** (**100% real-time parity** at 121k msg/s simultaneous ingress+egress) while each node uses ~24% of its 4 vCPUs.
-- **Pickle-Free Jasmin Migration & Declarative Config Sync:** `smsg migrate jasmin` converts Jasmin `jcli` text dumps or JSON exports into `smsg-rs` config (explicitly refusing binary Python pickle files for CWE-502 safety, preserving legacy MD5 hashes for zero-reset login upgrade, and flagging `EvalPyFilter` replacements). `smsg config export` and `smsg config apply [--dry-run]` sync full snapshots across standalone SQLite or cluster PostgreSQL.
-- **Observability & Documentation:** Bundled Grafana dashboard (`deploy/grafana/smsg-overview.json`) wired to Jasmin-compatible Prometheus metrics, plus full guides in [docs/architecture.md](docs/architecture.md), [docs/migrating-from-jasmin.md](docs/migrating-from-jasmin.md), [docs/cluster-ha-runbook.md](docs/cluster-ha-runbook.md), and [docs/api-reference.md](docs/api-reference.md).
+## Why smsg-rs?
 
-## Headline Numbers (i7-14700K, details in [bench/RESULTS.md](bench/RESULTS.md))
+| Area | Jasmin (Python 0.12) | `smsg-rs` |
+|---|---|---|
+| **Runtime & Topology** | 7 processes (`jasmind`, `dlrlookupd`, `dlrd`, `deliversmd`, `interceptord`, `restapi`, `celery`) + RabbitMQ + Redis | **One static binary** (Tokio work-stealing + lock-free per-bind actors) |
+| **Deployment Modes** | Always requires RabbitMQ + Redis | **Standalone**: zero external deps (`fjall` WAL + SQLite). **Cluster**: NATS JetStream + PostgreSQL |
+| **Serialization & Safety** | `pickle` across queues, Redis, and config stores (RCE risk) | Strictly typed `serde`/`bincode` envelopes; zero code-executing deserialization |
+| **Routing Engine** | Sequential `O(N)` Python `re` scanning | Lock-free compiled snapshot (`ArcSwap`): E.164 digit trie + `RegexSet` + `RoaringBitmap` (< 0.5 µs) |
+| **Throughput** | ~1.5k–5k msg/s per node | **120k–254k msg/s** durable per 8-vCPU node (fsync / JetStream enabled) |
+| **High Availability** | Single-node state; SMPP client connector is a SPOF | Stateless active-active ingress, fenced KV leases, dynamic bind rebalancing, zero-`ESME_RALYBND` rolling deploys |
+| **Rate Limiting** | Inter-arrival delta with zero burst | Lock-free GCRA (`governor`) with configurable burst + AIMD congestion backoff |
 
-| Path | Result |
-|---|---|
-| SMPP ingest → durable WAL → 8-bind SMSC (standalone, 8 vCPU) | 119,870 msg/s, p99 3.35 ms |
-| HTTP `/send` (standalone, 8 vCPU) | 191,327 RPS, p99 2.64 ms |
-| gRPC `StreamSubmit` durable ingest (standalone, 8 vCPU) | 253,884 msg/s, p99 3.57 ms |
-| gRPC durable ingest, 2-node cluster (4 + 4 vCPU, peak burst) | 235,937 msg/s, p99 10.8 ms |
-| Simultaneous ingress + egress, 2-node cluster (0 ms SMSC) | 121,033 msg/s in / 120,954 msg/s out (100% parity, 0 backlog) |
-| Cluster egress drain (JetStream → 8-bind SMSC, 2 nodes) | 144,887 msg/s avg / 155,731 msg/s peak (NATS-bound, nodes ~24% CPU) |
-| Rolling deploy, single-bind SMSC takeover | 13 ms takeover, 97 ms +20 MTs, 0 `ESME_RALYBND` |
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Clients["Client Ingress"]
+        HTTP["Legacy HTTP :1401\n/send /rate /balance /ping /metrics"]
+        REST["REST & v2 HTTP :1402\n/secure/* & /v2/messages"]
+        GRPC["gRPC v2 :50051\nUnary / Batch / StreamSubmit"]
+        SMPP["SMPP v3.4/v5.0 :2775\n(Optional TLS :2776)"]
+    end
+
+    subgraph Engine["smsg Node (Stateless Ingress + Fenced Egress)"]
+        PIPE["9-Step MT Pipeline\nAuthCache -> Encode/Split -> GCRA -> Webhook -> Compiled Router -> Ledger"]
+        HA["ConnectorLeaseController\nFenced KV Slot Leases & Auto-Rebalance"]
+        DLR["DLR & MO Engine\nRace-Free Rendezvous + Any-Order MO Reassembly"]
+    end
+
+    subgraph Storage["Pluggable Storage Backbone"]
+        SA["Standalone Mode\nfjall Rotating WAL + SQLite"]
+        CL["Cluster Mode\nNATS JetStream + PostgreSQL"]
+    end
+
+    subgraph Upstream["Upstream & Callbacks"]
+        SMSC["Multi-Bind SMPP SMSCs"]
+        WH["HTTP DLR / MO Webhooks\n(SSRF-Guarded, ACK/Jasmin)"]
+    end
+
+    HTTP --> PIPE
+    REST --> PIPE
+    GRPC --> PIPE
+    SMPP --> PIPE
+    PIPE --> SA
+    PIPE --> CL
+    SA --> HA
+    CL --> HA
+    HA --> SMSC
+    SMSC --> DLR
+    DLR --> WH
+    DLR --> SMPP
+```
+
+---
+
+## Features
+
+### Drop-In Jasmin Compatibility & Modern APIs
+- **Legacy HTTP API (`:1401`):** `/send`, `/rate`, `/balance`, `/ping` (`Jasmin/PONG`), and `/metrics` emitting Jasmin-compatible Prometheus metric names (`httpapi_*`, `smppsapi_*`, `smppc_*`).
+- **REST API (`:1402`):** `/ping`, `/secure/{balance,rate,send,sendbatch}` (with configurable `compat.jasmin_rest_quirks`) plus modern HTTP/2 `/v2/messages` and `/v2/messages:batch`.
+- **gRPC v2 API (`:50051`):** `tonic` service defined in [proto/smsg/v2/gateway.proto](proto/smsg/v2/gateway.proto) supporting `Ping`, `GetBalance`, `CheckRate`, `Submit`, `SubmitBatch`, and pipelined bidirectional `StreamSubmit`.
+- **SMPP v3.4 / v5.0 Server (`:2775`, TLS `:2776`) & Client Connectors:** Lenient zero-copy `Bytes`-backed codec tolerating real-world carrier quirks, TX/RX/TRX multi-bind routing, live TLS certificate hot-reload, and strict state/timer enforcement.
+- **Admin REST API (`:8991`):** Constant-time Bearer-authenticated CRUD for groups, users, quotas, SMPP/HTTP connectors, filters, MT/MO routes, webhook interceptors, live session unbind/ban, and stats.
+
+### Carrier-Grade Core
+- **Clean-Room 3GPP TS 23.038 Codecs:** GSM-7, UCS-2, and Latin-1 encoding with escape-pair (`0x1B`) and UTF-16 surrogate-safe segmentation (`SAR` / 8-bit `UDH` / `message_payload`) and any-order multipart MO reassembly.
+- **Compiled Lock-Free Routing:** Atomic `ArcSwap` snapshots supporting all 10 Jasmin standard filters (`Transparent`, `Connector`, `User`, `Group`, `SourceAddr`, `DestinationAddr`, `ShortMessage`, `DateInterval`, `TimeInterval`, `Tag`) plus 6 native fast filters (`Not`, `Any`, `PrefixList`, `Length`, `DataCoding`, `Tlv`) and HTTP/JSON webhook interceptors.
+- **Race-Free DLR & Billing:** Single atomic ingress batch commits message parts, fixed-point `i64` micro-unit billing reservation, and DLR registration — eliminating `deliver_sm`-before-`submit_sm_resp` races and duplicate receipt fan-out.
+
+### Active-Active Cluster & High Availability
+- **Fenced SMSC Bind Leasing:** Each connector bind slot is backed by a CAS-renewed JetStream KV lease with proactive self-fencing before TTL expiry and unbind-before-release so single-bind SMSCs never see `ESME_RALYBND`.
+- **Dynamic Bind Rebalancing:** Multi-bind connectors automatically split evenly across live nodes (e.g. `8+0 → 4+4` on join, `4+4 → 8+0` on leave).
+- **Persistent JetStream Pull Egress:** Dedicated egress NATS connection, lazy per-partition pull streams with non-blocking draining, 64-way sharded in-flight tracking, and immediate unleased-message NAKs on slot release.
+- **Cross-Node Return Routing & Credit Leasing:** Receipts and MOs are routed across `SMSG_ESME_DELIVER` to whichever node holds the target ESME bind; PostgreSQL credit-lease chunks keep billing lock-free on the hot path with a `FOR UPDATE SKIP LOCKED` crash reaper.
+
+---
+
+## Benchmarks
+
+Measured on Intel Core i7-14700K (Linux, NVMe, pinned CPUs, `--release`, full `SyncData` / JetStream FileStore durability enabled). Full methodology and profiles are in [bench/RESULTS.md](bench/RESULTS.md).
+
+| Workload | Configuration | Throughput | Latency |
+|---|---|---:|---|
+| **SMPP Server → WAL → 8-bind SMSC** | Standalone, 8 vCPU, `SyncData` ON | **119,870 msg/s** (262k burst) | p99 **3.35 ms** |
+| **Legacy HTTP `/send`** | Standalone, 8 vCPU, `SyncData` ON | **191,327 RPS** | p99 **2.64 ms** |
+| **gRPC v2 `StreamSubmit` (steady)** | Standalone, 8 vCPU, `SyncData` ON | **253,884 msg/s** (261k peak) | p50 **0.82 ms** / p99 **3.57 ms** |
+| **2-Node Cluster gRPC Ingest (peak)** | 4 + 4 vCPU, NATS R1 + Postgres | **235,937 msg/s** | p99 **10.8 ms** (165 MiB RSS/node) |
+| **2-Node Cluster Simultaneous In + Out** | 4 + 4 vCPU, 8 binds (4+4), 0 ms SMSC | **121,033 in / 120,954 out** | 100% real-time parity, 0 backlog |
+| **2-Node Cluster Egress Drain** | 4 + 4 vCPU, JetStream → 8-bind SMSC | **144,887 avg / 155,731 peak** | ~24% CPU/node (NATS-bound) |
+| **Single-Bind SMSC Rolling Takeover** | Docker NATS + Postgres chaos suite | **13 ms** takeover | +20 MTs in **97 ms**, `0` `ESME_RALYBND` |
+| **8-Bind Rebalance (Join / Leave)** | Docker NATS + Postgres chaos suite | `8+0 → 4+4` in **936 ms** | `4+4 → 8+0` in **54 ms**, `0` `ESME_RALYBND` |
+
+---
 
 ## Quick Start
 
+### Prerequisites
+
+- **From source:** Rust `1.90+` (Edition 2024; see [rust-toolchain.toml](rust-toolchain.toml)). No external `protoc` or `cmake` required (`protox` and `ring` are compiled in Rust).
+- **Cluster mode:** Docker + Docker Compose v2 (or NATS 2.11+ with JetStream and PostgreSQL 16+).
+
+### Standalone Mode (Single Binary)
+
 ```bash
+git clone https://github.com/rozakbuhari/smsg-rs.git
+cd smsg-rs
 cargo build --release -p smsg
-./target/release/smsg run -c config/smsg.example.toml                    # standalone
-docker compose -f deploy/docker-compose.cluster.yml up --build           # 2-node cluster
-./target/release/smsg sim grpc --target http://127.0.0.1:50051           # gRPC load generator
-./target/release/smsg migrate jasmin --input jcli.txt --output smsg.toml # safe Jasmin import
-./target/release/smsg config export -c smsg.toml -o snapshot.json        # declarative export
+
+# Validate configuration
+./target/release/smsg config check -c config/smsg.example.toml
+
+# Run standalone gateway (uses local fjall WAL + SQLite in data_dir)
+SMSG_ADMIN_TOKEN="dev-secret-token" \
+  ./target/release/smsg run -c config/smsg.example.toml
 ```
+
+Verify the gateway is up:
+
+```bash
+curl -fsS http://127.0.0.1:1401/ping
+# Jasmin/PONG
+```
+
+### Active-Active Cluster (Docker Compose)
+
+Boots 2 active-active `smsg` nodes, a 3-node NATS JetStream cluster, PostgreSQL 17, HAProxy (HTTP `:1401`, REST `:1402`, SMPP `:2775`, gRPC `:50051`), and Prometheus (`:9090`):
+
+```bash
+SMSG_ADMIN_TOKEN="change-me-to-a-strong-random-token" \
+  docker compose -f deploy/docker-compose.cluster.yml up -d --build
+
+curl -fsS http://127.0.0.1:1401/ping
+# Jasmin/PONG
+```
+
+Import [deploy/grafana/smsg-overview.json](deploy/grafana/smsg-overview.json) into Grafana for pre-built gateway, connector, queue, and cluster HA dashboards.
+
+### Kubernetes (Helm)
+
+```bash
+helm lint deploy/helm/smsg-rs
+helm install smsg deploy/helm/smsg-rs \
+  --namespace smsg --create-namespace \
+  --set admin.token="replace-with-strong-token" \
+  --set cluster.postgresUrl="postgres://smsg:smsg@postgres:5432/smsg"
+```
+
+### Built-in Simulators & Load Generators
+
+`smsg` ships with carrier-grade simulators in the same binary for local testing and capacity planning:
+
+```bash
+# Start a mock upstream SMPP SMSC with DLR generation
+./target/release/smsg sim smsc --bind 127.0.0.1:2776 --latency-ms 5 --dlr
+
+# Drive pipelined gRPC v2 streaming load
+./target/release/smsg sim grpc --target http://127.0.0.1:50051 \
+  --username demo --password change-me --streams 8 --in-flight 64 --duration-secs 10
+
+# Drive multi-bind SMPP ESME load
+./target/release/smsg sim esme --target 127.0.0.1:2775 \
+  --system-id demo --password change-me --binds 4 --window 512 --duration-secs 10
+
+# Drive HTTP/1.1 keep-alive load or run an HTTP DLR/MO webhook sink
+./target/release/smsg sim sink --bind 127.0.0.1:18080
+```
+
+---
+
+## API Examples
+
+### Legacy HTTP API (`:1401`)
+
+```bash
+# Send SMS
+curl "http://127.0.0.1:1401/send?username=demo&password=change-me&to=628123456789&from=ACME&content=Hello+from+smsg-rs"
+# Success "01960f3c-..."
+
+# Check balance
+curl "http://127.0.0.1:1401/balance?username=demo&password=change-me"
+```
+
+### REST API (`:1402`)
+
+```bash
+curl -u demo:change-me \
+  -H "Content-Type: application/json" \
+  -d '{"to":"628123456789","from":"ACME","content":"Hello REST"}' \
+  http://127.0.0.1:1402/secure/send
+```
+
+### Admin API (`:8991`)
+
+```bash
+# Live gateway stats
+curl -H "Authorization: Bearer dev-secret-token" \
+  http://127.0.0.1:8991/admin/stats
+```
+
+See [docs/api-reference.md](docs/api-reference.md) for complete Legacy HTTP, REST, HTTP `/v2`, gRPC v2, SMPP, and Admin API documentation.
+
+---
+
+## Migrating from Jasmin
+
+`smsg-rs` **never executes Python `pickle` files** (preventing CWE-502 deserialization RCE). Export your Jasmin configuration safely as `jcli` text or JSON and convert it cleanly:
+
+```bash
+# Convert Jasmin jcli dump or JSON export into smsg-rs config (preserves legacy MD5 passwords)
+./target/release/smsg migrate jasmin --input jasmin-export.txt --output smsg-bootstrap.toml
+
+# Declaratively export or apply live config snapshots (works on both SQLite & cluster PostgreSQL)
+./target/release/smsg config export -c smsg.toml -o snapshot.json
+./target/release/smsg config apply  -c smsg.toml -f snapshot.json --dry-run
+```
+
+Existing Jasmin users with MD5 hashes log in seamlessly without password resets and are automatically upgraded to Argon2id on first login. See [docs/migrating-from-jasmin.md](docs/migrating-from-jasmin.md) for the full cutover playbook and `EvalPyFilter` webhook replacement guide.
+
+---
+
+## Workspace Layout
+
+| Crate | Purpose |
+|---|---|
+| [`smsg-core`](crates/smsg-core) | Domain types, fixed-point `Money`, validated IDs, Argon2id + keyed-BLAKE3 `AuthCache`, error/status mapping |
+| [`smsg-sms`](crates/smsg-sms) | Clean-room 3GPP TS 23.038 GSM-7 / UCS-2 / Latin-1 codecs, escape/surrogate-safe splitting, DLR parsing, MO reassembly |
+| [`smsg-smpp`](crates/smsg-smpp) | Zero-copy lenient SMPP v3.4/v5.0 codec, SMPP server & multi-bind client session engines, hot-reloadable TLS |
+| [`smsg-router`](crates/smsg-router) | Lock-free compiled routing table (`ArcSwap` + E.164 digit trie + `RegexSet` + `RoaringBitmap`) and 16 filter types |
+| [`smsg-store`](crates/smsg-store) | Pluggable storage backends: standalone (`fjall` rotating WAL + SQLite) and cluster (NATS JetStream + PostgreSQL) |
+| [`smsg-engine`](crates/smsg-engine) | Core 9-step MT pipeline, egress manager, DLR/MO dispatchers, SSRF-safe webhooks, fenced cluster HA coordinator |
+| [`smsg-http`](crates/smsg-http) | Legacy HTTP (`:1401`), Jasmin REST & `/v2` (`:1402`), Bearer Admin API (`:8991`), Prometheus `/metrics` |
+| [`smsg-grpc`](crates/smsg-grpc) | `tonic` gRPC v2 service (`:50051`) built from `proto/smsg/v2/gateway.proto` with `protox` |
+| [`smsg-sim`](crates/smsg-sim) | High-speed in-tree SMPP SMSC simulator, ESME/HTTP/gRPC load generators, and webhook sink |
+| [`smsg`](crates/smsg) | Unified binary CLI (`run`, `sim`, `migrate`, `config`, `user`) |
+
+---
+
+## Documentation
+
+- [Architecture & Design](docs/architecture.md) — MT pipeline, storage engines, DLR rendezvous, and Jasmin bugs fixed by design
+- [API Reference](docs/api-reference.md) — Legacy HTTP, REST, HTTP `/v2`, gRPC v2, SMPP, and Admin APIs
+- [Migrating from Jasmin](docs/migrating-from-jasmin.md) — Safe pickle-free export, filter mapping, and rolling cutover
+- [Cluster & HA Operations Runbook](docs/cluster-ha-runbook.md) — NATS R3 + PostgreSQL sizing, rolling deploys, alerting, and DR
+- [Benchmark Methodology & Results](bench/RESULTS.md) — Standalone, cluster, and chaos verification numbers
+- [Grafana Dashboard](deploy/grafana/smsg-overview.json) — Ready-to-import Prometheus dashboard JSON
+
+---
+
+## Development & Testing
+
+```bash
+# Format, lint, and license/advisory audit
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo deny check
+
+# Full workspace test suite (includes real Docker NATS + PostgreSQL cluster chaos tests)
+cargo nextest run --workspace
+
+# SMPP server line coverage gate (>= 92% enforced in CI; currently 93.41% LCOV)
+cargo llvm-cov nextest -p smsg-smpp -p smsg-engine -E 'not binary(cluster_ha_and_chaos)' --lcov --output-path cov.lcov
+```
+
+---
+
+## Security
+
+- **Zero `pickle` execution:** `smsg-rs` refuses Python pickle payloads (CWE-502) at every boundary.
+- **Credential hardening:** Argon2id hashing with bounded concurrency (`Semaphore`), keyed-BLAKE3 `auth_epoch` verification cache (`0 ms` revocation lag), and per-IP failure rate limiting.
+- **SSRF-safe webhooks:** Outbound DLR, MO, and interceptor webhooks block private, loopback, link-local, CGNAT/Tailscale, and IPv4-mapped IPv6 targets with redirects disabled by default (`[security].allow_private_webhooks = false`).
+- **Privacy by default:** `[logging].log_privacy = true` redacts SMS message bodies and credentials from structured logs.
+- **Supply chain:** `cargo-deny` enforces `MIT OR Apache-2.0` licensing (blocking GPL/AGPL/MPL crates) and RustSec advisory checks on every commit.
+
+To report a security issue, please open a private security advisory on GitHub rather than a public issue.
+
+---
+
+## Contributing
+
+Contributions are welcome! Please open an issue to discuss larger architectural changes before submitting a pull request, and ensure all CI checks (`cargo fmt`, `cargo clippy -D warnings`, `cargo deny check`, and `cargo nextest run --workspace`) pass.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in `smsg-rs` by you, as defined in the Apache-2.0 license, shall be dual-licensed as below, without any additional terms or conditions.
+
+---
 
 ## License
 
-Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
+Dual-licensed under either of:
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option.
