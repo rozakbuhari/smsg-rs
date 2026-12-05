@@ -88,4 +88,12 @@ impl SnapshotStore {
     pub fn swap(&self, next: Arc<GatewaySnapshot>) -> Arc<GatewaySnapshot> {
         self.0.swap(next)
     }
+
+    #[inline]
+    pub fn rcu<F>(&self, f: F) -> Arc<GatewaySnapshot>
+    where
+        F: FnMut(&Arc<GatewaySnapshot>) -> Arc<GatewaySnapshot>,
+    {
+        self.0.rcu(f)
+    }
 }

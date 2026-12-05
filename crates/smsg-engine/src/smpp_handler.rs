@@ -72,7 +72,7 @@ impl SmppServerHandler for EngineSmppServerHandler {
             return BindAuthResult::Rejected(CommandStatus::EsmeRinvpaswd);
         };
 
-        if auth_ok.needs_md5_upgrade {
+        if auth_ok.needs_md5_upgrade && user.password.is_legacy_md5() {
             schedule_md5_upgrade(
                 user.clone(),
                 req.password.to_string(),

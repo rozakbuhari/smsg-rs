@@ -578,7 +578,7 @@ async fn authenticate_user<'a>(
         .await
         .ok_or_else(|| GatewayError::Authentication(req.username.to_string()))?;
 
-    if success.needs_md5_upgrade {
+    if success.needs_md5_upgrade && user.password.is_legacy_md5() {
         schedule_md5_upgrade(
             user.clone(),
             password.to_owned(),
@@ -592,12 +592,19 @@ async fn authenticate_user<'a>(
 
 /// Asynchronously upgrades a legacy MD5 password hash to Argon2id without blocking
 /// the current request.
+///
+/// Re-fetches the latest user record from `config_store` after hashing and aborts if the
+/// user was deleted, disabled, rotated (`auth_epoch` changed), or already upgraded, so a
+/// slow background hash can never overwrite a concurrent revocation/disable.
 pub(crate) fn schedule_md5_upgrade(
-    mut user: User,
+    user: User,
     plain_password: String,
     config_store: Arc<AnyConfigStore>,
     snapshots: Arc<SnapshotStore>,
 ) {
+    let uid = user.uid;
+    let original_epoch = user.auth_epoch;
+
     tokio::spawn(async move {
         let hashed =
             tokio::task::spawn_blocking(move || PasswordHash::hash_argon2(&plain_password))
@@ -609,21 +616,55 @@ pub(crate) fn schedule_md5_upgrade(
             return;
         };
 
-        user.password = new_hash;
-        if let Err(err) = config_store.upsert_user(&user).await {
-            warn!(uid = %user.uid, error = %err, "failed to persist upgraded Argon2id password");
+        let mut latest = match config_store.get_user(&uid).await {
+            Ok(Some(u)) => u,
+            Ok(None) => return,
+            Err(err) => {
+                warn!(uid = %uid, error = %err, "failed to re-fetch user before MD5->Argon2id upgrade");
+                return;
+            }
+        };
+
+        if !latest.enabled
+            || latest.auth_epoch != original_epoch
+            || !latest.password.is_legacy_md5()
+        {
+            debug!(
+                uid = %uid,
+                enabled = latest.enabled,
+                current_epoch = latest.auth_epoch,
+                original_epoch,
+                "skipping stale MD5->Argon2id password upgrade"
+            );
             return;
         }
 
-        // Update the user's password in-place inside a cloned snapshot (keeping auth_epoch
-        // unchanged so existing valid cached sessions aren't spuriously evicted).
-        let current = snapshots.load_full();
-        let mut next = (*current).clone();
-        if let Some(slot) = next.users_by_uid.get_mut(&user.uid) {
-            slot.password = user.password;
-            next.version = next.version.saturating_add(1);
-            snapshots.swap(Arc::new(next));
-            debug!(uid = %user.uid, "upgraded legacy MD5 password to Argon2id");
+        latest.password = new_hash.clone();
+        if let Err(err) = config_store.upsert_user(&latest).await {
+            warn!(uid = %uid, error = %err, "failed to persist upgraded Argon2id password");
+            return;
+        }
+
+        // Atomically update the user's password inside the live snapshot via RCU only if
+        // the user is still enabled at the exact same auth_epoch and still holds a legacy MD5 hash.
+        let mut updated = false;
+        snapshots.rcu(|current| {
+            let needs_update = current.users_by_uid.get(&uid).is_some_and(|slot| {
+                slot.enabled && slot.auth_epoch == original_epoch && slot.password.is_legacy_md5()
+            });
+            if !needs_update {
+                return Arc::clone(current);
+            }
+            let mut next = (**current).clone();
+            if let Some(slot) = next.users_by_uid.get_mut(&uid) {
+                slot.password = new_hash.clone();
+                next.version = next.version.saturating_add(1);
+                updated = true;
+            }
+            Arc::new(next)
+        });
+        if updated {
+            debug!(uid = %uid, "upgraded legacy MD5 password to Argon2id");
         }
     });
 }
