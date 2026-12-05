@@ -1,4 +1,5 @@
 mod config;
+mod migrate;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -42,10 +43,15 @@ enum Commands {
         #[command(subcommand)]
         sim: SimCommands,
     },
-    /// Configuration utilities.
+    /// Configuration utilities (validate, declarative export/apply).
     Config {
         #[command(subcommand)]
         cfg: ConfigCommands,
+    },
+    /// Migration utilities (import from Jasmin SMS Gateway without executing pickle).
+    Migrate {
+        #[command(subcommand)]
+        migrate: MigrateCommands,
     },
     /// User credential utilities.
     User {
@@ -130,6 +136,43 @@ enum ConfigCommands {
         #[arg(short = 'c', long = "config")]
         config: PathBuf,
     },
+    /// Export all gateway entities (groups, users, connectors, filters, routes, interceptors) to JSON.
+    Export {
+        /// Path to smsg TOML configuration file (standalone SQLite or cluster PostgreSQL).
+        #[arg(short = 'c', long = "config")]
+        config: PathBuf,
+        /// Destination JSON snapshot path (use '-' for stdout).
+        #[arg(short = 'o', long = "output")]
+        output: PathBuf,
+    },
+    /// Validate and idempotently apply a JSON configuration snapshot into the configured ConfigStore.
+    Apply {
+        /// Path to smsg TOML configuration file (standalone SQLite or cluster PostgreSQL).
+        #[arg(short = 'c', long = "config")]
+        config: PathBuf,
+        /// Source JSON snapshot file.
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
+        /// Validate and show planned changes without writing to the store.
+        #[arg(long = "dry-run", default_value_t = false)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MigrateCommands {
+    /// Convert a Jasmin jcli text dump or JSON export into smsg-rs TOML or JSON (never executes pickle).
+    Jasmin {
+        /// Path to Jasmin jcli text dump or structured JSON export.
+        #[arg(short = 'i', long = "input")]
+        input: PathBuf,
+        /// Output path for generated smsg-rs TOML or JSON file.
+        #[arg(short = 'o', long = "output")]
+        output: PathBuf,
+        /// Output format: 'toml' or 'json' (defaults to extension, or 'toml').
+        #[arg(short = 'f', long = "format")]
+        format: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -160,6 +203,24 @@ async fn main() -> Result<()> {
                     loaded.smpp_server.bind,
                     loaded.admin.bind
                 );
+                Ok(())
+            }
+            ConfigCommands::Export { config, output } => {
+                migrate::cmd_config_export(&config, &output).await
+            }
+            ConfigCommands::Apply {
+                config,
+                file,
+                dry_run,
+            } => migrate::cmd_config_apply(&config, &file, dry_run).await,
+        },
+        Commands::Migrate { migrate } => match migrate {
+            MigrateCommands::Jasmin {
+                input,
+                output,
+                format,
+            } => {
+                let _ = migrate::cmd_migrate_jasmin(&input, &output, format.as_deref())?;
                 Ok(())
             }
         },
@@ -621,6 +682,56 @@ postgres_url = "postgres://smsg:smsg@127.0.0.1:5432/smsg"
                 assert_eq!(content, "hello");
             }
             _ => panic!("expected SimCommands::Grpc"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_migrate_and_config_subcommands() {
+        let cli = Cli::try_parse_from([
+            "smsg", "migrate", "jasmin", "--input", "dump.txt", "--output", "out.toml", "--format",
+            "toml",
+        ])
+        .expect("parse migrate jasmin");
+        assert!(matches!(
+            cli.command,
+            Commands::Migrate {
+                migrate: MigrateCommands::Jasmin { .. }
+            }
+        ));
+
+        let cli_exp = Cli::try_parse_from([
+            "smsg",
+            "config",
+            "export",
+            "-c",
+            "smsg.toml",
+            "-o",
+            "snap.json",
+        ])
+        .expect("parse config export");
+        assert!(matches!(
+            cli_exp.command,
+            Commands::Config {
+                cfg: ConfigCommands::Export { .. }
+            }
+        ));
+
+        let cli_app = Cli::try_parse_from([
+            "smsg",
+            "config",
+            "apply",
+            "-c",
+            "smsg.toml",
+            "-f",
+            "snap.json",
+            "--dry-run",
+        ])
+        .expect("parse config apply");
+        match cli_app.command {
+            Commands::Config {
+                cfg: ConfigCommands::Apply { dry_run, .. },
+            } => assert!(dry_run),
+            _ => panic!("expected ConfigCommands::Apply"),
         }
     }
 }

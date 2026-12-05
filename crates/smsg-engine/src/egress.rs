@@ -14,6 +14,7 @@ use smsg_smpp::{
     SmppClientStats, SmppServerRegistry, SubmitSm, Tlv, tlv_tag,
 };
 use smsg_sms::{MoReassembler, normalize_smsc_id};
+use smsg_store::traits::ArrivalSignal;
 use smsg_store::{
     AnyDlrStore, AnyLedger, AnyMessageLog, BillingEvent, DlrKey, DlrRegistration, DlrStore,
     EgressDisposition, EgressOutcome, LeasedPart, Ledger, MessageLog, MtPart, PartitionKey,
@@ -328,6 +329,11 @@ impl ConnectorManager {
         for task in pool.tasks {
             let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
         }
+        let has_remaining =
+            self.slots.read().keys().any(|(c, _)| c == cid) || self.pools.read().contains_key(cid);
+        if !has_remaining {
+            self.message_log.release_connector(cid).await;
+        }
         info!(cid = %cid, "stopped SMPP connector pool");
     }
 
@@ -485,6 +491,11 @@ impl ConnectorManager {
         for task in entry.tasks {
             let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
         }
+        let has_remaining =
+            self.slots.read().keys().any(|(c, _)| c == cid) || self.pools.read().contains_key(cid);
+        if !has_remaining {
+            self.message_log.release_connector(cid).await;
+        }
         info!(cid = %cid, slot, "stopped cluster SMPP connector slot");
     }
 
@@ -521,7 +532,20 @@ impl ConnectorManager {
                 task.abort();
             }
         }
+        self.message_log.abort_streams_sync();
     }
+}
+
+struct EgressWorkerCtx {
+    cfg: SmppClientConfig,
+    handles: Vec<SmppClientHandle>,
+    rr_cursor: Arc<AtomicUsize>,
+    message_log: Arc<AnyMessageLog>,
+    dlr_store: Arc<AnyDlrStore>,
+    ledger: Arc<AnyLedger>,
+    smpp_registry: Arc<SmppServerRegistry>,
+    cluster_esme_router: Option<Arc<ClusterEsmeRouter>>,
+    engine_cfg: EngineConfig,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -542,6 +566,25 @@ async fn run_connector_egress_worker(
     let window_sem = Arc::new(Semaphore::new(total_window));
     let lease_ttl = Duration::from_secs(cfg.response_timeout_secs.max(30) + 30);
     let cid = cfg.cid.clone();
+    let arrival_signal = message_log.arrival_signal(&cid);
+    let partition_keys = [
+        PartitionKey::new(cid.clone(), 3),
+        PartitionKey::new(cid.clone(), 2),
+        PartitionKey::new(cid.clone(), 1),
+        PartitionKey::new(cid.clone(), 0),
+    ];
+
+    let ctx = Arc::new(EgressWorkerCtx {
+        cfg,
+        handles,
+        rr_cursor,
+        message_log,
+        dlr_store,
+        ledger,
+        smpp_registry,
+        cluster_esme_router,
+        engine_cfg,
+    });
 
     loop {
         if cancel.is_cancelled() {
@@ -550,25 +593,31 @@ async fn run_connector_egress_worker(
 
         let available = window_sem.available_permits();
         if available == 0 {
-            tokio::select! {
+            let permit = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_millis(5)) => continue,
-            }
+                res = window_sem.acquire() => match res {
+                    Ok(p) => p,
+                    Err(_) => break,
+                },
+            };
+            drop(permit);
+            continue;
         }
 
+        let arrival_seen = arrival_signal.as_ref().map(ArrivalSignal::snapshot);
         let mut leased_any = false;
         let mut remaining = available;
 
         // Lease highest priority first (3 -> 2 -> 1 -> 0).
-        for prio in [3u8, 2, 1, 0] {
+        for key in &partition_keys {
             if remaining == 0 {
                 break;
             }
-            let key = PartitionKey::new(cid.clone(), prio);
-            let batch = match message_log.lease(&key, remaining, lease_ttl).await {
+            let batch = match ctx.message_log.lease(key, remaining, lease_ttl).await {
                 Ok(b) => b,
                 Err(err) => {
-                    warn!(cid = %cid, prio, error = %err, "MessageLog::lease failed");
+                    warn!(cid = %cid, prio = key.priority, error = %err, "MessageLog::lease failed");
                     break;
                 }
             };
@@ -579,67 +628,58 @@ async fn run_connector_egress_worker(
             remaining = remaining.saturating_sub(batch.len());
 
             for leased in batch {
-                let Ok(permit) = window_sem.clone().acquire_owned().await else {
-                    break;
+                let permit = match window_sem.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => match window_sem.clone().acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
                 };
-                let handles_c = handles.clone();
-                let rr_c = rr_cursor.clone();
-                let cfg_c = cfg.clone();
-                let log_c = message_log.clone();
-                let dlr_c = dlr_store.clone();
-                let ledger_c = ledger.clone();
-                let reg_c = smpp_registry.clone();
-                let router_c = cluster_esme_router.clone();
-                let eng_c = engine_cfg.clone();
+                let task_ctx = Arc::clone(&ctx);
 
                 tokio::spawn(async move {
                     let _permit = permit;
-                    process_leased_part(
-                        leased,
-                        &cfg_c,
-                        &handles_c,
-                        &rr_c,
-                        &log_c,
-                        &dlr_c,
-                        &ledger_c,
-                        &reg_c,
-                        router_c.as_ref(),
-                        &eng_c,
-                    )
-                    .await;
+                    process_leased_part(leased, &task_ctx).await;
                 });
             }
         }
 
         if !leased_any {
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = notify.notified() => {}
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            if let (Some(sig), Some(seen)) = (arrival_signal.as_ref(), arrival_seen) {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = notify.notified() => {}
+                    _ = sig.wait_since(seen) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
             }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn process_leased_part(
-    leased: LeasedPart,
-    cfg: &SmppClientConfig,
-    handles: &[SmppClientHandle],
-    rr_cursor: &AtomicUsize,
-    message_log: &Arc<AnyMessageLog>,
-    dlr_store: &Arc<AnyDlrStore>,
-    ledger: &Arc<AnyLedger>,
-    smpp_registry: &Arc<SmppServerRegistry>,
-    cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
-    engine_cfg: &EngineConfig,
-) {
-    let now = Utc::now();
+async fn process_leased_part(leased: LeasedPart, ctx: &EgressWorkerCtx) {
+    let cfg = &ctx.cfg;
+    let handles = &ctx.handles;
+    let rr_cursor = &ctx.rr_cursor;
+    let message_log = &ctx.message_log;
+    let dlr_store = &ctx.dlr_store;
+    let ledger = &ctx.ledger;
+    let smpp_registry = &ctx.smpp_registry;
+    let cluster_esme_router = ctx.cluster_esme_router.as_ref();
+    let engine_cfg = &ctx.engine_cfg;
     let part = &leased.part;
 
     // 1. Check validity period expiration.
     if let Some(exp) = part.expires_at
-        && now > exp
+        && Utc::now() > exp
     {
         warn!(
             cid = %cfg.cid,

@@ -31,6 +31,12 @@ High-throughput, carrier-grade SMS gateway written in Rust, designed as a client
 - **gRPC v2 API (`:50051`, `proto/smsg/v2/gateway.proto`):** `Ping`, `GetBalance`, `CheckRate`, `Submit`, `SubmitBatch`, and pipelined bidirectional `StreamSubmit`.
 - **Deployment:** `deploy/docker/Dockerfile`, `deploy/docker-compose.cluster.yml` (2 smsg nodes + 3-node NATS JetStream cluster + Postgres + HAProxy + Prometheus), and a Helm chart in `deploy/helm/smsg-rs`.
 
+## Key Capabilities (Milestone 3 — Egress Optimization, Migration & Operations)
+
+- **Persistent JetStream Pull Egress:** Dedicated egress NATS connection, lazy per-partition pull streams with non-blocking `try_recv()`, zero-lost-wakeup arrival signals, 64-way sharded in-flight tracking, and immediate unleased-message NAKs on slot release/shutdown — pushing 2-node cluster egress drain to **145k–155k msg/s** (**100% real-time parity** at 121k msg/s simultaneous ingress+egress) while each node uses ~24% of its 4 vCPUs.
+- **Pickle-Free Jasmin Migration & Declarative Config Sync:** `smsg migrate jasmin` converts Jasmin `jcli` text dumps or JSON exports into `smsg-rs` config (explicitly refusing binary Python pickle files for CWE-502 safety, preserving legacy MD5 hashes for zero-reset login upgrade, and flagging `EvalPyFilter` replacements). `smsg config export` and `smsg config apply [--dry-run]` sync full snapshots across standalone SQLite or cluster PostgreSQL.
+- **Observability & Documentation:** Bundled Grafana dashboard (`deploy/grafana/smsg-overview.json`) wired to Jasmin-compatible Prometheus metrics, plus full guides in [docs/architecture.md](docs/architecture.md), [docs/migrating-from-jasmin.md](docs/migrating-from-jasmin.md), [docs/cluster-ha-runbook.md](docs/cluster-ha-runbook.md), and [docs/api-reference.md](docs/api-reference.md).
+
 ## Headline Numbers (i7-14700K, details in [bench/RESULTS.md](bench/RESULTS.md))
 
 | Path | Result |
@@ -38,17 +44,20 @@ High-throughput, carrier-grade SMS gateway written in Rust, designed as a client
 | SMPP ingest → durable WAL → 8-bind SMSC (standalone, 8 vCPU) | 119,870 msg/s, p99 3.35 ms |
 | HTTP `/send` (standalone, 8 vCPU) | 191,327 RPS, p99 2.64 ms |
 | gRPC `StreamSubmit` durable ingest (standalone, 8 vCPU) | 253,884 msg/s, p99 3.57 ms |
-| gRPC durable ingest, 2-node cluster (4 + 4 vCPU) | 235,937 msg/s, p99 10.8 ms |
-| Cluster egress drain (JetStream → SMSC) | 32,542 msg/s — known limitation, being optimised |
-| Rolling deploy, single-bind SMSC takeover | 78–115 ms, 0 `ESME_RALYBND` |
+| gRPC durable ingest, 2-node cluster (4 + 4 vCPU, peak burst) | 235,937 msg/s, p99 10.8 ms |
+| Simultaneous ingress + egress, 2-node cluster (0 ms SMSC) | 121,033 msg/s in / 120,954 msg/s out (100% parity, 0 backlog) |
+| Cluster egress drain (JetStream → 8-bind SMSC, 2 nodes) | 144,887 msg/s avg / 155,731 msg/s peak (NATS-bound, nodes ~24% CPU) |
+| Rolling deploy, single-bind SMSC takeover | 13 ms takeover, 97 ms +20 MTs, 0 `ESME_RALYBND` |
 
 ## Quick Start
 
 ```bash
 cargo build --release -p smsg
-./target/release/smsg run -c config/smsg.example.toml          # standalone
-docker compose -f deploy/docker-compose.cluster.yml up --build  # 2-node cluster
-./target/release/smsg sim grpc --target http://127.0.0.1:50051  # gRPC load generator
+./target/release/smsg run -c config/smsg.example.toml                    # standalone
+docker compose -f deploy/docker-compose.cluster.yml up --build           # 2-node cluster
+./target/release/smsg sim grpc --target http://127.0.0.1:50051           # gRPC load generator
+./target/release/smsg migrate jasmin --input jcli.txt --output smsg.toml # safe Jasmin import
+./target/release/smsg config export -c smsg.toml -o snapshot.json        # declarative export
 ```
 
 ## License

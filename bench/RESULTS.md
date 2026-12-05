@@ -87,10 +87,10 @@ Each test starts its own `nats:2.11-alpine -js` and `postgres:17-alpine` contain
 |---|---|
 | Config change on node-1 → compiled snapshot on node-2 (PostgreSQL + NATS `smsg.cluster.config.changed`) | **4–6 ms** |
 | Disable a user (`auth_epoch += 1`) on node-1 → node-2 rejects it (keyed-BLAKE3 auth cache) | **18 ms** |
-| Strict single-bind SMSC (`max_binds = 1`), graceful rolling deploy of the active node | standby takes over the bind in **78–115 ms**, +20 MTs delivered in ≤ 250 ms, **`ESME_RALYBND` = 0** |
+| Strict single-bind SMSC (`max_binds = 1`), graceful rolling deploy of the active node | standby takes over the bind in **13 ms** (post-M3 persistent pull stream; previously 78–115 ms), +20 MTs delivered in **97 ms**, **`ESME_RALYBND` = 0** |
 | Hard crash (engine dropped, no unbind) | self-fence + lease TTL takeover in **≈4.0 s** (`lease_ttl_secs = 3`), PostgreSQL credit-lease reaper restores balance to exactly **15.0** in ≈4.4 s |
 | Cross-node DLR rendezvous (50 % of receipts arrive *before* `submit_sm_resp`, on the other node) + MO return routing to an ESME bound on the other node | **30/30 `DELIVRD` + 1/1 MO** |
-| **New:** 8-bind connector, node-2 joins then leaves | **8+0 → 4+4 in 1.02 s** on join (surplus slots unbound before their lease key is CAS-deleted), **4+4 → 8+0 in 116 ms** on leave, `ESME_RALYBND` = 0, never more than 8 binds |
+| 8-bind connector, node-2 joins then leaves | **8+0 → 4+4 in 936 ms** on join (surplus slots unbound before their lease key is CAS-deleted), **4+4 → 8+0 in 54 ms** on leave, `ESME_RALYBND` = 0, never more than 8 binds |
 
 ## 7. Release Benchmark A — gRPC v2 `StreamSubmit`, Standalone, Pinned 8 vCPU (`SyncData` fsync ON)
 
@@ -122,11 +122,18 @@ node-1 `taskset -c 0-3`, node-2 `4-7` (8 gateway vCPUs in total), SMSC simulator
 
 Mid-load CPU: NATS container ≈250 %, each node ≈140 % (of 400 %), PostgreSQL ≈0 % (not on the hot path).
 
-> [!WARNING]
-> **Known limitation: cluster egress drain is about 32k msg/s, a long way below the about 236k msg/s durable ingress.** Profiling:
-> - NATS sits at only about 24 % CPU during drain, and both nodes are mostly idle.
-> - With 0 ms SMSC latency, drain only rises to about 48k msg/s.
->
-> So the limit is per-message overhead in the JetStream pull/ack egress path (one-shot `fetch` per lease cycle plus an individual ack per message), not capacity. One real defect found during this benchmark is fixed: JetStream's default `max_ack_pending = 1000` capped the whole cluster at 1,000 in-flight egress messages (now 262,144).
->
-> Planned for the next milestone: a persistent pull stream per partition instead of repeated `fetch` calls, batched acks, and a host-networked NATS for the benchmark. Standalone mode does not have this limit (Milestone 1 Gate 1: about 120k msg/s ingest = egress).
+> [!TIP]
+> **Milestone 3 Cluster Egress Optimization (Resolved):** Replacing per-call JetStream `fetch()` (which incurred 60 ms/iteration of empty-priority 408 timeouts across priorities 3, 2, 1) with persistent per-partition pull streams, non-blocking `try_recv()` draining, zero-lost-wakeup `ArrivalSignal`, a dedicated egress NATS connection, and 64-way cache-line-aligned in-flight sharding raised cluster egress by **4.5×–6.1×**:
+
+### 8b. Post-Optimization Cluster Egress & Simultaneous Ingress/Egress (Milestone 3)
+
+Same 2-node cluster (`node-1` CPUs `0-3`, `node-2` CPUs `4-7`, 8 SMSC binds split `4 + 4`, `8 × 64` gRPC streams/node, single Docker `nats:2.11-alpine` R1 + Postgres):
+
+| Scenario | Combined Ingress | Active Egress During Load | Post-Load Egress Drain | Node CPU (Drain, of 400 %) | NATS CPU (Load / Drain) | RSS (n1 / n2) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Before (M2 baseline, 20 ms SMSC)** | 235,937 msg/s | ~16,000 msg/s | 32,542 msg/s | idle | 250 % / 24 % | 165 / 165 MiB |
+| **After — 1 ms SMSC (30 s)** | **150,746 msg/s** (p50 6.7 / p99 13.2 ms) | **69,707 msg/s** | **144,887 msg/s** avg (**149,543 peak**, **4.5×**) | 95 % / 93 % | 265 % / **195 %** | 150 / 147 MiB |
+| **After — 20 ms SMSC (20 s)** | **133,129 msg/s** (p50 6.7 / p99 12.8 ms) | **98,795 msg/s** (**6.1×**) | **145,691 msg/s** steady (**155,731 peak**, **4.8×**; 2,663,565 / 2,663,565 = 100 % delivered) | 1 % once empty | 254 % / — | 148 / 165 MiB |
+| **After — 0 ms SMSC (15 s)** | **121,033 msg/s** (p50 8.3 / p99 14.2 ms) | **120,954 msg/s** (**100.0 % real-time parity**, 1,816,253 / 1,816,253 delivered, 0 backlog) | 0 backlog | 0 % idle | 239 % / 0.3 % | 144 / 144 MiB |
+
+`smsg` is no longer the cluster egress bottleneck: during **145k–155k msg/s** pure drain (~300k JetStream pull + ACK ops/s), each `smsg` node uses only ~24 % of its 4 vCPUs while the single Docker NATS FileStore container saturates at ~195–265 % CPU. On idle, both nodes drop to 0 % CPU with `num_ack_pending = 0` and `num_redelivered = 0`.

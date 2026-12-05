@@ -3,14 +3,14 @@ use compact_str::CompactString;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use smsg_core::{
-    BindMode, Cid, DlrMsgIdBase, Gid, Group, HttpConnector, HttpMethod, MoConnectorRef, Money,
+    BindMode, Cid, DlrMsgIdBase, Fid, Gid, Group, HttpConnector, HttpMethod, MoConnectorRef, Money,
     PasswordHash, SmppClientConfig, Uid, User, validate_username,
 };
 use smsg_engine::{EngineConfig, GatewayEngine};
 use smsg_router::{FilterDef, MoRoute, MoRouteKind, MtRoute, MtRouteKind};
 use smsg_smpp::SmppServerConfig;
 use smsg_sms::{DlrPduMode, SplitMethod};
-use smsg_store::{ClusterStoreConfig, ConfigStore, MoRouteRecord, MtRouteRecord};
+use smsg_store::{ClusterStoreConfig, ConfigStore, FilterRecord, MoRouteRecord, MtRouteRecord};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -345,9 +345,17 @@ pub struct BootstrapConfig {
     #[serde(default)]
     pub http_connectors: Vec<BootstrapHttpConnector>,
     #[serde(default)]
+    pub filters: Vec<BootstrapFilter>,
+    #[serde(default)]
     pub mt_routes: Vec<BootstrapMtRoute>,
     #[serde(default)]
     pub mo_routes: Vec<BootstrapMoRoute>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootstrapFilter {
+    pub fid: String,
+    pub filter: FilterDef,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -362,12 +370,14 @@ pub struct BootstrapUser {
     pub uid: String,
     pub gid: String,
     pub username: String,
-    /// Plaintext password OR PHC Argon2id string (`$argon2id$...`).
+    /// Plaintext password, PHC Argon2id string (`$argon2id$...`), or legacy Jasmin MD5 (`md5:<32-hex>`).
     pub password: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
     pub balance: Option<f64>,
+    #[serde(default)]
+    pub early_decrement_percent: Option<u8>,
     #[serde(default)]
     pub sms_count: Option<u64>,
     #[serde(default)]
@@ -457,6 +467,10 @@ pub struct BootstrapMoRoute {
     #[serde(default)]
     pub smpps_user: Option<String>,
     #[serde(default)]
+    pub http_cids: Vec<String>,
+    #[serde(default)]
+    pub smpps_users: Vec<String>,
+    #[serde(default)]
     pub filters: Vec<FilterDef>,
 }
 
@@ -467,8 +481,7 @@ impl AppConfig {
         let mut cfg: Self = toml::from_str(&raw)
             .with_context(|| format!("failed to parse TOML config {}", path.as_ref().display()))?;
 
-        if cfg.admin.token.as_deref().is_none_or(str::is_empty)
-            && let Ok(env_tok) = std::env::var("SMSG_ADMIN_TOKEN")
+        if let Ok(env_tok) = std::env::var("SMSG_ADMIN_TOKEN")
             && !env_tok.is_empty()
         {
             cfg.admin.token = Some(env_tok);
@@ -611,6 +624,13 @@ impl AppConfig {
                 let username = validate_username(&u.username)?;
                 let password = if u.password.starts_with("$argon2") {
                     PasswordHash::Argon2id(u.password.clone())
+                } else if let Some(md5_hex) = u.password.strip_prefix("md5:") {
+                    PasswordHash::from_legacy_md5_hex(md5_hex).with_context(|| {
+                        format!(
+                            "invalid legacy MD5 hex password for bootstrap user '{}'",
+                            u.uid
+                        )
+                    })?
                 } else {
                     let plain = u.password.clone();
                     tokio::task::spawn_blocking(move || PasswordHash::hash_argon2(&plain))
@@ -621,6 +641,7 @@ impl AppConfig {
                 let mut user = User::new(uid, gid, username, password);
                 user.enabled = u.enabled;
                 user.mt.quotas.balance = u.balance.map(Money::from_f64_rounded);
+                user.mt.quotas.early_decrement_percent = u.early_decrement_percent;
                 user.mt.quotas.submit_sm_count = u.sms_count;
                 user.mt.quotas.http_throughput = u.http_throughput;
                 user.mt.quotas.smpps_throughput = u.smpps_throughput;
@@ -671,6 +692,29 @@ impl AppConfig {
                     .await?;
                 seeded += 1;
             }
+        }
+
+        let existing_filters: std::collections::HashSet<Fid> = engine
+            .config_store
+            .list_filters()
+            .await?
+            .into_iter()
+            .map(|f| f.fid)
+            .collect();
+        for f in &self.bootstrap.filters {
+            let fid = Fid::new(&f.fid)?;
+            if existing_filters.contains(&fid) {
+                continue;
+            }
+            engine
+                .config_store
+                .upsert_filter(&FilterRecord {
+                    fid,
+                    kind: CompactString::new("filter"),
+                    payload_json: serde_json::to_string(&f.filter)?,
+                })
+                .await?;
+            seeded += 1;
         }
 
         let existing_mt: std::collections::HashSet<u32> = engine
@@ -740,16 +784,53 @@ impl AppConfig {
             if existing_mo.contains(&r.order) {
                 continue;
             }
-            let target = if let Some(ref cid) = r.http_cid {
-                MoConnectorRef::Http(Cid::new(cid)?)
-            } else if let Some(ref user) = r.smpps_user {
-                MoConnectorRef::Smpps(CompactString::new(user))
-            } else {
-                bail!("bootstrap mo_route requires 'http_cid' or 'smpps_user'");
-            };
             let kind = match r.kind.to_ascii_lowercase().as_str() {
-                "default" => MoRouteKind::Default(target),
-                "static" => MoRouteKind::Static(target),
+                "default" => {
+                    let target = if let Some(ref cid) = r.http_cid {
+                        MoConnectorRef::Http(Cid::new(cid)?)
+                    } else if let Some(ref user) = r.smpps_user {
+                        MoConnectorRef::Smpps(CompactString::new(user))
+                    } else {
+                        bail!("bootstrap mo_route requires 'http_cid' or 'smpps_user'");
+                    };
+                    MoRouteKind::Default(target)
+                }
+                "static" => {
+                    let target = if let Some(ref cid) = r.http_cid {
+                        MoConnectorRef::Http(Cid::new(cid)?)
+                    } else if let Some(ref user) = r.smpps_user {
+                        MoConnectorRef::Smpps(CompactString::new(user))
+                    } else {
+                        bail!("bootstrap mo_route requires 'http_cid' or 'smpps_user'");
+                    };
+                    MoRouteKind::Static(target)
+                }
+                "roundrobin" | "random_roundrobin" => {
+                    let mut targets = Vec::new();
+                    for cid in &r.http_cids {
+                        targets.push(MoConnectorRef::Http(Cid::new(cid)?));
+                    }
+                    for user in &r.smpps_users {
+                        targets.push(MoConnectorRef::Smpps(CompactString::new(user)));
+                    }
+                    if let Some(ref cid) = r.http_cid {
+                        targets.push(MoConnectorRef::Http(Cid::new(cid)?));
+                    }
+                    if let Some(ref user) = r.smpps_user {
+                        targets.push(MoConnectorRef::Smpps(CompactString::new(user)));
+                    }
+                    MoRouteKind::RandomRoundrobin(targets)
+                }
+                "failover" => {
+                    let mut targets = Vec::new();
+                    for cid in &r.http_cids {
+                        targets.push(MoConnectorRef::Http(Cid::new(cid)?));
+                    }
+                    for user in &r.smpps_users {
+                        targets.push(MoConnectorRef::Smpps(CompactString::new(user)));
+                    }
+                    MoRouteKind::Failover(targets)
+                }
                 other => bail!("invalid bootstrap mo_route kind '{other}'"),
             };
             let route = MoRoute {

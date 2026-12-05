@@ -9,7 +9,10 @@ use smsg_core::{
     MtQuotas, SmppClientConfig, Uid, User,
 };
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 /// Monotonic WAL sequence identifier assigned to each persisted MT part.
@@ -264,6 +267,42 @@ pub struct InterceptorRecord {
     pub payload_json: String,
 }
 
+/// Lock-free monotonic arrival counter paired with a Tokio [`Notify`] so egress workers
+/// can wake immediately when background pull streams deliver new messages without lost wakeups.
+#[derive(Debug, Clone, Default)]
+pub struct ArrivalSignal {
+    seq: Arc<AtomicU64>,
+    notify: Arc<Notify>,
+}
+
+impl ArrivalSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Signals that one or more new items are ready to be leased.
+    pub fn notify(&self) {
+        self.seq.fetch_add(1, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// Snapshots the current arrival sequence prior to polling [`MessageLog::lease`].
+    pub fn snapshot(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    /// Waits until [`Self::notify`] advances the arrival sequence past `seen`.
+    pub async fn wait_since(&self, seen: u64) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.seq.load(Ordering::Acquire) != seen {
+            return;
+        }
+        notified.await;
+    }
+}
+
 /// Durable partitioned message log for MT submissions and egress leases.
 pub trait MessageLog: Send + Sync + 'static {
     fn append_ingress(
@@ -290,6 +329,19 @@ pub trait MessageLog: Send + Sync + 'static {
     ) -> impl Future<Output = StoreResult<()>> + Send;
 
     fn pending_count(&self, key: &PartitionKey) -> usize;
+
+    /// Releases any connector-scoped background pull streams for `cid`, immediately
+    /// returning prefetched-but-unleased messages so surviving cluster nodes can deliver
+    /// them without waiting for `ack_wait`. Default no-op for local WAL logs.
+    fn release_connector(&self, _cid: &Cid) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
+    /// Optional wake-on-arrival signal for connector `cid`, fired when background
+    /// pull streams deliver new messages ready for [`Self::lease`].
+    fn arrival_signal(&self, _cid: &Cid) -> Option<ArrivalSignal> {
+        None
+    }
 }
 
 /// Atomic DLR correlation store handling both in-order and out-of-order carrier receipts.

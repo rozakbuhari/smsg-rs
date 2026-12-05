@@ -4,10 +4,10 @@ use crate::standalone::{
     StandaloneConfigStore, StandaloneDlrStore, StandaloneLedger, StandaloneMessageLog,
 };
 use crate::traits::{
-    BillingEvent, ChargeReservation, ChargeSpec, ConfigStore, DlrKey, DlrOrigin, DlrReceiptRecord,
-    DlrRegistration, DlrStore, EgressDisposition, FastCharge, FilterRecord, IngressEnvelope,
-    InterceptorDirection, InterceptorRecord, LeasedPart, Ledger, MessageLog, MoRouteRecord,
-    MtRouteRecord, PartitionKey, QuotaOp, RecordId,
+    ArrivalSignal, BillingEvent, ChargeReservation, ChargeSpec, ConfigStore, DlrKey, DlrOrigin,
+    DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition, FastCharge, FilterRecord,
+    IngressEnvelope, InterceptorDirection, InterceptorRecord, LeasedPart, Ledger, MessageLog,
+    MoRouteRecord, MtRouteRecord, PartitionKey, QuotaOp, RecordId,
 };
 use smallvec::SmallVec;
 use smsg_core::{
@@ -56,7 +56,17 @@ impl AnyMessageLog {
     pub async fn shutdown(&self) -> StoreResult<()> {
         match self {
             Self::Standalone(s) => s.shutdown().await,
-            Self::Cluster(_) => Ok(()),
+            Self::Cluster(c) => {
+                c.shutdown().await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Synchronously cancels and aborts any background pull streams (used on abrupt `Drop`).
+    pub fn abort_streams_sync(&self) {
+        if let Self::Cluster(c) = self {
+            c.abort_streams_sync();
         }
     }
 }
@@ -99,6 +109,20 @@ impl MessageLog for AnyMessageLog {
         match self {
             Self::Standalone(s) => s.pending_count(key),
             Self::Cluster(c) => c.pending_count(key),
+        }
+    }
+
+    async fn release_connector(&self, cid: &Cid) {
+        match self {
+            Self::Standalone(s) => s.release_connector(cid).await,
+            Self::Cluster(c) => c.release_connector(cid).await,
+        }
+    }
+
+    fn arrival_signal(&self, cid: &Cid) -> Option<ArrivalSignal> {
+        match self {
+            Self::Standalone(s) => s.arrival_signal(cid),
+            Self::Cluster(c) => c.arrival_signal(cid),
         }
     }
 }

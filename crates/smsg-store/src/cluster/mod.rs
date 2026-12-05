@@ -79,10 +79,19 @@ pub async fn connect_cluster_stores(cfg: &ClusterStoreConfig) -> StoreResult<Clu
         })
         .collect::<StoreResult<Vec<_>>>()?;
 
-    let nats = async_nats::connect(addrs)
+    let nats = async_nats::ConnectOptions::new()
+        .client_capacity(8192)
+        .connect(addrs.clone())
         .await
         .map_err(|e| StoreError::Nats(format!("connect NATS: {e}")))?;
     let jetstream = async_nats::jetstream::new(nats.clone());
+
+    let egress_nats = async_nats::ConnectOptions::new()
+        .client_capacity(8192)
+        .connect(addrs)
+        .await
+        .map_err(|e| StoreError::Nats(format!("connect NATS egress: {e}")))?;
+    let egress_jetstream = async_nats::jetstream::new(egress_nats);
 
     let pg_pool = PgPoolOptions::new()
         .max_connections(32)
@@ -92,8 +101,14 @@ pub async fn connect_cluster_stores(cfg: &ClusterStoreConfig) -> StoreResult<Clu
     let config_store = Arc::new(
         ClusterConfigStore::new(pg_pool.clone(), nats.clone(), cfg.node_id.clone()).await?,
     );
-    let message_log =
-        Arc::new(ClusterMessageLog::new(jetstream.clone(), cfg.stream_replicas).await?);
+    let message_log = Arc::new(
+        ClusterMessageLog::new_with_egress(
+            jetstream.clone(),
+            egress_jetstream,
+            cfg.stream_replicas,
+        )
+        .await?,
+    );
     let dlr_store = Arc::new(ClusterDlrStore::new(jetstream.clone(), cfg.stream_replicas).await?);
     let ledger = Arc::new(
         ClusterLedger::new(

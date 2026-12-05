@@ -3116,8 +3116,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "chrono",
  "clap",
  "compact_str",
+ "hex",
  "ipnet",
  "rustls",
  "serde",
@@ -3131,11 +3133,13 @@ dependencies = [
  "smsg-smpp",
  "smsg-sms",
  "smsg-store",
+ "tempfile",
  "tokio",
  "tokio-util",
  "toml",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

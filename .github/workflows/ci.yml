@@ -10,13 +10,95 @@ env:
 
 jobs:
   check:
+    name: Format, Clippy & Cargo Deny
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt, llvm-tools-preview
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - uses: EmbarkStudios/cargo-deny-action@v2
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Cargo Deny (licenses, advisories, bans)
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+  test:
+    name: Workspace & Cluster Chaos Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+      - name: Run full workspace test suite (including Docker NATS+Postgres cluster chaos tests)
+        run: cargo nextest run --workspace
+
+  coverage:
+    name: SMPP Server Coverage Gate (>= 92%)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-llvm-cov & cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov,nextest
+      - name: Measure coverage and enforce >= 92.0% on crates/smsg-smpp/src/session/server/
+        run: |
+          cargo llvm-cov nextest -p smsg-smpp -p smsg-engine --summary-only --json > cov.json
+          python3 - <<'PY'
+          import json, sys
+
+          with open("cov.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          covered = 0
+          count = 0
+          matched = []
+          for entry in data.get("data", []):
+              for file_rec in entry.get("files", []):
+                  fname = file_rec.get("filename", "").replace("\\", "/")
+                  if "crates/smsg-smpp/src/session/server/" in fname:
+                      lines = file_rec["summary"]["lines"]
+                      covered += lines["covered"]
+                      count += lines["count"]
+                      matched.append((fname, lines["covered"], lines["count"], lines["percent"]))
+
+          if count == 0:
+              print("ERROR: No coverage entries found for crates/smsg-smpp/src/session/server/", file=sys.stderr)
+              sys.exit(1)
+
+          pct = (covered / count) * 100.0
+          for fname, c, n, p in sorted(matched):
+              print(f"  {fname}: {c}/{n} ({p:.2f}%)")
+          print(f"Total crates/smsg-smpp/src/session/server/: {covered}/{count} ({pct:.2f}%)")
+          if pct < 92.0:
+              print(f"FAIL: line coverage {pct:.2f}% is below required 92.0%", file=sys.stderr)
+              sys.exit(1)
+          print("PASS: coverage gate satisfied (>= 92.0%)")
+          PY
+
+  deploy-check:
+    name: Docker, Compose & Helm Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Docker Compose cluster config
+        run: docker compose -f deploy/docker-compose.cluster.yml config -q
+      - name: Build production Docker image
+        run: docker build -f deploy/docker/Dockerfile .
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+      - name: Lint and render Helm chart
+        run: |
+          helm lint deploy/helm/smsg-rs
+          helm template smsg deploy/helm/smsg-rs > /dev/null
+      - name: Validate Grafana dashboard JSON
+        run: python3 -m json.tool deploy/grafana/smsg-overview.json > /dev/null
