@@ -1,0 +1,68 @@
+name: Nightly Fuzz
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      duration_secs:
+        description: "Maximum fuzz duration per target (seconds)"
+        required: false
+        default: "120"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - decode_pdu
+          - decode_then_encode_roundtrip
+          - fuzz_smpp_server_session
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/smsg-smpp/fuzz
+          key: fuzz-${{ matrix.target }}
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Run fuzz target (${{ matrix.target }})
+        working-directory: crates/smsg-smpp/fuzz
+        env:
+          DURATION: ${{ inputs.duration_secs || '120' }}
+        run: |
+          if ! [[ "${DURATION}" =~ ^[0-9]+$ ]] || [ "${DURATION}" -le 0 ]; then
+            echo "ERROR: duration_secs must be a positive integer, got '${DURATION}'" >&2
+            exit 1
+          fi
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
+          cargo fuzz run --target "${HOST_TRIPLE}" "${{ matrix.target }}" -- \
+            -max_total_time="${DURATION}" \
+            -rss_limit_mb=4096
+
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: crates/smsg-smpp/fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore

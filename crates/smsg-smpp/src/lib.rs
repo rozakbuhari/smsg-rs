@@ -27,4 +27,7 @@ pub use session::tls::{
 pub use session::window::{InFlight, Window};
 pub use status::{CommandId, CommandStatus};
 pub use time::{SmppTime, SmppTimeError};
-pub use tlv::{NetworkErrorCode, Tlv, TlvError, find_tlv, tlv_tag, validate_tlvs};
+pub use tlv::{
+    BillingIdentification, CongestionState, NetworkErrorCode, Tlv, TlvError, UssdServiceOp,
+    WapPushUdh, find_tlv, is_vendor_specific, tlv_tag, validate_tlvs,
+};

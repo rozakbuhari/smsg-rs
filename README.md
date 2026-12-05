@@ -1,6 +1,7 @@
 # smsg-rs
 
 [![CI](https://github.com/rozakbuhari/smsg-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/rozakbuhari/smsg-rs/actions/workflows/ci.yml)
+[![Nightly Fuzz](https://github.com/rozakbuhari/smsg-rs/actions/workflows/fuzz.yml/badge.svg)](https://github.com/rozakbuhari/smsg-rs/actions/workflows/fuzz.yml)
 [![Release](https://img.shields.io/github/v/tag/rozakbuhari/smsg-rs?label=release)](https://github.com/rozakbuhari/smsg-rs/tags)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust](https://img.shields.io/badge/rust-1.100%2B%20(edition%202024)-orange.svg)](rust-toolchain.toml)
@@ -97,7 +98,7 @@ flowchart LR
 - **Legacy HTTP API (`:1401`):** `/send`, `/rate`, `/balance`, `/ping` (`Jasmin/PONG`), and `/metrics` emitting Jasmin-compatible Prometheus metric names (`httpapi_*`, `smppsapi_*`, `smppc_*`).
 - **REST API (`:1402`):** `/ping`, `/secure/{balance,rate,send,sendbatch}` (with configurable `compat.jasmin_rest_quirks`) plus modern HTTP/2 `/v2/messages` and `/v2/messages:batch`.
 - **gRPC v2 API (`:50051`):** `tonic` service defined in [proto/smsg/v2/gateway.proto](proto/smsg/v2/gateway.proto) supporting `Ping`, `GetBalance`, `CheckRate`, `Submit`, `SubmitBatch`, and pipelined bidirectional `StreamSubmit`.
-- **SMPP v3.4 / v5.0 Server (`:2775`, TLS `:2776`) & Client Connectors:** Lenient zero-copy `Bytes`-backed codec tolerating real-world carrier quirks, TX/RX/TRX multi-bind routing, live TLS certificate hot-reload, and strict state/timer enforcement.
+- **SMPP v3.4 / v5.0 Server (`:2775`, TLS `:2776`) & Client Connectors:** Lenient zero-copy `Bytes`-backed codec tolerating real-world carrier quirks (v5.0 `0x50` bind negotiation & `0x0600..0x0613` TLVs, USSD `ussd_service_op` / `its_session_info`, Flash Class 0, WAP Push SI, TLV-only & `message_payload` DLRs, hex↔dec ID base conversion), TX/RX/TRX multi-bind routing, live TLS certificate hot-reload, strict state/timer enforcement, and nightly `cargo-fuzz` CI.
 - **Admin REST API (`:8991`), `smsgctl` CLI & Embedded Web UI (`/ui`):** Constant-time Bearer-authenticated CRUD for groups, users, quotas, SMPP/HTTP connectors, filters, MT/MO routes, webhook interceptors, live session unbind/ban, cluster slot visibility, dry-run route testing (`POST /admin/routes/test`), and persistent DLQ inspection/replay/purge — operable via `smsgctl` (including interactive `smsgctl shell`) or the zero-dependency embedded dashboard at `http://127.0.0.1:8991/ui`.
 
 ### Carrier-Grade Core
@@ -124,7 +125,9 @@ Measured on Intel Core i7-14700K (Linux, NVMe, pinned CPUs, `--release`, full `S
 | **gRPC v2 `StreamSubmit` (steady)** | Standalone, 8 vCPU, `SyncData` ON | **253,884 msg/s** (261k peak) | p50 **0.82 ms** / p99 **3.57 ms** |
 | **2-Node Cluster gRPC Ingest (peak)** | 4 + 4 vCPU, NATS R1 + Postgres | **235,937 msg/s** | p99 **10.8 ms** (165 MiB RSS/node) |
 | **2-Node Cluster Simultaneous In + Out** | 4 + 4 vCPU, 8 binds (4+4), 0 ms SMSC | **121,033 in / 120,954 out** | 100% real-time parity, 0 backlog |
-| **2-Node Cluster Egress Drain** | 4 + 4 vCPU, JetStream → 8-bind SMSC | **144,887 avg / 155,731 peak** | ~24% CPU/node (NATS-bound) |
+| **2-Node Cluster Egress Drain (R1)** | 4 + 4 vCPU, JetStream R1 → 8-bind SMSC | **144,887 avg / 155,731 peak** | ~24% CPU/node (NATS-bound) |
+| **3-Node NATS R3 Raft Cluster (1 ms SMSC)** | 4 + 4 vCPU, `stream_replicas = 3`, 8 binds | **53,985 in / 53,957 out** | 100% parity, `0` err, p99 **24.1 ms** (48–123 MiB RSS) |
+| **3-Node NATS R3 Meta-Leader Kill** | Hard-stop leader mid-burst (`2/3` quorum) | **99.996% ok** (1.545M msgs) | Zero downtime, all 8 SMSC leases preserved |
 | **Single-Bind SMSC Rolling Takeover** | Docker NATS + Postgres chaos suite | **13 ms** takeover | +20 MTs in **97 ms**, `0` `ESME_RALYBND` |
 | **8-Bind Rebalance (Join / Leave)** | Docker NATS + Postgres chaos suite | `8+0 → 4+4` in **936 ms** | `4+4 → 8+0` in **54 ms**, `0` `ESME_RALYBND` |
 

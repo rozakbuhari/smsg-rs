@@ -137,3 +137,17 @@ Same 2-node cluster (`node-1` CPUs `0-3`, `node-2` CPUs `4-7`, 8 SMSC binds spli
 | **After — 0 ms SMSC (15 s)** | **121,033 msg/s** (p50 8.3 / p99 14.2 ms) | **120,954 msg/s** (**100.0 % real-time parity**, 1,816,253 / 1,816,253 delivered, 0 backlog) | 0 backlog | 0 % idle | 239 % / 0.3 % | 144 / 144 MiB |
 
 `smsg` is no longer the cluster egress bottleneck: during **145k–155k msg/s** pure drain (~300k JetStream pull + ACK ops/s), each `smsg` node uses only ~24 % of its 4 vCPUs while the single Docker NATS FileStore container saturates at ~195–265 % CPU. On idle, both nodes drop to 0 % CPU with `num_ack_pending = 0` and `num_redelivered = 0`.
+
+---
+
+## 9. 3-Node NATS JetStream R3 Raft Cluster Benchmark & Live Broker Failover (v0.2.0)
+
+Same 2 pinned `smsg` release nodes (`node-1` CPUs `0-3`, `node-2` CPUs `4-7`, 8 SMSC binds split `4 + 4`, `8 × 64` gRPC streams/node) backed by a **real 3-node NATS 2.11 JetStream Raft cluster (`stream_replicas = 3`, FileStore `/data` on all 3 brokers)** + PostgreSQL 17:
+
+| Scenario | Combined R3 Ingress | Combined Active R3 Egress | Parity / Backlog | Ingress p50 / p99 | Node CPU (of 400 %) | RSS (n1 / n2) |
+|---|---:|---:|---|---|---:|---:|
+| **R3 Simultaneous (1 ms SMSC, 20 s)** | **53,985 msg/s** (`1,080,762` ok, **0 err**) | **53,957 msg/s** (`1,080,762` delivered) | **100.0 % parity**, `0` backlog (`0` ack_pending) | 18.7 / 24.1 ms | 118 % / 118 % (0 % idle) | 123 / 48 MiB |
+| **R3 Simultaneous (0 ms SMSC, 15 s)** | **49,555 msg/s** (`744,398` ok, **0 err**) | **49,524 msg/s** (`744,398` delivered) | **100.0 % parity**, `0` backlog | 20.2 / 28.2 ms | 119 % / 117 % | 48 / 46 MiB |
+| **Live Meta-Leader Kill (`docker stop -t 0 nats-r3-3` mid-load)** | **1,545,443 ok / 1,545,507 sent** (**99.996 %** success; `node-2` 0 err, `node-1` 64 transient in-flight err) | Raft re-elected `nats-r3-1` (`2/3` quorum), all 8 SMSC slot leases preserved in `KV_SMSG_LEASES` | Zero downtime across quorum failover | 0.75 / 2.89 ms (steady) | — | — |
+
+Mid-load broker CPU on R3: NATS leader `397–462 %`, followers `172–251 %` (Raft quorum + FileStore fsyncs), PostgreSQL `0.08 %` (off the hot path), while each `smsg` node stays under 30 % of its 4 vCPUs and 46–123 MiB RSS.

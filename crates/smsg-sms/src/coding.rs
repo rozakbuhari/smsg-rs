@@ -32,14 +32,33 @@ impl DataCoding {
     pub const ISO_2022_JP: Self = Self(10);
     pub const EXTENDED_KANJI_JIS: Self = Self(13);
     pub const KS_C_5601: Self = Self(14);
+    /// GSM-7 Class 0 (Flash SMS) under 3GPP TS 23.038 General Data Coding.
+    pub const FLASH_GSM7: Self = Self(0x10);
+    /// 8-bit binary Class 0 (Flash binary SMS) under 3GPP TS 23.038 General Data Coding.
+    pub const FLASH_8BIT: Self = Self(0x14);
+    /// UCS-2 Class 0 (Flash SMS) under 3GPP TS 23.038 General Data Coding.
+    pub const FLASH_UCS2: Self = Self(0x18);
+    /// GSM-7 Class 0 (Flash SMS) under 3GPP TS 23.038 `0xF0` data coding / message class mask.
+    pub const FLASH_GSM7_F0: Self = Self(0xF0);
+    /// 8-bit binary Class 0 under 3GPP TS 23.038 `0xF0` data coding / message class mask.
+    pub const BINARY_CLASS0: Self = Self(0xF4);
+    /// 8-bit binary Class 1 (ME-specific, standard WAP Push SI/SL) under 3GPP TS 23.038.
+    pub const WAP_PUSH_8BIT: Self = Self(0xF5);
 
     /// Validate an outbound SMPP `data_coding` value.
     ///
-    /// Allowed values: `{0..=10, 13, 14}`. Values `11`, `12`, and `>= 15` are rejected.
+    /// Allowed values:
+    /// - Standard SMPP data codings: `{0..=10, 13, 14}`
+    /// - 3GPP TS 23.038 General Data Coding with message class: `0x10..=0x1B`
+    ///   (includes Flash Class 0 `0x10` GSM-7, `0x14` 8-bit, `0x18` UCS-2)
+    /// - 3GPP TS 23.038 data coding / message class: `0xF0..=0xF7`
+    ///   (includes Flash GSM-7 `0xF0`, WAP Push 8-bit `0xF5`, SIM data download `0xF6`)
+    ///
+    /// Reserved values (`11`, `12`, `15`, `0x1C..=0xEF`, `0xF8..=0xFF`) are rejected.
     #[inline]
     pub const fn new(value: u8) -> Result<Self, SmsEncodingError> {
         match value {
-            0..=10 | 13 | 14 => Ok(Self(value)),
+            0..=10 | 13 | 14 | 0x10..=0x1B | 0xF0..=0xF7 => Ok(Self(value)),
             _ => Err(SmsEncodingError::InvalidDataCoding(value)),
         }
     }
@@ -67,7 +86,8 @@ impl From<DataCoding> for u8 {
     }
 }
 
-/// Validate an outbound SMPP `data_coding` byte (`{0..=10, 13, 14}`).
+/// Validate an outbound SMPP `data_coding` byte (standard SMPP, 3GPP Flash/Class `0x10..=0x1B`,
+/// and `0xF0..=0xF7` message-class / WAP Push codings).
 #[inline]
 pub const fn validate_data_coding(data_coding: u8) -> Result<DataCoding, SmsEncodingError> {
     DataCoding::new(data_coding)
@@ -80,14 +100,30 @@ pub const fn is_gsm_message_class(data_coding: u8) -> bool {
     (data_coding & 0xF0) == 0xF0
 }
 
-/// Extract the GSM message class (`0..=3`) when `(data_coding & 0xF0) == 0xF0`.
+/// Extract the GSM message class (`0..=3`) when `data_coding` carries explicit class bits
+/// (`0xF0..=0xFF` or 3GPP TS 23.038 General Data Coding `0x10..=0x1B`).
 #[inline]
 pub const fn gsm_message_class(data_coding: u8) -> Option<u8> {
-    if is_gsm_message_class(data_coding) {
+    if is_gsm_message_class(data_coding) || matches!(data_coding, 0x10..=0x1B) {
         Some(data_coding & 0x03)
     } else {
         None
     }
+}
+
+/// Returns `true` if `data_coding` indicates a Class 0 Flash SMS
+/// (`0x10` GSM-7 Class 0, `0x14` 8-bit Class 0, `0x18` UCS-2 Class 0, `0xF0` GSM-7 Class 0,
+/// or `0xF4` 8-bit Class 0).
+#[inline]
+pub const fn is_flash_coding(data_coding: u8) -> bool {
+    matches!(data_coding, 0x10 | 0x14 | 0x18 | 0xF0 | 0xF4)
+}
+
+/// Returns `true` if `data_coding` indicates an 8-bit binary / WAP Push / SIM data payload
+/// (`0x02`, `0x04`, `0x14..=0x17`, `0xF4..=0xF7`).
+#[inline]
+pub const fn is_binary_coding(data_coding: u8) -> bool {
+    matches!(data_coding, 0x02 | 0x04 | 0x14..=0x17 | 0xF4..=0xF7)
 }
 
 /// Returns `true` if `data_coding` indicates GSM Class 2 (SIM/USIM data download).
@@ -96,23 +132,37 @@ pub const fn is_sim_data_download(data_coding: u8) -> bool {
     matches!(gsm_message_class(data_coding), Some(2))
 }
 
-/// Normalize an inbound `data_coding` byte by mapping `0xF0`-masked GSM message
-/// class values to `0` (GSM 7-bit, bit 2 clear) or `4` (8-bit data, bit 2 set).
+/// Normalize an inbound or message-class `data_coding` byte to its underlying base alphabet:
+/// - `0x10..=0x13` -> `0` (GSM 7-bit)
+/// - `0x14..=0x17` -> `4` (8-bit binary)
+/// - `0x18..=0x1B` -> `8` (UCS-2 / UTF-16BE)
+/// - `0xF0..=0xFF` -> `0` (GSM 7-bit, bit 2 clear) or `4` (8-bit binary, bit 2 set)
 #[inline]
 pub const fn normalize_inbound_data_coding(data_coding: u8) -> u8 {
-    if is_gsm_message_class(data_coding) {
-        if (data_coding & 0x04) != 0 { 4 } else { 0 }
-    } else {
-        data_coding
+    match data_coding {
+        0x10..=0x13 => 0,
+        0x14..=0x17 => 4,
+        0x18..=0x1B => 8,
+        dc if is_gsm_message_class(dc) => {
+            if (dc & 0x04) != 0 {
+                4
+            } else {
+                0
+            }
+        }
+        _ => data_coding,
     }
 }
 
 /// Encode UTF-8 text into SMPP `short_message` bytes according to `data_coding`.
 ///
-/// Supported `data_coding` values: `{0..=10, 13, 14}`.
-/// `11`, `12`, and values `>= 15` return `Err(SmsEncodingError::InvalidDataCoding)`.
+/// Supported `data_coding` values include standard SMPP `{0..=10, 13, 14}`,
+/// 3GPP General Data Coding `0x10..=0x1B` (including Flash SMS `0x10` GSM-7 and `0x18` UCS-2),
+/// and `0xF0..=0xF7` (including Flash GSM-7 `0xF0` and WAP Push 8-bit `0xF5`).
+/// Reserved values return `Err(SmsEncodingError::InvalidDataCoding)`.
 pub fn encode_text(text: &str, data_coding: u8) -> Result<Bytes, SmsEncodingError> {
-    let dc = validate_data_coding(data_coding)?.as_u8();
+    let validated = validate_data_coding(data_coding)?.as_u8();
+    let dc = normalize_inbound_data_coding(validated);
     let out = match dc {
         0 => encode_gsm0338_unpacked(text, true)?,
         1 => text
@@ -185,15 +235,50 @@ mod tests {
 
     #[test]
     fn data_coding_validation_accepts_and_rejects() {
-        for dc in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 14] {
+        for dc in [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 14, 0x10, 0x14, 0x18, 0xF0, 0xF4, 0xF5, 0xF6,
+        ] {
             assert_eq!(validate_data_coding(dc).unwrap().as_u8(), dc);
         }
-        for bad in [11, 12, 15, 16, 0xF0, 0xFF] {
+        for bad in [11, 12, 15, 0x1C, 0x20, 0xF8, 0xFF] {
             assert_eq!(
                 validate_data_coding(bad),
                 Err(SmsEncodingError::InvalidDataCoding(bad))
             );
         }
+    }
+
+    #[test]
+    fn flash_and_binary_coding_helpers() {
+        for dc in [0x10, 0x14, 0x18, 0xF0, 0xF4] {
+            assert!(is_flash_coding(dc), "expected 0x{dc:02X} to be flash");
+            assert_eq!(gsm_message_class(dc), Some(0));
+        }
+        for dc in [0x00, 0x04, 0x08, 0x11, 0x19, 0xF1, 0xF5] {
+            assert!(!is_flash_coding(dc), "expected 0x{dc:02X} not to be flash");
+        }
+        for dc in [0x02, 0x04, 0x14, 0x15, 0xF4, 0xF5, 0xF6] {
+            assert!(is_binary_coding(dc), "expected 0x{dc:02X} to be binary");
+        }
+        for dc in [0x00, 0x01, 0x03, 0x08, 0x10, 0x18, 0xF0] {
+            assert!(
+                !is_binary_coding(dc),
+                "expected 0x{dc:02X} not to be binary"
+            );
+        }
+
+        // Flash GSM-7 (0x10, 0xF0) and Flash UCS-2 (0x18) encode/decode round-trip
+        let f10 = encode_text("FLASH €10", 0x10).unwrap();
+        assert_eq!(decode_text(&f10, 0x10), "FLASH €10");
+        assert_eq!(f10, encode_text("FLASH €10", 0x00).unwrap());
+
+        let ff0 = encode_text("FLASH €10", 0xF0).unwrap();
+        assert_eq!(decode_text(&ff0, 0xF0), "FLASH €10");
+        assert_eq!(ff0, f10);
+
+        let f18 = encode_text("Flash 🚨 警告", 0x18).unwrap();
+        assert_eq!(decode_text(&f18, 0x18), "Flash 🚨 警告");
+        assert_eq!(f18, encode_text("Flash 🚨 警告", 0x08).unwrap());
     }
 
     #[test]

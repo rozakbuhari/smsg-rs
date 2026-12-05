@@ -352,6 +352,12 @@ async fn serve_connection_io(
                                             user_stats = Some(u_stats);
                                             session_info = Some(info);
 
+                                            let negotiated_version =
+                                                if req.interface_version >= 0x50 {
+                                                    0x50
+                                                } else {
+                                                    0x34
+                                                };
                                             let mut resp = Pdu::new(
                                                 crate::pdu::PduHeader::new(
                                                     resp_cmd,
@@ -362,7 +368,7 @@ async fn serve_connection_io(
                                                     system_id: config.system_id.clone(),
                                                     tlvs: vec![Tlv::u8(
                                                         tlv_tag::SC_INTERFACE_VERSION,
-                                                        0x34,
+                                                        negotiated_version,
                                                     )],
                                                 }),
                                             );

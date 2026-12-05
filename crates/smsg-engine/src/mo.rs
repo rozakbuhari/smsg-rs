@@ -35,7 +35,7 @@ pub async fn handle_inbound_mo(
     cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     config: &EngineConfig,
 ) {
-    let (mut routable, sar, raw_tlvs) = extract_routable_mo(cid, &inbound);
+    let (mut routable, sar, service_type, raw_tlvs) = extract_routable_mo(cid, &inbound);
 
     debug!(
         cid = %cid,
@@ -81,6 +81,7 @@ pub async fn handle_inbound_mo(
                 targets,
                 &routable,
                 sar,
+                &service_type,
                 &raw_tlvs,
                 &snapshot,
                 mo_reassembler,
@@ -103,6 +104,7 @@ pub async fn handle_inbound_mo(
                     &target,
                     &routable,
                     sar,
+                    &service_type,
                     &raw_tlvs,
                     &snapshot,
                     mo_reassembler,
@@ -121,6 +123,7 @@ async fn dispatch_mo_failover(
     targets: &[MoConnectorRef],
     routable: &RoutableMo,
     sar: Option<(u16, u8, u8)>,
+    service_type: &CompactString,
     raw_tlvs: &[Tlv],
     snapshot: &GatewaySnapshot,
     mo_reassembler: &Arc<MoReassembler>,
@@ -164,6 +167,7 @@ async fn dispatch_mo_failover(
                 && deliver_mo_to_smpps(
                     system_id,
                     routable,
+                    service_type,
                     raw_tlvs,
                     smpp_registry,
                     cluster_esme_router,
@@ -182,6 +186,7 @@ async fn dispatch_mo_target(
     target: &MoConnectorRef,
     routable: &RoutableMo,
     sar: Option<(u16, u8, u8)>,
+    service_type: &CompactString,
     raw_tlvs: &[Tlv],
     snapshot: &GatewaySnapshot,
     mo_reassembler: &Arc<MoReassembler>,
@@ -195,6 +200,7 @@ async fn dispatch_mo_target(
             let _ = deliver_mo_to_smpps(
                 system_id,
                 routable,
+                service_type,
                 raw_tlvs,
                 smpp_registry,
                 cluster_esme_router,
@@ -263,6 +269,7 @@ fn build_http_mo_payload(routable: &RoutableMo, body: Bytes) -> HttpMoPayload {
 async fn deliver_mo_to_smpps(
     system_id: &CompactString,
     routable: &RoutableMo,
+    service_type: &CompactString,
     raw_tlvs: &[Tlv],
     smpp_registry: &Arc<SmppServerRegistry>,
     cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
@@ -277,7 +284,7 @@ async fn deliver_mo_to_smpps(
     }
 
     let pdu = DeliverSm {
-        service_type: CompactString::default(),
+        service_type: service_type.clone(),
         source_addr_ton: routable.source_addr_ton,
         source_addr_npi: routable.source_addr_npi,
         source_addr: routable.source_addr.clone(),
@@ -343,10 +350,9 @@ fn extract_custom_tlvs(tlvs: &[Tlv]) -> SmallVec<[CustomTlv; 4]> {
         .collect()
 }
 
-fn extract_routable_mo(
-    cid: &Cid,
-    inbound: &InboundPdu,
-) -> (RoutableMo, Option<(u16, u8, u8)>, Vec<Tlv>) {
+type ExtractedMo = (RoutableMo, Option<(u16, u8, u8)>, CompactString, Vec<Tlv>);
+
+fn extract_routable_mo(cid: &Cid, inbound: &InboundPdu) -> ExtractedMo {
     match inbound {
         InboundPdu::DeliverSm { pdu, .. } => {
             let short_message = Bytes::copy_from_slice(pdu.effective_message_bytes());
@@ -371,7 +377,7 @@ fn extract_routable_mo(
                 custom_tlvs,
                 datetime: Utc::now(),
             };
-            (routable, sar, pdu.tlvs.clone())
+            (routable, sar, pdu.service_type.clone(), pdu.tlvs.clone())
         }
         InboundPdu::DataSm { pdu, .. } => {
             let short_message = Bytes::copy_from_slice(pdu.effective_message_bytes());
@@ -394,7 +400,7 @@ fn extract_routable_mo(
                 custom_tlvs,
                 datetime: Utc::now(),
             };
-            (routable, sar, pdu.tlvs.clone())
+            (routable, sar, pdu.service_type.clone(), pdu.tlvs.clone())
         }
     }
 }

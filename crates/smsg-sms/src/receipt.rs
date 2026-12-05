@@ -67,7 +67,7 @@ pub struct OutboundReceiptParams<'a> {
 }
 
 static RE_TEXT_SPLIT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)\b[tT]ext:(.*)$").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"(?is)\btext:(.*)$").expect("valid regex"));
 static RE_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bid:(\S+)").expect("valid regex"));
 static RE_SUB: LazyLock<Regex> =
@@ -75,18 +75,19 @@ static RE_SUB: LazyLock<Regex> =
 static RE_DLVRD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bdlvrd:(\S+)").expect("valid regex"));
 static RE_SUBMIT_DATE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bsubmit date:(\S+)").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"(?i)\bsubmit[ _]+date:(\S+)").expect("valid regex"));
 static RE_DONE_DATE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bdone date:(\S+)").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"(?i)\bdone[ _]+date:(\S+)").expect("valid regex"));
 static RE_STAT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bstat:(\S+)").expect("valid regex"));
 static RE_ERR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\berr:(\S+)").expect("valid regex"));
 
-/// Map an SMPP 3.4 `message_state` TLV byte (`1..=8`) to its canonical DLR `stat` string.
+/// Map an SMPP v3.4/v5.0 `message_state` TLV byte (`0..=9`) to its canonical DLR `stat` string.
 #[inline]
 pub const fn message_state_to_stat(state: u8) -> Option<&'static str> {
     match state {
+        0 => Some("SCHEDULED"),
         1 => Some("ENROUTE"),
         2 => Some("DELIVRD"),
         3 => Some("EXPIRED"),
@@ -95,27 +96,70 @@ pub const fn message_state_to_stat(state: u8) -> Option<&'static str> {
         6 => Some("ACCEPTD"),
         7 => Some("UNKNOWN"),
         8 => Some("REJECTD"),
+        9 => Some("SKIPPED"),
         _ => None,
     }
 }
 
-/// Map a DLR `stat` string to its SMPP 3.4 `message_state` TLV byte (`7` = `UNKNOWN` fallback).
+/// Normalize real-world carrier DLR `stat` variants to canonical SMPP state strings.
+///
+/// For example: `"DELIVERED"` -> `"DELIVRD"`, `"UNDELIVERABLE"` -> `"UNDELIV"`,
+/// `"ACCEPTED"` -> `"ACCEPTD"`, `"REJECTED"` -> `"REJECTD"`, plus case normalization.
+pub fn normalize_dlr_stat(stat: &str) -> CompactString {
+    let trimmed = stat.trim();
+    if trimmed.eq_ignore_ascii_case("DELIVRD") || trimmed.eq_ignore_ascii_case("DELIVERED") {
+        CompactString::const_new("DELIVRD")
+    } else if trimmed.eq_ignore_ascii_case("EXPIRED") {
+        CompactString::const_new("EXPIRED")
+    } else if trimmed.eq_ignore_ascii_case("DELETED") {
+        CompactString::const_new("DELETED")
+    } else if trimmed.eq_ignore_ascii_case("UNDELIV")
+        || trimmed.eq_ignore_ascii_case("UNDELIVERABLE")
+        || trimmed.eq_ignore_ascii_case("UNDELIVERED")
+    {
+        CompactString::const_new("UNDELIV")
+    } else if trimmed.eq_ignore_ascii_case("ACCEPTD") || trimmed.eq_ignore_ascii_case("ACCEPTED") {
+        CompactString::const_new("ACCEPTD")
+    } else if trimmed.eq_ignore_ascii_case("UNKNOWN") {
+        CompactString::const_new("UNKNOWN")
+    } else if trimmed.eq_ignore_ascii_case("REJECTD") || trimmed.eq_ignore_ascii_case("REJECTED") {
+        CompactString::const_new("REJECTD")
+    } else if trimmed.eq_ignore_ascii_case("ENROUTE") {
+        CompactString::const_new("ENROUTE")
+    } else if trimmed.eq_ignore_ascii_case("SKIPPED") {
+        CompactString::const_new("SKIPPED")
+    } else if trimmed.eq_ignore_ascii_case("SCHEDULED") {
+        CompactString::const_new("SCHEDULED")
+    } else {
+        CompactString::from(trimmed.to_ascii_uppercase())
+    }
+}
+
+/// Map a DLR `stat` string to its SMPP v3.4/v5.0 `message_state` TLV byte (`7` = `UNKNOWN` fallback).
 #[inline]
 pub fn stat_to_message_state(stat: &str) -> u8 {
-    if stat.eq_ignore_ascii_case("ENROUTE") {
+    let trimmed = stat.trim();
+    if trimmed.eq_ignore_ascii_case("SCHEDULED") {
+        0
+    } else if trimmed.eq_ignore_ascii_case("ENROUTE") {
         1
-    } else if stat.eq_ignore_ascii_case("DELIVRD") {
+    } else if trimmed.eq_ignore_ascii_case("DELIVRD") || trimmed.eq_ignore_ascii_case("DELIVERED") {
         2
-    } else if stat.eq_ignore_ascii_case("EXPIRED") {
+    } else if trimmed.eq_ignore_ascii_case("EXPIRED") {
         3
-    } else if stat.eq_ignore_ascii_case("DELETED") {
+    } else if trimmed.eq_ignore_ascii_case("DELETED") {
         4
-    } else if stat.eq_ignore_ascii_case("UNDELIV") {
+    } else if trimmed.eq_ignore_ascii_case("UNDELIV")
+        || trimmed.eq_ignore_ascii_case("UNDELIVERABLE")
+        || trimmed.eq_ignore_ascii_case("UNDELIVERED")
+    {
         5
-    } else if stat.eq_ignore_ascii_case("ACCEPTD") {
+    } else if trimmed.eq_ignore_ascii_case("ACCEPTD") || trimmed.eq_ignore_ascii_case("ACCEPTED") {
         6
-    } else if stat.eq_ignore_ascii_case("REJECTD") {
+    } else if trimmed.eq_ignore_ascii_case("REJECTD") || trimmed.eq_ignore_ascii_case("REJECTED") {
         8
+    } else if trimmed.eq_ignore_ascii_case("SKIPPED") {
+        9
     } else {
         7
     }
@@ -154,14 +198,15 @@ pub fn parse_dlr(
     };
 
     let id = receipted_message_id
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(CompactString::new)
         .or_else(|| capture_field(&RE_ID, meta).map(CompactString::new))?;
 
     let stat = message_state
         .and_then(message_state_to_stat)
-        .map(CompactString::new)
-        .or_else(|| capture_field(&RE_STAT, meta).map(CompactString::new))?;
+        .map(CompactString::const_new)
+        .or_else(|| capture_field(&RE_STAT, meta).map(normalize_dlr_stat))?;
 
     let sub = capture_field(&RE_SUB, meta)
         .map(zero_pad_3)
@@ -250,7 +295,15 @@ pub fn normalize_smsc_id(id: &str, base: DlrMsgIdBase) -> CompactString {
 }
 
 fn strip_leading_zeros_upper(s: &str) -> CompactString {
-    let stripped = s.trim_start_matches('0');
+    let candidate = if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        rest
+    } else {
+        s
+    };
+    let stripped = candidate.trim_start_matches('0');
     if stripped.is_empty() {
         CompactString::const_new("0")
     } else {
@@ -261,11 +314,17 @@ fn strip_leading_zeros_upper(s: &str) -> CompactString {
 /// Returns `true` if `stat` is a terminal/final SMPP delivery state.
 #[inline]
 pub fn is_final_dlr_state(stat: &str) -> bool {
-    stat.eq_ignore_ascii_case("DELIVRD")
-        || stat.eq_ignore_ascii_case("EXPIRED")
-        || stat.eq_ignore_ascii_case("DELETED")
-        || stat.eq_ignore_ascii_case("UNDELIV")
-        || stat.eq_ignore_ascii_case("REJECTD")
+    let trimmed = stat.trim();
+    trimmed.eq_ignore_ascii_case("DELIVRD")
+        || trimmed.eq_ignore_ascii_case("DELIVERED")
+        || trimmed.eq_ignore_ascii_case("EXPIRED")
+        || trimmed.eq_ignore_ascii_case("DELETED")
+        || trimmed.eq_ignore_ascii_case("UNDELIV")
+        || trimmed.eq_ignore_ascii_case("UNDELIVERABLE")
+        || trimmed.eq_ignore_ascii_case("UNDELIVERED")
+        || trimmed.eq_ignore_ascii_case("REJECTD")
+        || trimmed.eq_ignore_ascii_case("REJECTED")
+        || trimmed.eq_ignore_ascii_case("SKIPPED")
 }
 
 /// Construct an [`OutboundReceipt`] for an ESME, swapping `source <-> dest` addresses
@@ -380,12 +439,50 @@ mod tests {
 
     #[test]
     fn final_dlr_states() {
-        for s in ["DELIVRD", "EXPIRED", "DELETED", "UNDELIV", "REJECTD"] {
-            assert!(is_final_dlr_state(s));
+        for s in [
+            "DELIVRD",
+            "DELIVERED",
+            "EXPIRED",
+            "DELETED",
+            "UNDELIV",
+            "UNDELIVERABLE",
+            "REJECTD",
+            "REJECTED",
+            "SKIPPED",
+        ] {
+            assert!(is_final_dlr_state(s), "expected {s} to be final");
         }
-        for s in ["ENROUTE", "ACCEPTD", "UNKNOWN", ""] {
-            assert!(!is_final_dlr_state(s));
+        for s in ["ENROUTE", "ACCEPTD", "ACCEPTED", "UNKNOWN", "SCHEDULED", ""] {
+            assert!(!is_final_dlr_state(s), "expected {s} not to be final");
         }
+    }
+
+    #[test]
+    fn parse_dlr_vendor_quirks_mixed_case_12digit_and_status_variants() {
+        let raw = b"ID:0000ab12 SUB:1 DLVRD:1 Submit Date:261205071530 Done Date:261205071645 STAT:DELIVERED ERR:0";
+        let dlr = parse_dlr(raw, None, None, None).unwrap();
+        assert_eq!(dlr.id, "0000ab12");
+        assert_eq!(dlr.sub, "001");
+        assert_eq!(dlr.dlvrd, "001");
+        assert_eq!(dlr.submit_date, "261205071530");
+        assert_eq!(dlr.done_date, "261205071645");
+        assert_eq!(dlr.stat, "DELIVRD");
+        assert_eq!(dlr.err, "000");
+        assert_eq!(dlr.text, "");
+        assert!(is_final_dlr_state(&dlr.stat));
+        assert_eq!(stat_to_message_state("DELIVERED"), 2);
+        assert_eq!(stat_to_message_state("SKIPPED"), 9);
+        assert_eq!(message_state_to_stat(9), Some("SKIPPED"));
+
+        // Uppercase TEXT: split does not let embedded stat: shadow metadata
+        let raw_upper_text = b"id:M1 stat:UNDELIVERABLE TEXT:stat:DELIVRD id:FAKE";
+        let dlr2 = parse_dlr(raw_upper_text, None, None, None).unwrap();
+        assert_eq!(dlr2.id, "M1");
+        assert_eq!(dlr2.stat, "UNDELIV");
+        assert_eq!(dlr2.text, "stat:DELIVRD id:FAKE");
+
+        // 0x hex prefix normalization
+        assert_eq!(normalize_smsc_id("0x001a2b", DlrMsgIdBase::Same), "1A2B");
     }
 
     #[test]

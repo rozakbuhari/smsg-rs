@@ -211,7 +211,7 @@ fn map_submit_result(
 
 fn extract_custom_tlvs(tlvs: &[Tlv]) -> SmallVec<[CustomTlv; 4]> {
     tlvs.iter()
-        .filter(|t| t.tag >= 0x1400)
+        .filter(|t| t.tag != tlv_tag::MESSAGE_PAYLOAD)
         .map(|t| CustomTlv {
             tag: t.tag,
             value_type: TlvValueType::OctetString,

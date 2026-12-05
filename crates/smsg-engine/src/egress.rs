@@ -855,10 +855,22 @@ fn build_submit_sm_pdu(part: &MtPart) -> SubmitSm {
         tlvs.push(Tlv::u8(tlv_tag::MORE_MESSAGES_TO_SEND, more));
     }
     for custom in &part.custom_tlvs {
-        if let Ok(wire) = Tlv::from_custom(custom) {
+        if let Ok(wire) = Tlv::from_custom(custom)
+            && !tlvs.iter().any(|t| t.tag == wire.tag)
+        {
             tlvs.push(wire);
         }
     }
+
+    let short_message = if part.short_message.len() > 255 {
+        tlvs.push(Tlv::octet_string(
+            tlv_tag::MESSAGE_PAYLOAD,
+            part.short_message.clone(),
+        ));
+        bytes::Bytes::new()
+    } else {
+        part.short_message.clone()
+    };
 
     SubmitSm {
         service_type: part.service_type.clone(),
@@ -877,7 +889,7 @@ fn build_submit_sm_pdu(part: &MtPart) -> SubmitSm {
         replace_if_present_flag: part.replace_if_present_flag,
         data_coding: part.data_coding,
         sm_default_msg_id: part.sm_default_msg_id,
-        short_message: part.short_message.clone(),
+        short_message,
         tlvs,
     }
 }

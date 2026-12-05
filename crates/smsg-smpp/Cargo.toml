@@ -37,6 +37,7 @@ criterion.workspace = true
 proptest.workspace = true
 rcgen.workspace = true
 rusmpp.workspace = true
+smsg-sms.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }
 
 [[bench]]
