@@ -1,0 +1,1288 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>smsg Admin Dashboard</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --surface: #131a2e;
+    --surface-2: #1a233d;
+    --border: #263252;
+    --text: #e6ecf8;
+    --muted: #92a0be;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --ok: #10b981;
+    --ok-bg: rgba(16, 185, 129, 0.14);
+    --warn: #f59e0b;
+    --warn-bg: rgba(245, 158, 11, 0.14);
+    --err: #ef4444;
+    --err-bg: rgba(239, 68, 68, 0.14);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  .hidden { display: none !important; }
+  .mono { font-family: var(--mono); font-size: 12.5px; }
+  .muted { color: var(--muted); }
+
+  /* Auth screen */
+  .auth-wrap {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+  .auth-card {
+    width: 100%;
+    max-width: 420px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 28px;
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+  }
+  .auth-card h1 {
+    margin: 0 0 6px;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .auth-card p { margin: 0 0 18px; color: var(--muted); font-size: 13px; }
+  .auth-err {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--err-bg);
+    color: #fca5a5;
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    font-size: 13px;
+  }
+
+  /* App shell */
+  header.topbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: rgba(11, 16, 32, 0.92);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 16px;
+    letter-spacing: -0.02em;
+  }
+  .brand-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--ok);
+    box-shadow: 0 0 8px var(--ok);
+  }
+  .topbar-controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .toggle-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+    font-size: 13px;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  /* Tabs */
+  nav.tabs {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 0 24px;
+    display: flex;
+    gap: 4px;
+    overflow-x: auto;
+  }
+  nav.tabs button {
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    color: var(--muted);
+    padding: 12px 16px;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: color 0.15s, border-color 0.15s;
+  }
+  nav.tabs button:hover { color: var(--text); }
+  nav.tabs button.active {
+    color: var(--text);
+    border-bottom-color: var(--accent);
+  }
+
+  main.container {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 20px 24px 48px;
+  }
+
+  /* Banner & Cards */
+  .banner {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 18px;
+    margin-bottom: 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .banner-items {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    flex-wrap: wrap;
+  }
+  .banner-kv { display: flex; flex-direction: column; gap: 2px; }
+  .banner-kv .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .banner-kv .v { font-weight: 600; }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+    gap: 12px;
+    margin-bottom: 20px;
+  }
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .kpi .label {
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+  .kpi .val {
+    font-size: 24px;
+    font-weight: 700;
+    margin-top: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  .kpi .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    margin-bottom: 20px;
+  }
+  .panel-head {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .panel-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
+  .panel-body { padding: 18px; }
+
+  /* Controls & Inputs */
+  input[type="text"], input[type="password"], input[type="number"], select, textarea {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px 11px;
+    font: inherit;
+    outline: none;
+    transition: border-color 0.15s;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font-size: 12px; color: var(--muted); font-weight: 500; }
+  .form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 12px;
+  }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 7px 13px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+  }
+  .btn:hover:not(:disabled) { background: #232f50; }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+  .btn-ok {
+    background: var(--ok-bg);
+    border-color: rgba(16, 185, 129, 0.35);
+    color: #6ee7b7;
+  }
+  .btn-ok:hover:not(:disabled) { background: rgba(16, 185, 129, 0.24); }
+  .btn-warn {
+    background: var(--warn-bg);
+    border-color: rgba(245, 158, 11, 0.35);
+    color: #fcd34d;
+  }
+  .btn-warn:hover:not(:disabled) { background: rgba(245, 158, 11, 0.24); }
+  .btn-danger {
+    background: var(--err-bg);
+    border-color: rgba(239, 68, 68, 0.35);
+    color: #fca5a5;
+  }
+  .btn-danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.24); }
+  .btn-sm { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
+
+  /* Badges */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+  }
+  .badge-ok { background: var(--ok-bg); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.3); }
+  .badge-warn { background: var(--warn-bg); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.3); }
+  .badge-err { background: var(--err-bg); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.3); }
+  .badge-info { background: rgba(59, 130, 246, 0.16); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.35); }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  th, td {
+    padding: 10px 14px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  th {
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    background: rgba(255, 255, 255, 0.02);
+    white-space: nowrap;
+  }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: rgba(255, 255, 255, 0.02); }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .empty-row { text-align: center; padding: 28px; color: var(--muted); }
+
+  /* Route result box */
+  .result-box {
+    margin-top: 16px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px;
+  }
+  .result-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 12px;
+    margin-top: 12px;
+  }
+  .chip-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+  .chip {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+
+  /* Modal */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    background: rgba(5, 8, 18, 0.72);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .modal {
+    width: 100%;
+    max-width: 420px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 22px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+  }
+  .modal h3 { margin: 0 0 6px; font-size: 16px; }
+  .modal-footer {
+    margin-top: 18px;
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  /* Toast */
+  #toast {
+    position: fixed;
+    bottom: 20px;
+    right: 20px;
+    z-index: 50;
+    max-width: 420px;
+    padding: 11px 16px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    font-size: 13px;
+    opacity: 0;
+    transform: translateY(8px);
+    pointer-events: none;
+    transition: opacity 0.2s, transform 0.2s;
+  }
+  #toast.show { opacity: 1; transform: translateY(0); }
+  #toast.toast-ok { border-color: rgba(16, 185, 129, 0.5); color: #a7f3d0; }
+  #toast.toast-err { border-color: rgba(239, 68, 68, 0.55); color: #fecaca; }
+</style>
+</head>
+<body>
+
+<!-- Sign-in View -->
+<div id="auth-view" class="auth-wrap">
+  <form id="auth-form" class="auth-card" autocomplete="off">
+    <h1>smsg Admin Console</h1>
+    <p>Enter the gateway Admin Bearer Token to connect. Stored only in this browser tab's sessionStorage.</p>
+    <div class="field">
+      <label for="token-input">Admin Bearer Token</label>
+      <input id="token-input" type="password" placeholder="Bearer token (leave blank in dev mode)" autofocus>
+    </div>
+    <div style="margin-top: 16px; display: flex; justify-content: flex-end;">
+      <button type="submit" class="btn btn-primary" style="width: 100%;">Sign In</button>
+    </div>
+    <div id="auth-error" class="auth-err hidden"></div>
+  </form>
+</div>
+
+<!-- Main Dashboard -->
+<div id="app-view" class="hidden">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <span>smsg Gateway Admin</span>
+    </div>
+    <div class="topbar-controls">
+      <span id="last-updated" class="muted" style="font-size: 12px;"></span>
+      <label class="toggle-label">
+        <input id="auto-refresh" type="checkbox" checked>
+        Auto-refresh (5s)
+      </label>
+      <button id="refresh-btn" type="button" class="btn btn-sm">Refresh</button>
+      <button id="signout-btn" type="button" class="btn btn-sm btn-danger">Sign Out</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button type="button" class="tab-btn active" data-tab="overview" role="tab">Overview &amp; Connectors</button>
+    <button type="button" class="tab-btn" data-tab="users" role="tab">Users &amp; Quotas</button>
+    <button type="button" class="tab-btn" data-tab="routes" role="tab">Route Tester</button>
+    <button type="button" class="tab-btn" data-tab="dlq" role="tab">Dead-Letter Queue</button>
+  </nav>
+
+  <main class="container">
+    <!-- Tab 1: Overview & Connectors -->
+    <section id="tab-overview" class="tab-pane">
+      <div class="banner">
+        <div class="banner-items">
+          <div class="banner-kv">
+            <span class="k">Deployment Mode</span>
+            <span id="cluster-mode" class="v">-</span>
+          </div>
+          <div class="banner-kv">
+            <span class="k">Node ID</span>
+            <span id="cluster-node" class="v mono">-</span>
+          </div>
+          <div class="banner-kv">
+            <span class="k">Snapshot Version</span>
+            <span id="cluster-snapshot" class="v mono">-</span>
+          </div>
+          <div class="banner-kv">
+            <span class="k">Owned Lease Slots</span>
+            <span id="cluster-slots" class="v mono">-</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="kpi-grid" class="kpi-grid"></div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>SMPP Upstream Connectors</h2>
+          <span id="connectors-count" class="muted"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>CID</th>
+                <th>Endpoint</th>
+                <th>Mode / Binds</th>
+                <th>Config</th>
+                <th>Live State</th>
+                <th>Submit OK / Err</th>
+                <th>In-Flight</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="connectors-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 2: Users & Quotas -->
+    <section id="tab-users" class="tab-pane hidden">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Users &amp; Quotas</h2>
+          <div class="toolbar">
+            <input id="user-filter" type="text" placeholder="Filter by UID, username, or group...">
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>UID</th>
+                <th>Username</th>
+                <th>Group</th>
+                <th>Balance</th>
+                <th>SMS Count</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="users-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Route Tester -->
+    <section id="tab-routes" class="tab-pane hidden">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Dry-Run Route Evaluator</h2>
+          <span class="muted">Zero side effects &mdash; evaluates live routing snapshot without billing or enqueuing</span>
+        </div>
+        <div class="panel-body">
+          <form id="route-test-form">
+            <div class="form-grid">
+              <div class="field">
+                <label for="rt-direction">Direction</label>
+                <select id="rt-direction">
+                  <option value="mt">MT (Mobile-Terminated)</option>
+                  <option value="mo">MO (Mobile-Originated)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="rt-username">Username (resolves UID/GID)</label>
+                <input id="rt-username" type="text" placeholder="e.g. alice">
+              </div>
+              <div class="field">
+                <label for="rt-uid">UID (optional override)</label>
+                <input id="rt-uid" type="text" placeholder="e.g. u1">
+              </div>
+              <div class="field">
+                <label for="rt-gid">GID (optional override)</label>
+                <input id="rt-gid" type="text" placeholder="e.g. g1">
+              </div>
+              <div class="field">
+                <label for="rt-cid">Connector CID (for MO)</label>
+                <input id="rt-cid" type="text" placeholder="e.g. smsc1">
+              </div>
+              <div class="field">
+                <label for="rt-src">Source Address</label>
+                <input id="rt-src" type="text" placeholder="e.g. ACME">
+              </div>
+              <div class="field">
+                <label for="rt-dst">Destination Address</label>
+                <input id="rt-dst" type="text" placeholder="e.g. 628123456789">
+              </div>
+              <div class="field">
+                <label for="rt-dcs">Data Coding</label>
+                <select id="rt-dcs">
+                  <option value="0">0 (GSM 7-bit)</option>
+                  <option value="4">4 (8-bit Binary)</option>
+                  <option value="8">8 (UCS-2 / UTF-16)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="rt-tags">Tags (comma-separated)</label>
+                <input id="rt-tags" type="text" placeholder="e.g. otp, vip">
+              </div>
+            </div>
+            <div class="field" style="margin-top: 12px;">
+              <label for="rt-content">Message Content</label>
+              <input id="rt-content" type="text" placeholder="e.g. Your verification code is 123456">
+            </div>
+            <div style="margin-top: 14px;">
+              <button type="submit" class="btn btn-primary">Evaluate Route</button>
+            </div>
+          </form>
+
+          <div id="route-test-result" class="result-box hidden"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 4: Dead-Letter Queue -->
+    <section id="tab-dlq" class="tab-pane hidden">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Dead-Letter Queue (DLQ)</h2>
+          <div class="toolbar">
+            <input id="dlq-cid-filter" type="text" placeholder="Filter by connector CID...">
+            <select id="dlq-limit">
+              <option value="50">Limit 50</option>
+              <option value="100" selected>Limit 100</option>
+              <option value="500">Limit 500</option>
+            </select>
+            <button id="dlq-load-btn" type="button" class="btn btn-sm">Apply</button>
+            <button id="dlq-purge-btn" type="button" class="btn btn-sm btn-danger">Purge</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Connector</th>
+                <th>Source &rarr; Dest</th>
+                <th>Part</th>
+                <th>User</th>
+                <th>Reason</th>
+                <th>Dead-Lettered At</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="dlq-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- Top-Up Modal -->
+<div id="topup-modal" class="modal-backdrop hidden">
+  <form id="topup-form" class="modal">
+    <h3 id="topup-title">Top-Up User Quotas</h3>
+    <p class="muted" style="margin: 0 0 14px; font-size: 12.5px;">
+      Enter a balance delta and/or SMS count delta to adjust live ledger quotas.
+    </p>
+    <div class="field">
+      <label for="topup-balance">Balance Adjustment (e.g. 10.50 or -2.00)</label>
+      <input id="topup-balance" type="number" step="0.000001" placeholder="Leave blank to skip">
+    </div>
+    <div class="field" style="margin-top: 12px;">
+      <label for="topup-sms">SMS Count Adjustment (e.g. 500 or -50)</label>
+      <input id="topup-sms" type="number" step="1" placeholder="Leave blank to skip">
+    </div>
+    <div class="modal-footer">
+      <button id="topup-cancel" type="button" class="btn">Cancel</button>
+      <button type="submit" class="btn btn-primary">Apply Adjustment</button>
+    </div>
+  </form>
+</div>
+
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  const TOKEN_KEY = "smsg_admin_token";
+  const AUTHED_KEY = "smsg_admin_authed";
+  let activeTab = "overview";
+  let refreshTimer = null;
+  let cachedUsers = [];
+  let topupUid = null;
+  let toastTimer = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function el(tag, attrs, ...children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === "className") node.className = v;
+        else if (k === "text") node.textContent = v;
+        else if (k.startsWith("on") && typeof v === "function") {
+          node.addEventListener(k.slice(2).toLowerCase(), v);
+        } else if (v !== null && v !== undefined) {
+          node.setAttribute(k, String(v));
+        }
+      }
+    }
+    for (const c of children) {
+      if (c === null || c === undefined) continue;
+      if (typeof c === "string" || typeof c === "number") {
+        node.appendChild(document.createTextNode(String(c)));
+      } else {
+        node.appendChild(c);
+      }
+    }
+    return node;
+  }
+
+  function clearNode(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function showToast(msg, kind) {
+    const t = $("toast");
+    t.textContent = msg;
+    t.className = "show " + (kind === "err" ? "toast-err" : "toast-ok");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { t.className = ""; }, 3500);
+  }
+
+  function fmtNum(n) {
+    if (n === null || n === undefined) return "0";
+    return Number(n).toLocaleString();
+  }
+
+  function fmtMoneyMicros(micros) {
+    if (micros === null || micros === undefined) return "Unlimited";
+    return (Number(micros) / 1_000_000).toFixed(4);
+  }
+
+  function fmtTime(iso) {
+    if (!iso) return "-";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toISOString().replace("T", " ").replace(/\.\d+Z$/, "Z");
+  }
+
+  function getToken() {
+    return sessionStorage.getItem(TOKEN_KEY) || "";
+  }
+
+  function setSession(token) {
+    sessionStorage.setItem(TOKEN_KEY, token);
+    sessionStorage.setItem(AUTHED_KEY, "1");
+  }
+
+  function clearSession() {
+    sessionStorage.removeItem(TOKEN_KEY);
+    sessionStorage.removeItem(AUTHED_KEY);
+    stopAutoRefresh();
+    $("app-view").classList.add("hidden");
+    $("auth-view").classList.remove("hidden");
+    $("token-input").value = "";
+    $("token-input").focus();
+  }
+
+  async function api(method, path, body) {
+    const headers = { Accept: "application/json" };
+    const tok = getToken();
+    if (tok) headers["Authorization"] = "Bearer " + tok;
+    const opts = { method, headers };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const resp = await fetch(path, opts);
+    if (resp.status === 401) {
+      clearSession();
+      throw new Error("Unauthorized — invalid or missing Admin Bearer token");
+    }
+    let data = null;
+    const text = await resp.text();
+    if (text) {
+      try { data = JSON.parse(text); } catch (_) { data = { raw: text }; }
+    }
+    if (!resp.ok) {
+      const errMsg = (data && data.error) ? data.error : ("HTTP " + resp.status);
+      throw new Error(errMsg);
+    }
+    return data;
+  }
+
+  // ── Overview & Connectors ──────────────────────────────────────────────────
+
+  async function loadOverview() {
+    const [cluster, stats, connectors] = await Promise.all([
+      api("GET", "/admin/cluster"),
+      api("GET", "/admin/stats"),
+      api("GET", "/admin/connectors/smpp"),
+    ]);
+
+    const modeEl = $("cluster-mode");
+    clearNode(modeEl);
+    modeEl.appendChild(el("span", {
+      className: "badge " + (cluster.mode === "cluster" ? "badge-info" : "badge-ok"),
+      text: String(cluster.mode || "standalone").toUpperCase(),
+    }));
+    $("cluster-node").textContent = cluster.node_id || "-";
+    $("cluster-snapshot").textContent = "v" + String(cluster.snapshot_version ?? 0);
+
+    const slotsEl = $("cluster-slots");
+    const owned = Array.isArray(cluster.owned_slots) ? cluster.owned_slots : [];
+    if (owned.length === 0) {
+      slotsEl.textContent = cluster.mode === "cluster" ? "None" : "Local";
+    } else {
+      slotsEl.textContent = owned.map((s) => s.cid + "#" + s.slot).join(", ");
+    }
+
+    // KPI cards
+    const http = stats.http || {};
+    const smpps = stats.smpps || {};
+    const kpis = [
+      {
+        label: "HTTP Requests",
+        val: fmtNum(http.request_count),
+        sub: "Rate: " + fmtNum(http.rate_count) + " | Bal: " + fmtNum(http.balance_count),
+      },
+      {
+        label: "HTTP MT Sends",
+        val: fmtNum(http.send_success_count),
+        sub: "Total: " + fmtNum(http.send_count) + " | Err: " + fmtNum(http.send_error_count),
+      },
+      {
+        label: "SMPP Bound ESMEs",
+        val: fmtNum(smpps.bound_connections_count),
+        sub: "TX:" + fmtNum(smpps.bound_tx_count) + " RX:" + fmtNum(smpps.bound_rx_count) + " TRX:" + fmtNum(smpps.bound_trx_count),
+      },
+      {
+        label: "SMPP Submit SM",
+        val: fmtNum(smpps.submit_sm_count),
+        sub: "Req: " + fmtNum(smpps.submit_sm_request_count) + " | Err: " + fmtNum(smpps.submit_sm_error_count),
+      },
+      {
+        label: "SMPP Deliver SM",
+        val: fmtNum(smpps.deliver_sm_count),
+        sub: "Throttled: " + fmtNum(smpps.throttled_error_count),
+      },
+      {
+        label: "Auth / Route Errors",
+        val: fmtNum((http.auth_error_count || 0) + (http.route_error_count || 0)),
+        sub: "Auth: " + fmtNum(http.auth_error_count) + " | Route: " + fmtNum(http.route_error_count),
+      },
+    ];
+    const grid = $("kpi-grid");
+    clearNode(grid);
+    for (const k of kpis) {
+      grid.appendChild(
+        el("div", { className: "kpi" },
+          el("div", { className: "label", text: k.label }),
+          el("div", { className: "val", text: k.val }),
+          el("div", { className: "sub", text: k.sub }),
+        )
+      );
+    }
+
+    // Connectors table
+    const liveMap = stats.smpp_connectors || {};
+    const list = Array.isArray(connectors) ? connectors : [];
+    list.sort((a, b) => String(a.cid).localeCompare(String(b.cid)));
+    $("connectors-count").textContent = list.length + " configured";
+
+    const tbody = $("connectors-tbody");
+    clearNode(tbody);
+    if (list.length === 0) {
+      tbody.appendChild(el("tr", null, el("td", { colspan: 8, className: "empty-row", text: "No SMPP connectors configured." })));
+      return;
+    }
+
+    for (const c of list) {
+      const live = liveMap[c.cid] || {};
+      const isBound = Boolean(live.is_bound);
+      const isEnabled = Boolean(c.enabled);
+      const actionBtn = isEnabled
+        ? el("button", {
+            type: "button",
+            className: "btn btn-sm btn-warn",
+            text: "Stop",
+            onClick: () => toggleConnector(c.cid, false),
+          })
+        : el("button", {
+            type: "button",
+            className: "btn btn-sm btn-ok",
+            text: "Start",
+            onClick: () => toggleConnector(c.cid, true),
+          });
+
+      tbody.appendChild(
+        el("tr", null,
+          el("td", { className: "mono", text: c.cid }),
+          el("td", { className: "mono", text: String(c.host) + ":" + String(c.port) }),
+          el("td", { text: String(c.bind_mode || "transceiver") + " (" + String(c.binds || 1) + ")" }),
+          el("td", null, el("span", {
+            className: "badge " + (isEnabled ? "badge-ok" : "badge-warn"),
+            text: isEnabled ? "Enabled" : "Stopped",
+          })),
+          el("td", null, el("span", {
+            className: "badge " + (isBound ? "badge-ok" : "badge-err"),
+            text: isBound ? "Bound" : "Unbound",
+          })),
+          el("td", {
+            className: "mono",
+            text: fmtNum(live.submit_sm_count || 0) + " / " + fmtNum(live.submit_sm_error_count || 0),
+          }),
+          el("td", { className: "mono", text: fmtNum(live.in_flight || 0) }),
+          el("td", null, el("div", { className: "actions" }, actionBtn)),
+        )
+      );
+    }
+  }
+
+  async function toggleConnector(cid, start) {
+    try {
+      await api("POST", "/admin/connectors/smpp/" + encodeURIComponent(cid) + (start ? "/start" : "/stop"));
+      showToast("Connector " + cid + (start ? " started" : " stopped"), "ok");
+      await loadOverview();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  // ── Users & Quotas ─────────────────────────────────────────────────────────
+
+  async function loadUsers() {
+    const users = await api("GET", "/admin/users");
+    cachedUsers = Array.isArray(users) ? users : [];
+    cachedUsers.sort((a, b) => String(a.uid).localeCompare(String(b.uid)));
+    renderUsers();
+  }
+
+  function renderUsers() {
+    const q = ($("user-filter").value || "").trim().toLowerCase();
+    const rows = cachedUsers.filter((u) => {
+      if (!q) return true;
+      return String(u.uid || "").toLowerCase().includes(q)
+        || String(u.username || "").toLowerCase().includes(q)
+        || String(u.gid || "").toLowerCase().includes(q);
+    });
+
+    const tbody = $("users-tbody");
+    clearNode(tbody);
+    if (rows.length === 0) {
+      tbody.appendChild(el("tr", null, el("td", { colspan: 7, className: "empty-row", text: "No matching users." })));
+      return;
+    }
+
+    for (const u of rows) {
+      const quotas = (u.mt && u.mt.quotas) || {};
+      const enabled = Boolean(u.enabled);
+      const toggleBtn = enabled
+        ? el("button", { type: "button", className: "btn btn-sm btn-warn", text: "Disable", onClick: () => userAction(u.uid, "disable") })
+        : el("button", { type: "button", className: "btn btn-sm btn-ok", text: "Enable", onClick: () => userAction(u.uid, "enable") });
+
+      const unbindBtn = el("button", { type: "button", className: "btn btn-sm", text: "Unbind", onClick: () => userAction(u.uid, "unbind") });
+      const banBtn = el("button", {
+        type: "button",
+        className: "btn btn-sm btn-danger",
+        text: "Ban",
+        onClick: () => {
+          if (confirm("Ban user '" + u.uid + "'? This disconnects all SMPP sessions and disables the account.")) {
+            userAction(u.uid, "ban");
+          }
+        },
+      });
+      const topupBtn = el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Top-Up", onClick: () => openTopupModal(u) });
+
+      tbody.appendChild(
+        el("tr", null,
+          el("td", { className: "mono", text: u.uid }),
+          el("td", { text: u.username }),
+          el("td", { className: "mono", text: u.gid }),
+          el("td", { className: "mono", text: fmtMoneyMicros(quotas.balance) }),
+          el("td", { className: "mono", text: quotas.submit_sm_count === null || quotas.submit_sm_count === undefined ? "Unlimited" : fmtNum(quotas.submit_sm_count) }),
+          el("td", null, el("span", {
+            className: "badge " + (enabled ? "badge-ok" : "badge-err"),
+            text: enabled ? "Enabled" : "Disabled",
+          })),
+          el("td", null, el("div", { className: "actions" }, toggleBtn, unbindBtn, banBtn, topupBtn)),
+        )
+      );
+    }
+  }
+
+  async function userAction(uid, action) {
+    try {
+      const res = await api("POST", "/admin/users/" + encodeURIComponent(uid) + "/" + action);
+      let msg = "User " + uid + ": " + action + " completed";
+      if (action === "unbind" && res && res.unbound_sessions !== undefined) {
+        msg = "Unbound " + res.unbound_sessions + " session(s) for " + uid;
+      } else if (action === "ban" && res && res.unbound_sessions !== undefined) {
+        msg = "Banned " + uid + " (" + res.unbound_sessions + " session(s) disconnected)";
+      }
+      showToast(msg, "ok");
+      await loadUsers();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  function openTopupModal(user) {
+    topupUid = user.uid;
+    $("topup-title").textContent = "Top-Up Quotas — " + user.uid + " (" + user.username + ")";
+    $("topup-balance").value = "";
+    $("topup-sms").value = "";
+    $("topup-modal").classList.remove("hidden");
+    $("topup-balance").focus();
+  }
+
+  function closeTopupModal() {
+    topupUid = null;
+    $("topup-modal").classList.add("hidden");
+  }
+
+  // ── Route Tester ───────────────────────────────────────────────────────────
+
+  async function runRouteTest(ev) {
+    ev.preventDefault();
+    const tagsRaw = ($("rt-tags").value || "").trim();
+    const tags = tagsRaw ? tagsRaw.split(",").map((s) => s.trim()).filter(Boolean) : [];
+    const payload = {
+      direction: $("rt-direction").value,
+      username: $("rt-username").value.trim() || null,
+      uid: $("rt-uid").value.trim() || null,
+      gid: $("rt-gid").value.trim() || null,
+      cid: $("rt-cid").value.trim() || null,
+      source_addr: $("rt-src").value,
+      destination_addr: $("rt-dst").value,
+      content: $("rt-content").value,
+      data_coding: Number($("rt-dcs").value) || 0,
+      tags,
+    };
+
+    try {
+      const res = await api("POST", "/admin/routes/test", payload);
+      renderRouteTestResult(res);
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  function renderRouteTestResult(res) {
+    const box = $("route-test-result");
+    clearNode(box);
+    box.classList.remove("hidden");
+
+    const matched = Boolean(res.matched);
+    const header = el("div", { style: "display:flex;align-items:center;gap:10px;flex-wrap:wrap;" },
+      el("span", {
+        className: "badge " + (matched ? "badge-ok" : "badge-err"),
+        text: matched ? "MATCHED" : "NO MATCH",
+      }),
+      el("span", { className: "muted", text: "Direction: " + String(res.direction || "mt").toUpperCase() }),
+    );
+    box.appendChild(header);
+
+    if (!matched) {
+      box.appendChild(el("p", { className: "muted", style: "margin:10px 0 0;", text: "No route matched the supplied attributes." }));
+      return;
+    }
+
+    const connectorsList = Array.isArray(res.connectors) ? res.connectors : [];
+    const filtersList = Array.isArray(res.filters) ? res.filters : [];
+
+    const grid = el("div", { className: "result-grid" },
+      el("div", { className: "banner-kv" },
+        el("span", { className: "k", text: "Route Order" }),
+        el("span", { className: "v mono", text: String(res.order) }),
+      ),
+      el("div", { className: "banner-kv" },
+        el("span", { className: "k", text: "Route Kind" }),
+        el("span", { className: "v", text: String(res.kind || "-") }),
+      ),
+      el("div", { className: "banner-kv" },
+        el("span", { className: "k", text: "Selected Connector" }),
+        el("span", { className: "v mono", text: String(res.connector || "-") }),
+      ),
+      el("div", { className: "banner-kv" },
+        el("span", { className: "k", text: "Rate" }),
+        el("span", { className: "v mono", text: Number(res.rate || 0).toFixed(6) + " (" + String(res.rate_micros || 0) + " micros)" }),
+      ),
+    );
+    box.appendChild(grid);
+
+    const connChips = el("div", { className: "chip-list" });
+    for (const c of connectorsList) connChips.appendChild(el("span", { className: "chip", text: c }));
+    box.appendChild(el("div", { style: "margin-top:12px;" },
+      el("div", { className: "muted", style: "font-size:11.5px;text-transform:uppercase;", text: "Candidate Connectors" }),
+      connChips,
+    ));
+
+    const filterChips = el("div", { className: "chip-list" });
+    if (filtersList.length === 0) {
+      filterChips.appendChild(el("span", { className: "muted", text: "(none — matches all)" }));
+    } else {
+      for (const f of filtersList) filterChips.appendChild(el("span", { className: "chip", text: f }));
+    }
+    box.appendChild(el("div", { style: "margin-top:12px;" },
+      el("div", { className: "muted", style: "font-size:11.5px;text-transform:uppercase;", text: "Filters" }),
+      filterChips,
+    ));
+  }
+
+  // ── Dead-Letter Queue ──────────────────────────────────────────────────────
+
+  async function loadDlq() {
+    const cid = ($("dlq-cid-filter").value || "").trim();
+    const limit = $("dlq-limit").value || "100";
+    const params = new URLSearchParams({ limit });
+    if (cid) params.set("cid", cid);
+    const entries = await api("GET", "/admin/dlq?" + params.toString());
+    const list = Array.isArray(entries) ? entries : [];
+
+    const tbody = $("dlq-tbody");
+    clearNode(tbody);
+    if (list.length === 0) {
+      tbody.appendChild(el("tr", null, el("td", { colspan: 8, className: "empty-row", text: "Dead-letter queue is empty." })));
+      return;
+    }
+
+    for (const entry of list) {
+      const replayBtn = el("button", {
+        type: "button",
+        className: "btn btn-sm btn-primary",
+        text: "Replay",
+        onClick: () => replayDlq(entry.id),
+      });
+      tbody.appendChild(
+        el("tr", null,
+          el("td", { className: "mono", text: entry.id }),
+          el("td", { className: "mono", text: entry.cid }),
+          el("td", { className: "mono", text: String(entry.source_addr || "") + " -> " + String(entry.destination_addr || "") }),
+          el("td", { className: "mono", text: String(entry.part_no) + "/" + String(entry.total_parts) }),
+          el("td", { className: "mono", text: entry.uid }),
+          el("td", { text: entry.reason || "-" }),
+          el("td", { className: "mono", text: fmtTime(entry.dead_lettered_at) }),
+          el("td", null, el("div", { className: "actions" }, replayBtn)),
+        )
+      );
+    }
+  }
+
+  async function replayDlq(id) {
+    try {
+      await api("POST", "/admin/dlq/" + encodeURIComponent(id) + "/replay");
+      showToast("Replayed DLQ entry " + id, "ok");
+      await loadDlq();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  async function purgeDlq() {
+    const cid = ($("dlq-cid-filter").value || "").trim();
+    const scope = cid ? ("for connector '" + cid + "'") : "for ALL connectors";
+    if (!confirm("Permanently purge dead-lettered messages " + scope + "?")) return;
+    try {
+      const path = cid ? ("/admin/dlq?cid=" + encodeURIComponent(cid)) : "/admin/dlq";
+      const res = await api("DELETE", path);
+      showToast("Purged " + fmtNum(res.purged || 0) + " DLQ message(s)", "ok");
+      await loadDlq();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  // ── Navigation & Auto-refresh ──────────────────────────────────────────────
+
+  async function refreshActiveTab() {
+    try {
+      if (activeTab === "overview") await loadOverview();
+      else if (activeTab === "users") await loadUsers();
+      else if (activeTab === "dlq") await loadDlq();
+      $("last-updated").textContent = "Updated " + new Date().toLocaleTimeString();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  function switchTab(tab) {
+    activeTab = tab;
+    document.querySelectorAll(".tab-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === tab);
+    });
+    document.querySelectorAll(".tab-pane").forEach((p) => {
+      p.classList.toggle("hidden", p.id !== "tab-" + tab);
+    });
+    if (tab !== "routes") {
+      refreshActiveTab();
+    }
+  }
+
+  function startAutoRefresh() {
+    stopAutoRefresh();
+    if (!$("auto-refresh").checked) return;
+    refreshTimer = setInterval(() => {
+      if (activeTab === "overview" || activeTab === "users" || activeTab === "dlq") {
+        refreshActiveTab();
+      }
+    }, 5000);
+  }
+
+  function stopAutoRefresh() {
+    if (refreshTimer) {
+      clearInterval(refreshTimer);
+      refreshTimer = null;
+    }
+  }
+
+  async function enterDashboard() {
+    $("auth-error").classList.add("hidden");
+    $("auth-view").classList.add("hidden");
+    $("app-view").classList.remove("hidden");
+    await refreshActiveTab();
+    startAutoRefresh();
+  }
+
+  // ── Event bindings ─────────────────────────────────────────────────────────
+
+  $("auth-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const tok = $("token-input").value.trim();
+    $("auth-error").classList.add("hidden");
+    setSession(tok);
+    try {
+      await api("GET", "/admin/cluster");
+      await enterDashboard();
+    } catch (e) {
+      sessionStorage.removeItem(TOKEN_KEY);
+      sessionStorage.removeItem(AUTHED_KEY);
+      $("auth-error").textContent = e.message;
+      $("auth-error").classList.remove("hidden");
+    }
+  });
+
+  $("signout-btn").addEventListener("click", clearSession);
+  $("refresh-btn").addEventListener("click", refreshActiveTab);
+  $("auto-refresh").addEventListener("change", () => {
+    if ($("auto-refresh").checked) startAutoRefresh();
+    else stopAutoRefresh();
+  });
+
+  document.querySelectorAll(".tab-btn").forEach((b) => {
+    b.addEventListener("click", () => switchTab(b.dataset.tab));
+  });
+
+  $("user-filter").addEventListener("input", renderUsers);
+  $("route-test-form").addEventListener("submit", runRouteTest);
+  $("dlq-load-btn").addEventListener("click", () => loadDlq().catch((e) => showToast(e.message, "err")));
+  $("dlq-purge-btn").addEventListener("click", purgeDlq);
+
+  $("topup-cancel").addEventListener("click", closeTopupModal);
+  $("topup-modal").addEventListener("click", (ev) => {
+    if (ev.target === $("topup-modal")) closeTopupModal();
+  });
+  $("topup-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    if (!topupUid) return;
+    const ops = [];
+    const balStr = $("topup-balance").value.trim();
+    const smsStr = $("topup-sms").value.trim();
+    if (balStr !== "") {
+      const val = Number(balStr);
+      if (!Number.isFinite(val)) {
+        showToast("Invalid balance number", "err");
+        return;
+      }
+      ops.push({ AdjustBalance: Math.round(val * 1_000_000) });
+    }
+    if (smsStr !== "") {
+      const cnt = Number.parseInt(smsStr, 10);
+      if (!Number.isFinite(cnt)) {
+        showToast("Invalid SMS count integer", "err");
+        return;
+      }
+      ops.push({ AdjustSmsCount: cnt });
+    }
+    if (ops.length === 0) {
+      showToast("Enter a balance or SMS count adjustment", "err");
+      return;
+    }
+    try {
+      const uid = topupUid;
+      await api("POST", "/admin/users/" + encodeURIComponent(uid) + "/quotas", ops);
+      closeTopupModal();
+      showToast("Updated quotas for " + uid, "ok");
+      await loadUsers();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  });
+
+  // Restore session on reload if previously authenticated in this tab.
+  if (sessionStorage.getItem(AUTHED_KEY) === "1") {
+    enterDashboard().catch(() => clearSession());
+  }
+})();
+</script>
+</body>
+</html>

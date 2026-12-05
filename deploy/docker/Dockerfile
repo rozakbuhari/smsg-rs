@@ -16,7 +16,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY proto ./proto
 COPY crates ./crates
 
-RUN cargo build --release --locked --bin smsg
+RUN cargo build --release --locked --bin smsg --bin smsgctl
 
 # ---------------------------------------------------------------------------
 # Stage 2: Minimal runtime image
@@ -37,6 +37,7 @@ RUN apt-get update \
     && chown -R smsg:smsg /etc/smsg /var/lib/smsg
 
 COPY --from=builder /src/target/release/smsg /usr/local/bin/smsg
+COPY --from=builder /src/target/release/smsgctl /usr/local/bin/smsgctl
 
 USER smsg:smsg
 WORKDIR /var/lib/smsg

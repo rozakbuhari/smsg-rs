@@ -143,6 +143,22 @@ pub struct EgressDisposition {
     pub settle_late_bill: Option<(Uid, Money)>,
 }
 
+/// Summary metadata for a dead-lettered MT part stored in the DLQ.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DlqEntry {
+    pub id: String,
+    pub cid: Cid,
+    pub parent_msg_id: Uuid,
+    pub part_no: u16,
+    pub total_parts: u16,
+    pub uid: Uid,
+    pub source_addr: CompactString,
+    pub destination_addr: CompactString,
+    pub priority: u8,
+    pub reason: String,
+    pub dead_lettered_at: DateTime<Utc>,
+}
+
 /// Canonical lookup key for correlating carrier `submit_sm_resp` and `deliver_sm` DLR receipts.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct DlrKey {
@@ -341,6 +357,27 @@ pub trait MessageLog: Send + Sync + 'static {
     /// pull streams deliver new messages ready for [`Self::lease`].
     fn arrival_signal(&self, _cid: &Cid) -> Option<ArrivalSignal> {
         None
+    }
+
+    /// Lists up to `limit` dead-lettered MT entries, optionally filtered by connector `cid`.
+    fn list_dlq(
+        &self,
+        _cid: Option<&Cid>,
+        _limit: usize,
+    ) -> impl Future<Output = StoreResult<Vec<DlqEntry>>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
+    /// Re-enqueues the dead-lettered MT entry identified by `id` back into the active log
+    /// and removes it from the DLQ. Returns `Ok(true)` if found and replayed, `Ok(false)` if missing.
+    fn replay_dlq(&self, _id: &str) -> impl Future<Output = StoreResult<bool>> + Send {
+        async { Ok(false) }
+    }
+
+    /// Purges dead-lettered MT entries (for `cid` if `Some`, or all entries if `None`),
+    /// returning the count of deleted entries.
+    fn purge_dlq(&self, _cid: Option<&Cid>) -> impl Future<Output = StoreResult<u64>> + Send {
+        async { Ok(0) }
     }
 }
 

@@ -1,20 +1,24 @@
 use axum::Router;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, post};
+use chrono::Utc;
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 use smsg_core::{
-    Cid, Fid, Gid, Group, HttpConnector, MtCredential, PasswordHash, SmppClientConfig,
-    SmppsCredential, Uid, User, validate_username,
+    Cid, Fid, Gid, Group, HttpConnector, MoConnectorRef, MtCredential, PasswordHash,
+    SmppClientConfig, SmppsCredential, Uid, User, validate_username,
 };
 use smsg_engine::GatewayEngine;
-use smsg_router::{FilterDef, InterceptorRule, MoRoute, MtRoute};
+use smsg_router::{
+    FilterContext, FilterDef, InterceptorRule, MoRoute, MoRouteKind, MtRoute, MtRouteKind,
+    select_mo_connector, select_mt_connector,
+};
 use smsg_store::{
-    ConfigStore, FilterRecord, InterceptorDirection, InterceptorRecord, Ledger, MoRouteRecord,
-    MtRouteRecord, QuotaOp,
+    ConfigStore, FilterRecord, InterceptorDirection, InterceptorRecord, Ledger, MessageLog,
+    MoRouteRecord, MtRouteRecord, QuotaOp,
 };
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -39,7 +43,7 @@ pub fn router(
         insecure_dev_admin,
     };
 
-    Router::new()
+    let api_router = Router::new()
         // Groups
         .route("/admin/groups", get(list_groups).post(upsert_group))
         .route("/admin/groups/{gid}/enable", post(enable_group))
@@ -81,6 +85,7 @@ pub fn router(
         .route("/admin/routes/mt/{order}", delete(delete_mt_route))
         .route("/admin/routes/mo", get(list_mo_routes).post(upsert_mo_route))
         .route("/admin/routes/mo/{order}", delete(delete_mo_route))
+        .route("/admin/routes/test", post(test_route))
         // Interceptors
         .route(
             "/admin/interceptors/mt",
@@ -98,10 +103,15 @@ pub fn router(
             "/admin/interceptors/mo/{order}",
             delete(delete_mo_interceptor),
         )
-        // Stats
+        // Cluster, DLQ & Stats
+        .route("/admin/cluster", get(get_cluster_info))
+        .route("/admin/dlq", get(list_dlq).delete(purge_dlq))
+        .route("/admin/dlq/{id}/replay", post(replay_dlq))
         .route("/admin/stats", get(get_stats))
         .layer(middleware::from_fn_with_state(state.clone(), bearer_auth_mw))
-        .with_state(state)
+        .with_state(state);
+
+    crate::ui::router().merge(api_router)
 }
 
 async fn bearer_auth_mw(State(state): State<AdminState>, req: Request, next: Next) -> Response {
@@ -257,7 +267,14 @@ struct UserInput {
 
 async fn list_users(State(state): State<AdminState>) -> Response {
     match state.engine.config_store.list_users().await {
-        Ok(users) => ok_json(users),
+        Ok(mut users) => {
+            for user in &mut users {
+                if let Some(live_quotas) = state.engine.ledger.get_quotas(&user.uid) {
+                    user.mt.quotas = live_quotas;
+                }
+            }
+            ok_json(users)
+        }
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -917,4 +934,357 @@ async fn get_stats(State(state): State<AdminState>) -> Response {
         "smpps": smpps_json,
         "smpp_connectors": connectors,
     }))
+}
+
+// ── Cluster Info ─────────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+struct OwnedSlotView {
+    cid: Cid,
+    slot: u16,
+}
+
+#[derive(Serialize)]
+struct ClusterInfoResponse {
+    mode: &'static str,
+    node_id: String,
+    snapshot_version: u64,
+    owned_slots: Vec<OwnedSlotView>,
+}
+
+async fn get_cluster_info(State(state): State<AdminState>) -> Response {
+    let snapshot = state.engine.snapshots.load_full();
+    let mode = if state.engine.cluster_mode {
+        "cluster"
+    } else {
+        "standalone"
+    };
+    let (node_id, owned_slots) = match &state.engine.lease_controller {
+        Some(ctrl) => {
+            let mut slots = ctrl.owned_slots().await;
+            slots.sort();
+            let views = slots
+                .into_iter()
+                .map(|(cid, slot)| OwnedSlotView { cid, slot })
+                .collect();
+            (ctrl.node_id().to_owned(), views)
+        }
+        None => ("standalone".to_owned(), Vec::new()),
+    };
+
+    ok_json(ClusterInfoResponse {
+        mode,
+        node_id,
+        snapshot_version: snapshot.version,
+        owned_slots,
+    })
+}
+
+// ── Dead-Letter Queue (DLQ) ──────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct DlqListQuery {
+    cid: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct DlqPurgeQuery {
+    cid: Option<String>,
+}
+
+async fn list_dlq(State(state): State<AdminState>, Query(query): Query<DlqListQuery>) -> Response {
+    let cid = match query
+        .cid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match Cid::new(raw) {
+            Ok(c) => Some(c),
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => None,
+    };
+    let limit = query.limit.unwrap_or(100).clamp(1, 1000);
+    match state.engine.message_log.list_dlq(cid.as_ref(), limit).await {
+        Ok(entries) => ok_json(entries),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn replay_dlq(State(state): State<AdminState>, Path(id): Path<String>) -> Response {
+    match state.engine.message_log.replay_dlq(&id).await {
+        Ok(true) => ok_json(serde_json::json!({ "replayed": true, "id": id })),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, format!("DLQ entry '{id}' not found")),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn purge_dlq(
+    State(state): State<AdminState>,
+    Query(query): Query<DlqPurgeQuery>,
+) -> Response {
+    let cid = match query
+        .cid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match Cid::new(raw) {
+            Ok(c) => Some(c),
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => None,
+    };
+    match state.engine.message_log.purge_dlq(cid.as_ref()).await {
+        Ok(count) => ok_json(serde_json::json!({ "purged": count, "cid": cid })),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// ── Dry-Run Route Tester ─────────────────────────────────────────────────────
+
+fn default_mt_direction() -> String {
+    "mt".to_owned()
+}
+
+#[derive(Deserialize)]
+struct RouteTestInput {
+    #[serde(default = "default_mt_direction")]
+    direction: String,
+    username: Option<String>,
+    uid: Option<String>,
+    gid: Option<String>,
+    cid: Option<String>,
+    #[serde(default)]
+    source_addr: String,
+    #[serde(default)]
+    destination_addr: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    data_coding: u8,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct RouteTestResponse {
+    direction: &'static str,
+    matched: bool,
+    order: Option<u32>,
+    kind: Option<&'static str>,
+    connector: Option<String>,
+    connectors: Vec<String>,
+    rate_micros: i64,
+    rate: f64,
+    filters: Vec<String>,
+}
+
+fn format_mo_connector_ref(r: &MoConnectorRef) -> String {
+    match r {
+        MoConnectorRef::Http(cid) => format!("http:{cid}"),
+        MoConnectorRef::Smpps(sys_id) => format!("smpps:{sys_id}"),
+    }
+}
+
+fn format_filter_def(f: &FilterDef) -> String {
+    match f {
+        FilterDef::Transparent => "Transparent".to_owned(),
+        FilterDef::Connector(cid) => format!("Connector({cid})"),
+        FilterDef::User(uid) => format!("User({uid})"),
+        FilterDef::Group(gid) => format!("Group({gid})"),
+        FilterDef::SourceAddr(pat) => format!("SourceAddr({pat})"),
+        FilterDef::DestinationAddr(pat) => format!("DestinationAddr({pat})"),
+        FilterDef::ShortMessage(pat) => format!("ShortMessage({pat})"),
+        FilterDef::DateInterval { start, end } => format!("DateInterval({start}..={end})"),
+        FilterDef::TimeInterval { start, end } => format!("TimeInterval({start}..={end})"),
+        FilterDef::Tag(tag) => format!("Tag({tag})"),
+        FilterDef::Not(inner) => format!("Not({})", format_filter_def(inner)),
+        FilterDef::Any(list) => {
+            let inner: Vec<String> = list.iter().map(format_filter_def).collect();
+            format!("Any({})", inner.join(", "))
+        }
+        FilterDef::PrefixList(prefixes) => {
+            let inner: Vec<&str> = prefixes.iter().map(CompactString::as_str).collect();
+            format!("PrefixList({})", inner.join(", "))
+        }
+        FilterDef::Length { min, max } => format!("Length({min:?}..={max:?})"),
+        FilterDef::DataCoding(dcs) => format!("DataCoding({dcs:?})"),
+        FilterDef::Tlv { tag, value_hex } => match value_hex {
+            Some(hex) => format!("Tlv(0x{tag:04x}={hex})"),
+            None => format!("Tlv(0x{tag:04x})"),
+        },
+    }
+}
+
+async fn test_route(
+    State(state): State<AdminState>,
+    Json(input): Json<RouteTestInput>,
+) -> Response {
+    let dir_str = input.direction.trim().to_ascii_lowercase();
+    let direction: &'static str = match dir_str.as_str() {
+        "" | "mt" => "mt",
+        "mo" => "mo",
+        other => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid direction '{other}': expected 'mt' or 'mo'"),
+            );
+        }
+    };
+
+    let snapshot = state.engine.snapshots.load_full();
+
+    let mut uid: Option<Uid> = None;
+    let mut gid: Option<Gid> = None;
+
+    if let Some(uname) = input
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(user) = snapshot.user_by_username(uname)
+    {
+        uid = Some(user.uid.clone());
+        gid = Some(user.gid.clone());
+    }
+
+    if let Some(raw_uid) = input
+        .uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match Uid::new(raw_uid) {
+            Ok(parsed) => {
+                if gid.is_none()
+                    && let Some(user) = snapshot.users_by_uid.get(&parsed)
+                {
+                    gid = Some(user.gid.clone());
+                }
+                uid = Some(parsed);
+            }
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        }
+    }
+
+    if let Some(raw_gid) = input
+        .gid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match Gid::new(raw_gid) {
+            Ok(parsed) => gid = Some(parsed),
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        }
+    }
+
+    let cid = match input
+        .cid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_cid) => match Cid::new(raw_cid) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => None,
+    };
+
+    let tags: Vec<CompactString> = input.tags.into_iter().map(CompactString::from).collect();
+    let ctx = FilterContext {
+        uid: uid.as_ref(),
+        gid: gid.as_ref(),
+        cid: cid.as_ref(),
+        source_addr: input.source_addr.as_str(),
+        destination_addr: input.destination_addr.as_str(),
+        short_message: input.content.as_bytes(),
+        data_coding: input.data_coding,
+        tags: tags.as_slice(),
+        custom_tlvs: &[],
+        datetime: Utc::now(),
+    };
+
+    if direction == "mt" {
+        if let Some(route) = snapshot.mt_routes.resolve(&ctx) {
+            let (kind, connectors) = match &route.kind {
+                MtRouteKind::Default(c) => ("Default", vec![c.to_string()]),
+                MtRouteKind::Static(c) => ("Static", vec![c.to_string()]),
+                MtRouteKind::RandomRoundrobin(cs) => (
+                    "RandomRoundrobin",
+                    cs.iter().map(ToString::to_string).collect(),
+                ),
+                MtRouteKind::Failover(cs) => {
+                    ("Failover", cs.iter().map(ToString::to_string).collect())
+                }
+            };
+            let selected = select_mt_connector(route, |c| state.engine.connectors.is_bound(c))
+                .map(|c| c.to_string())
+                .or_else(|| connectors.first().cloned());
+            let filters = route.filters.iter().map(format_filter_def).collect();
+            return ok_json(RouteTestResponse {
+                direction: "mt",
+                matched: true,
+                order: Some(route.order),
+                kind: Some(kind),
+                connector: selected,
+                connectors,
+                rate_micros: route.rate.micros(),
+                rate: route.rate.to_f64(),
+                filters,
+            });
+        }
+    } else if let Some(route) = snapshot.mo_routes.resolve(&ctx) {
+        let (kind, connectors) = match &route.kind {
+            MoRouteKind::Default(c) => ("Default", vec![format_mo_connector_ref(c)]),
+            MoRouteKind::Static(c) => ("Static", vec![format_mo_connector_ref(c)]),
+            MoRouteKind::RandomRoundrobin(cs) => (
+                "RandomRoundrobin",
+                cs.iter().map(format_mo_connector_ref).collect(),
+            ),
+            MoRouteKind::Failover(cs) => {
+                ("Failover", cs.iter().map(format_mo_connector_ref).collect())
+            }
+        };
+        let selected = select_mo_connector(route, |c| match c {
+            MoConnectorRef::Http(cid) => snapshot.http_connectors.contains_key(cid),
+            MoConnectorRef::Smpps(sys_id) => {
+                state
+                    .engine
+                    .smpp_registry
+                    .active_bind_count(sys_id.as_str())
+                    > 0
+            }
+        })
+        .map(|c| format_mo_connector_ref(&c))
+        .or_else(|| connectors.first().cloned());
+        let filters = route.filters.iter().map(format_filter_def).collect();
+        return ok_json(RouteTestResponse {
+            direction: "mo",
+            matched: true,
+            order: Some(route.order),
+            kind: Some(kind),
+            connector: selected,
+            connectors,
+            rate_micros: 0,
+            rate: 0.0,
+            filters,
+        });
+    }
+
+    ok_json(RouteTestResponse {
+        direction,
+        matched: false,
+        order: None,
+        kind: None,
+        connector: None,
+        connectors: Vec::new(),
+        rate_micros: 0,
+        rate: 0.0,
+        filters: Vec::new(),
+    })
 }

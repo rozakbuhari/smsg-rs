@@ -204,6 +204,11 @@ impl ConnectorLeaseController {
         self.cluster_held_cids.read().contains(cid)
     }
 
+    /// Returns the cluster node identifier configured for this controller.
+    pub fn node_id(&self) -> &str {
+        self.cfg.node_id.as_str()
+    }
+
     /// Returns the `(cid, slot)` pairs currently owned by this node.
     pub async fn owned_slots(&self) -> Vec<(Cid, u16)> {
         self.owned.lock().await.keys().cloned().collect()

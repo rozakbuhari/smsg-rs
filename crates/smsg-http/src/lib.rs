@@ -11,6 +11,7 @@
 pub mod admin;
 pub mod legacy;
 pub mod rest;
+pub mod ui;
 pub mod v2;
 
 use axum::Router;
@@ -659,6 +660,432 @@ mod tests {
         assert!(stats["http"].is_object());
         assert!(stats["smpps"].is_object());
         assert!(stats["smpp_connectors"]["smsc1"].is_object());
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn admin_ui_cluster_dlq_and_route_tester_flow() {
+        use bytes::Bytes;
+        use chrono::Utc;
+        use compact_str::CompactString;
+        use smsg_core::{HttpConnector, HttpMethod, MoConnectorRef};
+        use smsg_router::{FilterDef, MoRoute, MoRouteKind};
+        use smsg_store::{
+            EgressDisposition, EgressOutcome, IngressEnvelope, MessageLog, MoRouteRecord, MtPart,
+            PartitionKey,
+        };
+        use uuid::Uuid;
+
+        let (_dir, engine, _h) = setup_engine(false, false).await;
+
+        // Add second SMPP connector, an HTTP connector, a prioritized MT route, and an MO route.
+        let cid2 = Cid::new("smsc2").unwrap();
+        let mut conn2 = SmppClientConfig::new(cid2.clone(), "127.0.0.1", 19998);
+        conn2.enabled = false;
+        engine
+            .config_store
+            .upsert_smpp_connector(&conn2)
+            .await
+            .unwrap();
+
+        let hook_cid = Cid::new("hook1").unwrap();
+        engine
+            .config_store
+            .upsert_http_connector(&HttpConnector {
+                cid: hook_cid.clone(),
+                base_url: "http://127.0.0.1:18080/mo".into(),
+                method: HttpMethod::Post,
+            })
+            .await
+            .unwrap();
+
+        let otp_route = MtRoute {
+            order: 50,
+            filters: vec![
+                FilterDef::User(Uid::new("u1").unwrap()),
+                FilterDef::DestinationAddr("^62811".into()),
+                FilterDef::Tag(CompactString::new("otp")),
+            ],
+            kind: MtRouteKind::Static(cid2.clone()),
+            rate: Money::from_micros(10_000),
+        };
+        engine
+            .config_store
+            .upsert_mt_route(&MtRouteRecord {
+                order: 50,
+                kind: "mt_route".into(),
+                payload_json: serde_json::to_string(&otp_route).unwrap(),
+            })
+            .await
+            .unwrap();
+
+        let mo_route = MoRoute {
+            order: 20,
+            filters: vec![FilterDef::Connector(Cid::new("smsc1").unwrap())],
+            kind: MoRouteKind::Static(MoConnectorRef::Http(hook_cid.clone())),
+        };
+        engine
+            .config_store
+            .upsert_mo_route(&MoRouteRecord {
+                order: 20,
+                kind: "mo_route".into(),
+                payload_json: serde_json::to_string(&mo_route).unwrap(),
+            })
+            .await
+            .unwrap();
+
+        engine.reload_snapshot().await.unwrap();
+
+        let app = admin_router(engine.clone(), Some("admin-secret".into()), false);
+        let auth = "Bearer admin-secret";
+
+        // 1. Embedded UI: GET / redirects to /ui and GET /ui returns static HTML WITHOUT auth.
+        let r = app
+            .clone()
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(r.headers().get(header::LOCATION).unwrap(), "/ui");
+
+        let r = app
+            .clone()
+            .oneshot(Request::get("/ui").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert_eq!(
+            r.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        let html = body_str(r).await;
+        assert!(html.contains("smsg Admin Console"));
+        assert!(!html.contains("https://cdn."));
+        assert!(!html.contains("admin-secret"));
+
+        // 2. All new /admin/* endpoints reject unauthenticated requests with 401.
+        for (method, uri) in [
+            (Method::GET, "/admin/cluster"),
+            (Method::GET, "/admin/dlq"),
+            (Method::POST, "/admin/dlq/abc/replay"),
+            (Method::DELETE, "/admin/dlq"),
+            (Method::POST, "/admin/routes/test"),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for {uri}"
+            );
+        }
+
+        // 3. GET /admin/cluster in standalone mode.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/cluster")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let cluster: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(cluster["mode"], "standalone");
+        assert_eq!(cluster["node_id"], "standalone");
+        assert!(cluster["snapshot_version"].as_u64().unwrap() >= 1);
+        assert_eq!(cluster["owned_slots"].as_array().unwrap().len(), 0);
+
+        // 4. POST /admin/routes/test: MT match via username, MT default fallback, MO match & miss.
+        let bal_before = engine
+            .ledger
+            .get_quotas(&Uid::new("u1").unwrap())
+            .unwrap()
+            .balance;
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/routes/test")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "direction": "mt",
+                            "username": "alice",
+                            "source_addr": "ACME",
+                            "destination_addr": "62811999888",
+                            "content": "OTP 1234",
+                            "tags": ["otp"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let rt: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(rt["direction"], "mt");
+        assert_eq!(rt["matched"], true);
+        assert_eq!(rt["order"], 50);
+        assert_eq!(rt["kind"], "Static");
+        assert_eq!(rt["connector"], "smsc2");
+        assert_eq!(rt["connectors"], serde_json::json!(["smsc2"]));
+        assert_eq!(rt["rate_micros"], 10_000);
+        assert_eq!(rt["rate"], 0.01);
+        assert_eq!(rt["filters"].as_array().unwrap().len(), 3);
+
+        // Fallback to Default MT route (order 0) when tag doesn't match.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/routes/test")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "username": "alice",
+                            "destination_addr": "62811999888",
+                            "content": "promo",
+                            "tags": ["promo"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let rt: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(rt["matched"], true);
+        assert_eq!(rt["order"], 0);
+        assert_eq!(rt["kind"], "Default");
+        assert_eq!(rt["connector"], "smsc1");
+
+        // Dry-run guarantee: balance untouched, WAL empty.
+        assert_eq!(
+            engine
+                .ledger
+                .get_quotas(&Uid::new("u1").unwrap())
+                .unwrap()
+                .balance,
+            bal_before
+        );
+        assert_eq!(
+            engine
+                .message_log
+                .pending_count(&PartitionKey::new(Cid::new("smsc1").unwrap(), 0)),
+            0
+        );
+
+        // MO match and MO unmatched.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/routes/test")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "direction": "mo",
+                            "cid": "smsc1",
+                            "source_addr": "628123",
+                            "destination_addr": "9988",
+                            "content": "STOP"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let rt: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(rt["direction"], "mo");
+        assert_eq!(rt["matched"], true);
+        assert_eq!(rt["order"], 20);
+        assert_eq!(rt["connector"], "http:hook1");
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/routes/test")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "direction": "mo",
+                            "cid": "smsc2",
+                            "source_addr": "628123",
+                            "destination_addr": "9988"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let rt: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(rt["matched"], false);
+        assert!(rt["order"].is_null());
+        assert!(rt["kind"].is_null());
+        assert!(rt["connector"].is_null());
+        assert_eq!(rt["connectors"], serde_json::json!([]));
+        assert_eq!(rt["rate_micros"], 0);
+
+        // 5. DLQ endpoints: seed 2 dead-lettered messages, list, filter, replay, 404, purge.
+        let key1 = PartitionKey::new(Cid::new("smsc1").unwrap(), 0);
+        for dst in ["628111111", "628222222"] {
+            let parent = Uuid::now_v7();
+            let part = MtPart {
+                parent_msg_id: parent,
+                part_no: 1,
+                total_parts: 1,
+                cid: Cid::new("smsc1").unwrap(),
+                priority: 0,
+                source_addr: CompactString::new("ACME"),
+                destination_addr: CompactString::new(dst),
+                short_message: Bytes::from_static(b"hello"),
+                data_coding: 0,
+                esm_class: 0x03,
+                registered_delivery: 0,
+                validity_period: None,
+                schedule_delivery_time: None,
+                protocol_id: 0,
+                replace_if_present_flag: 0,
+                sm_default_msg_id: 0,
+                service_type: CompactString::default(),
+                source_addr_ton: 5,
+                source_addr_npi: 0,
+                dest_addr_ton: 1,
+                dest_addr_npi: 1,
+                custom_tlvs: Default::default(),
+                sar_ref: None,
+                created_at: Utc::now(),
+                expires_at: None,
+            };
+            engine
+                .message_log
+                .append_ingress(IngressEnvelope {
+                    parent_msg_id: parent,
+                    parts: [part].into_iter().collect(),
+                    charge: None,
+                    dlr_origin: None,
+                })
+                .await
+                .unwrap();
+        }
+        let leased = engine
+            .message_log
+            .lease(&key1, 10, std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(leased.len(), 2);
+        for item in leased {
+            engine
+                .message_log
+                .settle_egress(EgressDisposition {
+                    record_id: item.record_id,
+                    parent_msg_id: item.part.parent_msg_id,
+                    part_no: item.part.part_no,
+                    outcome: EgressOutcome::DeadLetter {
+                        reason: CompactString::new("ESME_RINVDSTADR"),
+                    },
+                    settle_late_bill: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        // GET /admin/dlq
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/dlq?cid=smsc1&limit=10")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let dlq_list: Vec<serde_json::Value> = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(dlq_list.len(), 2);
+        let first_id = dlq_list[0]["id"].as_str().unwrap().to_owned();
+
+        // POST /admin/dlq/{id}/replay
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/admin/dlq/{first_id}/replay"))
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let replayed: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(replayed["replayed"], true);
+        assert_eq!(replayed["id"], first_id);
+        assert_eq!(engine.message_log.pending_count(&key1), 1);
+
+        // Replaying same ID again -> 404
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/admin/dlq/{first_id}/replay"))
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        // DELETE /admin/dlq?cid=smsc1 -> purges remaining 1 entry
+        let r = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/admin/dlq?cid=smsc1")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let purged: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(purged["purged"], 1);
+        assert_eq!(purged["cid"], "smsc1");
 
         engine.shutdown().await;
     }

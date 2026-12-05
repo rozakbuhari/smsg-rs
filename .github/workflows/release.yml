@@ -93,7 +93,7 @@ jobs:
             export "${{ matrix.cc_env }}=musl-gcc"
             export RUSTFLAGS="-C target-feature=+crt-static"
           fi
-          cargo build --release --locked --bin smsg --target "${{ matrix.target }}"
+          cargo build --release --locked --bin smsg --bin smsgctl --target "${{ matrix.target }}"
 
       - name: Verify static linkage (musl targets)
         if: matrix.musl
@@ -113,7 +113,8 @@ jobs:
           PKG="smsg-${TAG}-${{ matrix.asset_name }}"
           mkdir -p "dist/${PKG}"
           cp "target/${TARGET}/release/smsg" "dist/${PKG}/smsg"
-          chmod +x "dist/${PKG}/smsg"
+          cp "target/${TARGET}/release/smsgctl" "dist/${PKG}/smsgctl"
+          chmod +x "dist/${PKG}/smsg" "dist/${PKG}/smsgctl"
           cp README.md LICENSE-MIT LICENSE-APACHE NOTICE "dist/${PKG}/"
           cp config/smsg.example.toml "dist/${PKG}/smsg.example.toml"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"

@@ -4,10 +4,10 @@ use crate::standalone::{
     StandaloneConfigStore, StandaloneDlrStore, StandaloneLedger, StandaloneMessageLog,
 };
 use crate::traits::{
-    ArrivalSignal, BillingEvent, ChargeReservation, ChargeSpec, ConfigStore, DlrKey, DlrOrigin,
-    DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition, FastCharge, FilterRecord,
-    IngressEnvelope, InterceptorDirection, InterceptorRecord, LeasedPart, Ledger, MessageLog,
-    MoRouteRecord, MtRouteRecord, PartitionKey, QuotaOp, RecordId,
+    ArrivalSignal, BillingEvent, ChargeReservation, ChargeSpec, ConfigStore, DlqEntry, DlrKey,
+    DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition, FastCharge,
+    FilterRecord, IngressEnvelope, InterceptorDirection, InterceptorRecord, LeasedPart, Ledger,
+    MessageLog, MoRouteRecord, MtRouteRecord, PartitionKey, QuotaOp, RecordId,
 };
 use smallvec::SmallVec;
 use smsg_core::{
@@ -123,6 +123,27 @@ impl MessageLog for AnyMessageLog {
         match self {
             Self::Standalone(s) => s.arrival_signal(cid),
             Self::Cluster(c) => c.arrival_signal(cid),
+        }
+    }
+
+    async fn list_dlq(&self, cid: Option<&Cid>, limit: usize) -> StoreResult<Vec<DlqEntry>> {
+        match self {
+            Self::Standalone(s) => s.list_dlq(cid, limit).await,
+            Self::Cluster(c) => c.list_dlq(cid, limit).await,
+        }
+    }
+
+    async fn replay_dlq(&self, id: &str) -> StoreResult<bool> {
+        match self {
+            Self::Standalone(s) => s.replay_dlq(id).await,
+            Self::Cluster(c) => c.replay_dlq(id).await,
+        }
+    }
+
+    async fn purge_dlq(&self, cid: Option<&Cid>) -> StoreResult<u64> {
+        match self {
+            Self::Standalone(s) => s.purge_dlq(cid).await,
+            Self::Cluster(c) => c.purge_dlq(cid).await,
         }
     }
 }

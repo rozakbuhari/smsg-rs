@@ -58,6 +58,8 @@ enum Commands {
         #[command(subcommand)]
         user: UserCommands,
     },
+    /// Remote Admin CLI (`smsgctl`) for managing a running smsg gateway over HTTP.
+    Ctl(smsg::ctl::CtlArgs),
 }
 
 #[derive(Subcommand)]
@@ -234,6 +236,7 @@ async fn main() -> Result<()> {
                 Ok(())
             }
         },
+        Commands::Ctl(args) => smsg::ctl::run_ctl(args).await,
     }
 }
 
@@ -732,6 +735,40 @@ postgres_url = "postgres://smsg:smsg@127.0.0.1:5432/smsg"
                 cfg: ConfigCommands::Apply { dry_run, .. },
             } => assert!(dry_run),
             _ => panic!("expected ConfigCommands::Apply"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_ctl_subcommand() {
+        let cli = Cli::try_parse_from([
+            "smsg",
+            "ctl",
+            "--url",
+            "http://127.0.0.1:8991",
+            "--token",
+            "tok",
+            "--json",
+            "routes",
+            "test",
+            "--direction",
+            "mt",
+            "--to",
+            "628123456789",
+        ])
+        .expect("parse smsg ctl routes test");
+        match cli.command {
+            Commands::Ctl(args) => {
+                assert_eq!(args.url, "http://127.0.0.1:8991");
+                assert_eq!(args.token.as_deref(), Some("tok"));
+                assert!(args.json);
+                assert!(matches!(
+                    args.command,
+                    smsg::ctl::CtlCommand::Routes {
+                        cmd: smsg::ctl::RoutesCommand::Test { .. }
+                    }
+                ));
+            }
+            _ => panic!("expected Commands::Ctl"),
         }
     }
 }

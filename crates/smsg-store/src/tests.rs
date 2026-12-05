@@ -577,3 +577,140 @@ async fn config_store_crud_and_cascade_group_delete() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn standalone_dlq_list_filter_replay_and_purge() {
+    use crate::ChargeToken;
+
+    let dir = tempdir().unwrap();
+    let cid1 = Cid::new("smpp_01").unwrap();
+    let cid2 = Cid::new("smpp_02").unwrap();
+    let key1 = PartitionKey::new(cid1.clone(), 0);
+    let key2 = PartitionKey::new(cid2.clone(), 0);
+
+    let (log, _) = StandaloneMessageLog::open(dir.path(), WalConfig::default(), 0).unwrap();
+
+    // Enqueue two messages on smpp_01 and one on smpp_02.
+    let parent1 = Uuid::now_v7();
+    let env1 = IngressEnvelope {
+        parent_msg_id: parent1,
+        parts: smallvec![sample_part("smpp_01", 0, parent1, 1)],
+        charge: Some(ChargeToken {
+            uid: Uid::new("u1").unwrap(),
+            lease_id: Uuid::now_v7(),
+            lease_seq: 1,
+            early: Money::from_micros(10_000),
+            late: Money::ZERO,
+            parts: 1,
+        }),
+        dlr_origin: Some(sample_dlr_origin("smpp_01")),
+    };
+    let parent2 = Uuid::now_v7();
+    let env2 = IngressEnvelope {
+        parent_msg_id: parent2,
+        parts: smallvec![sample_part("smpp_01", 0, parent2, 1)],
+        charge: None,
+        dlr_origin: None,
+    };
+    let parent3 = Uuid::now_v7();
+    let env3 = IngressEnvelope {
+        parent_msg_id: parent3,
+        parts: smallvec![sample_part("smpp_02", 0, parent3, 1)],
+        charge: None,
+        dlr_origin: None,
+    };
+
+    log.append_ingress(env1).await.unwrap();
+    log.append_ingress(env2).await.unwrap();
+    log.append_ingress(env3).await.unwrap();
+
+    // Lease and dead-letter all three.
+    let leased1 = log.lease(&key1, 10, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(leased1.len(), 2);
+    for (idx, item) in leased1.into_iter().enumerate() {
+        log.settle_egress(EgressDisposition {
+            record_id: item.record_id,
+            parent_msg_id: item.part.parent_msg_id,
+            part_no: item.part.part_no,
+            outcome: EgressOutcome::DeadLetter {
+                reason: CompactString::from(format!("ESME_RINVNUM_{idx}")),
+            },
+            settle_late_bill: None,
+        })
+        .await
+        .unwrap();
+    }
+
+    let leased2 = log.lease(&key2, 10, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(leased2.len(), 1);
+    let item3 = &leased2[0];
+    log.settle_egress(EgressDisposition {
+        record_id: item3.record_id,
+        parent_msg_id: item3.part.parent_msg_id,
+        part_no: item3.part.part_no,
+        outcome: EgressOutcome::DeadLetter {
+            reason: CompactString::new("ESME_RTHROTTLED_MAX"),
+        },
+        settle_late_bill: None,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(log.pending_count(&key1), 0);
+    assert_eq!(log.pending_count(&key2), 0);
+
+    // Shutdown & reopen to verify DLQ persistence in fjall.
+    log.shutdown().await.unwrap();
+    drop(log);
+    let (log, _) = StandaloneMessageLog::open(dir.path(), WalConfig::default(), 0).unwrap();
+
+    // list_dlq unfiltered & filtered by cid + limit.
+    let all = log.list_dlq(None, 100).await.unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(log.list_dlq(None, 2).await.unwrap().len(), 2);
+
+    let only_c1 = log.list_dlq(Some(&cid1), 100).await.unwrap();
+    assert_eq!(only_c1.len(), 2);
+    let only_c2 = log.list_dlq(Some(&cid2), 100).await.unwrap();
+    assert_eq!(only_c2.len(), 1);
+    assert_eq!(only_c2[0].parent_msg_id, parent3);
+    assert_eq!(only_c2[0].reason, "ESME_RTHROTTLED_MAX");
+
+    // Find parent1 entry and verify uid was preserved from ChargeToken.
+    let e1 = only_c1
+        .iter()
+        .find(|e| e.parent_msg_id == parent1)
+        .expect("parent1 in DLQ");
+    assert_eq!(e1.uid, Uid::new("u1").unwrap());
+    assert_eq!(e1.part_no, 1);
+    assert_eq!(e1.total_parts, 1);
+
+    // Replay e1: should re-enqueue into active WAL and remove from DLQ.
+    assert!(log.replay_dlq(&e1.id).await.unwrap());
+    assert!(!log.replay_dlq(&e1.id).await.unwrap());
+    assert!(!log.replay_dlq("nonexistent-id").await.unwrap());
+
+    assert_eq!(log.pending_count(&key1), 1);
+    let replayed = log.lease(&key1, 10, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(replayed[0].part.parent_msg_id, parent1);
+    assert!(replayed[0].charge.is_some());
+    assert!(replayed[0].dlr_origin.is_some());
+
+    // Remaining in DLQ: 1 on smpp_01, 1 on smpp_02.
+    assert_eq!(log.list_dlq(None, 100).await.unwrap().len(), 2);
+
+    // Purge only smpp_01.
+    let purged_c1 = log.purge_dlq(Some(&cid1)).await.unwrap();
+    assert_eq!(purged_c1, 1);
+    assert!(log.list_dlq(Some(&cid1), 100).await.unwrap().is_empty());
+    assert_eq!(log.list_dlq(Some(&cid2), 100).await.unwrap().len(), 1);
+
+    // Purge all remaining.
+    let purged_all = log.purge_dlq(None).await.unwrap();
+    assert_eq!(purged_all, 1);
+    assert!(log.list_dlq(None, 100).await.unwrap().is_empty());
+    assert_eq!(log.purge_dlq(None).await.unwrap(), 0);
+
+    log.shutdown().await.unwrap();
+}

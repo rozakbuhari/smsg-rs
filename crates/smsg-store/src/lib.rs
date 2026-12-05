@@ -16,10 +16,10 @@ pub use standalone::{
     StandaloneMessageLog, WalConfig, open_sqlite_pool,
 };
 pub use traits::{
-    BillingEvent, ChargeReservation, ChargeSpec, ChargeToken, ConfigStore, DlrKey, DlrOrigin,
-    DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition, EgressOutcome, FastCharge,
-    FilterRecord, IngressEnvelope, InterceptorDirection, InterceptorRecord, LeasedPart, Ledger,
-    MessageLog, MoRouteRecord, MtPart, MtRouteRecord, PartitionKey, QuotaOp, RecordId,
+    BillingEvent, ChargeReservation, ChargeSpec, ChargeToken, ConfigStore, DlqEntry, DlrKey,
+    DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition, EgressOutcome,
+    FastCharge, FilterRecord, IngressEnvelope, InterceptorDirection, InterceptorRecord, LeasedPart,
+    Ledger, MessageLog, MoRouteRecord, MtPart, MtRouteRecord, PartitionKey, QuotaOp, RecordId,
 };
 
 #[cfg(test)]

@@ -10,14 +10,19 @@ repository.workspace = true
 name = "smsg"
 path = "src/main.rs"
 
+[[bin]]
+name = "smsgctl"
+path = "src/bin/smsgctl.rs"
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
 chrono.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["env"] }
 compact_str.workspace = true
 hex.workspace = true
 ipnet.workspace = true
+reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -35,6 +40,7 @@ tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

@@ -98,7 +98,7 @@ flowchart LR
 - **REST API (`:1402`):** `/ping`, `/secure/{balance,rate,send,sendbatch}` (with configurable `compat.jasmin_rest_quirks`) plus modern HTTP/2 `/v2/messages` and `/v2/messages:batch`.
 - **gRPC v2 API (`:50051`):** `tonic` service defined in [proto/smsg/v2/gateway.proto](proto/smsg/v2/gateway.proto) supporting `Ping`, `GetBalance`, `CheckRate`, `Submit`, `SubmitBatch`, and pipelined bidirectional `StreamSubmit`.
 - **SMPP v3.4 / v5.0 Server (`:2775`, TLS `:2776`) & Client Connectors:** Lenient zero-copy `Bytes`-backed codec tolerating real-world carrier quirks, TX/RX/TRX multi-bind routing, live TLS certificate hot-reload, and strict state/timer enforcement.
-- **Admin REST API (`:8991`):** Constant-time Bearer-authenticated CRUD for groups, users, quotas, SMPP/HTTP connectors, filters, MT/MO routes, webhook interceptors, live session unbind/ban, and stats.
+- **Admin REST API (`:8991`), `smsgctl` CLI & Embedded Web UI (`/ui`):** Constant-time Bearer-authenticated CRUD for groups, users, quotas, SMPP/HTTP connectors, filters, MT/MO routes, webhook interceptors, live session unbind/ban, cluster slot visibility, dry-run route testing (`POST /admin/routes/test`), and persistent DLQ inspection/replay/purge — operable via `smsgctl` (including interactive `smsgctl shell`) or the zero-dependency embedded dashboard at `http://127.0.0.1:8991/ui`.
 
 ### Carrier-Grade Core
 - **Clean-Room 3GPP TS 23.038 Codecs:** GSM-7, UCS-2, and Latin-1 encoding with escape-pair (`0x1B`) and UTF-16 surrogate-safe segmentation (`SAR` / 8-bit `UDH` / `message_payload`) and any-order multipart MO reassembly.
@@ -238,12 +238,24 @@ curl -u demo:change-me \
   http://127.0.0.1:1402/secure/send
 ```
 
-### Admin API (`:8991`)
+### Admin API (`:8991`), `smsgctl` CLI & Web UI (`/ui`)
 
 ```bash
-# Live gateway stats
+# Live gateway stats via REST
 curl -H "Authorization: Bearer dev-secret-token" \
   http://127.0.0.1:8991/admin/stats
+
+# Ergonomic remote administration via smsgctl (or `smsg ctl`)
+export SMSG_ADMIN_URL="http://127.0.0.1:8991"
+export SMSG_ADMIN_TOKEN="dev-secret-token"
+smsgctl stats
+smsgctl connectors list
+smsgctl routes test --direction mt --username demo --to 628123456789 --content "hello"
+smsgctl dlq list --limit 50
+smsgctl shell   # interactive jcli-style REPL
+
+# Embedded zero-dependency Web Admin Dashboard:
+# Open http://127.0.0.1:8991/ui in your browser
 ```
 
 See [docs/api-reference.md](docs/api-reference.md) for complete Legacy HTTP, REST, HTTP `/v2`, gRPC v2, SMPP, and Admin API documentation.

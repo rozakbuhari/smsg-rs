@@ -1,27 +1,37 @@
 use crate::error::{StoreError, StoreResult};
 use crate::traits::{
-    BillingEvent, ChargeToken, EgressDisposition, EgressOutcome, IngressEnvelope, LeasedPart,
-    MessageLog, PartitionKey, QuotaOp, RecordId,
+    BillingEvent, ChargeToken, DlqEntry, DlrOrigin, EgressDisposition, EgressOutcome,
+    IngressEnvelope, LeasedPart, MessageLog, MtPart, PartitionKey, QuotaOp, RecordId,
 };
 use chrono::{DateTime, Utc};
 use compact_str::CompactString;
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use smsg_core::{Money, Uid};
+use smallvec::smallvec;
+use smsg_core::{Cid, Money, Uid};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::poll_fn;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::time::DelayQueue;
 use tracing::{debug, error, warn};
 use uuid::Uuid;
 
 const WAL_SEG_PREFIX: &str = "wal_seg_";
+const DLQ_KEYSPACE: &str = "dlq";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredDlqRecord {
+    entry: DlqEntry,
+    part: MtPart,
+    charge: Option<ChargeToken>,
+    dlr_origin: Option<DlrOrigin>,
+}
 
 /// Configuration for the zero-tombstone rotating `fjall` WAL.
 #[derive(Debug, Clone)]
@@ -152,6 +162,7 @@ enum WalCommand {
     Settle {
         disp: EgressDisposition,
         retry_part: Option<Box<LeasedPart>>,
+        dlq_part: Option<Box<LeasedPart>>,
         reply: oneshot::Sender<StoreResult<()>>,
     },
     QuotaOp {
@@ -166,6 +177,8 @@ enum WalCommand {
 
 struct SharedState {
     db: Database,
+    dlq: Keyspace,
+    dlq_op_lock: AsyncMutex<()>,
     config: WalConfig,
     /// Next WAL sequence number (key in `wal_seg_*`).
     next_wal_seq: AtomicU64,
@@ -464,8 +477,12 @@ impl StandaloneMessageLog {
 
         report.last_wal_seq = max_wal_seq;
 
+        let dlq = db.keyspace(DLQ_KEYSPACE, KeyspaceCreateOptions::default)?;
+
         let shared = Arc::new(SharedState {
             db,
+            dlq,
+            dlq_op_lock: AsyncMutex::new(()),
             config,
             next_wal_seq: AtomicU64::new(max_wal_seq + 1),
             next_record_id: AtomicU64::new(max_record_id + 1),
@@ -654,7 +671,7 @@ impl MessageLog for StandaloneMessageLog {
     }
 
     async fn settle_egress(&self, disp: EgressDisposition) -> StoreResult<()> {
-        let retry_part = match &disp.outcome {
+        let (retry_part, dlq_part) = match &disp.outcome {
             EgressOutcome::RetryAt { .. } => {
                 let mut part = self
                     .shared
@@ -665,11 +682,20 @@ impl MessageLog for StandaloneMessageLog {
                 if let Some(ref mut p) = part {
                     p.attempts = p.attempts.saturating_add(1);
                 }
-                part
+                (part, None)
             }
-            EgressOutcome::Ack { .. } | EgressOutcome::DeadLetter { .. } => {
+            EgressOutcome::DeadLetter { .. } => {
+                let part = self
+                    .shared
+                    .in_flight
+                    .lock()
+                    .remove(&disp.record_id.0)
+                    .map(|e| Box::new(e.part));
+                (None, part)
+            }
+            EgressOutcome::Ack { .. } => {
                 self.shared.in_flight.lock().remove(&disp.record_id.0);
-                None
+                (None, None)
             }
         };
 
@@ -678,6 +704,7 @@ impl MessageLog for StandaloneMessageLog {
         tx.send(WalCommand::Settle {
             disp,
             retry_part,
+            dlq_part,
             reply: reply_tx,
         })
         .await
@@ -687,6 +714,114 @@ impl MessageLog for StandaloneMessageLog {
 
     fn pending_count(&self, key: &PartitionKey) -> usize {
         self.shared.queues.lock().get(key).map_or(0, VecDeque::len)
+    }
+
+    async fn list_dlq(&self, cid: Option<&Cid>, limit: usize) -> StoreResult<Vec<DlqEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let shared = self.shared.clone();
+        let filter_cid = cid.cloned();
+        tokio::task::spawn_blocking(move || -> StoreResult<Vec<DlqEntry>> {
+            let mut out = Vec::new();
+            for guard in shared.dlq.iter() {
+                if out.len() >= limit {
+                    break;
+                }
+                let (_k, v) = guard.into_inner()?;
+                match bincode::deserialize::<StoredDlqRecord>(&v) {
+                    Ok(rec) => {
+                        if filter_cid.as_ref().is_none_or(|c| &rec.entry.cid == c) {
+                            out.push(rec.entry);
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "skipping corrupt DLQ record in fjall");
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("list_dlq join error: {e}")))?
+    }
+
+    async fn replay_dlq(&self, id: &str) -> StoreResult<bool> {
+        let _guard = self.shared.dlq_op_lock.lock().await;
+        let shared = self.shared.clone();
+        let key_bytes = id.as_bytes().to_vec();
+        let found: Option<StoredDlqRecord> =
+            tokio::task::spawn_blocking(move || -> StoreResult<Option<StoredDlqRecord>> {
+                match shared.dlq.get(&key_bytes)? {
+                    Some(raw) => {
+                        let rec: StoredDlqRecord = bincode::deserialize(&raw)
+                            .map_err(|e| StoreError::Codec(e.to_string()))?;
+                        Ok(Some(rec))
+                    }
+                    None => Ok(None),
+                }
+            })
+            .await
+            .map_err(|e| StoreError::Internal(format!("replay_dlq lookup join error: {e}")))??;
+
+        let Some(rec) = found else {
+            return Ok(false);
+        };
+
+        let env = IngressEnvelope {
+            parent_msg_id: rec.part.parent_msg_id,
+            parts: smallvec![rec.part],
+            charge: rec.charge,
+            dlr_origin: rec.dlr_origin,
+        };
+        self.append_ingress(env).await?;
+
+        let shared = self.shared.clone();
+        let key_bytes = id.as_bytes().to_vec();
+        tokio::task::spawn_blocking(move || -> StoreResult<()> {
+            shared.dlq.remove(&key_bytes)?;
+            shared.db.persist(shared.config.sync_mode)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("replay_dlq remove join error: {e}")))??;
+
+        Ok(true)
+    }
+
+    async fn purge_dlq(&self, cid: Option<&Cid>) -> StoreResult<u64> {
+        let _guard = self.shared.dlq_op_lock.lock().await;
+        let shared = self.shared.clone();
+        let filter_cid = cid.cloned();
+        tokio::task::spawn_blocking(move || -> StoreResult<u64> {
+            let mut keys_to_remove: Vec<Vec<u8>> = Vec::new();
+            for guard in shared.dlq.iter() {
+                let (k, v) = guard.into_inner()?;
+                let should_delete = match &filter_cid {
+                    None => true,
+                    Some(target) => match bincode::deserialize::<StoredDlqRecord>(&v) {
+                        Ok(rec) => &rec.entry.cid == target,
+                        Err(_) => false,
+                    },
+                };
+                if should_delete {
+                    keys_to_remove.push(k.to_vec());
+                }
+            }
+            if keys_to_remove.is_empty() {
+                return Ok(0);
+            }
+            let count = keys_to_remove.len() as u64;
+            let mut wb = shared.db.batch().durability(None);
+            for k in keys_to_remove {
+                wb.remove(&shared.dlq, k);
+            }
+            wb.commit()?;
+            shared.db.persist(shared.config.sync_mode)?;
+            Ok(count)
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("purge_dlq join error: {e}")))?
     }
 }
 
@@ -823,6 +958,7 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
             WalCommand::Settle {
                 disp,
                 retry_part,
+                dlq_part,
                 reply,
             } => {
                 let seg = match shared.rotate_if_needed() {
@@ -873,6 +1009,43 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                         {
                             origin_seg.live_entries.fetch_sub(1, Ordering::AcqRel);
                             decremented_segments = true;
+                        }
+                        if let Some(leased) = dlq_part {
+                            let dlq_id = Uuid::now_v7().to_string();
+                            let uid = leased
+                                .charge
+                                .as_ref()
+                                .map(|c| c.uid.clone())
+                                .or_else(|| disp.settle_late_bill.as_ref().map(|(u, _)| u.clone()))
+                                .unwrap_or_else(|| Uid::new_unchecked("unknown"));
+                            let entry = DlqEntry {
+                                id: dlq_id.clone(),
+                                cid: leased.part.cid.clone(),
+                                parent_msg_id: leased.part.parent_msg_id,
+                                part_no: u16::from(leased.part.part_no),
+                                total_parts: u16::from(leased.part.total_parts),
+                                uid,
+                                source_addr: leased.part.source_addr.clone(),
+                                destination_addr: leased.part.destination_addr.clone(),
+                                priority: leased.part.priority,
+                                reason: reason.to_string(),
+                                dead_lettered_at: Utc::now(),
+                            };
+                            let stored = StoredDlqRecord {
+                                entry,
+                                part: leased.part,
+                                charge: leased.charge,
+                                dlr_origin: leased.dlr_origin,
+                            };
+                            match bincode::serialize(&stored) {
+                                Ok(dlq_encoded) => {
+                                    write_batch.insert(&shared.dlq, dlq_id.as_bytes(), dlq_encoded);
+                                }
+                                Err(e) => {
+                                    let _ = reply.send(Err(StoreError::Codec(e.to_string())));
+                                    continue;
+                                }
+                            }
                         }
                         WalEntry::Terminal {
                             record_id: disp.record_id.0,

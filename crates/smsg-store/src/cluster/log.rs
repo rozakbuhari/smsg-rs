@@ -1,20 +1,20 @@
 use crate::error::{StoreError, StoreResult};
 use crate::traits::{
-    ArrivalSignal, ChargeToken, DlrOrigin, EgressDisposition, EgressOutcome, IngressEnvelope,
-    LeasedPart, MessageLog, MtPart, PartitionKey, RecordId,
+    ArrivalSignal, ChargeToken, DlqEntry, DlrOrigin, EgressDisposition, EgressOutcome,
+    IngressEnvelope, LeasedPart, MessageLog, MtPart, PartitionKey, RecordId,
 };
 use async_nats::HeaderMap;
 use async_nats::jetstream::consumer::pull::MessagesErrorKind;
 use async_nats::jetstream::consumer::{AckPolicy, PullConsumer, pull};
-use async_nats::jetstream::stream::{self, RetentionPolicy, StorageType};
+use async_nats::jetstream::stream::{self, RawMessageErrorKind, RetentionPolicy, StorageType};
 use async_nats::jetstream::{self, AckKind};
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures_util::future::try_join_all;
 use futures_util::{FutureExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use smsg_core::Cid;
+use smsg_core::{Cid, Uid};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,6 +70,7 @@ struct PartitionStream {
 pub struct ClusterMessageLog {
     jetstream: jetstream::Context,
     mt_stream: stream::Stream,
+    dlq_stream: stream::Stream,
     consumers: AsyncRwLock<HashMap<PartitionKey, PullConsumer>>,
     streams: RwLock<HashMap<PartitionKey, Arc<PartitionStream>>>,
     stream_init_lock: AsyncMutex<()>,
@@ -109,7 +110,7 @@ impl ClusterMessageLog {
             .await
             .map_err(|e| StoreError::Nats(format!("ensure {MT_STREAM_NAME} stream: {e}")))?;
 
-        ingress_jetstream
+        let dlq_stream = ingress_jetstream
             .get_or_create_stream(stream::Config {
                 name: DLQ_STREAM_NAME.to_string(),
                 subjects: vec!["smsg.dlq.>".to_string()],
@@ -125,6 +126,7 @@ impl ClusterMessageLog {
         Ok(Self {
             jetstream: ingress_jetstream,
             mt_stream,
+            dlq_stream,
             consumers: AsyncRwLock::new(HashMap::new()),
             streams: RwLock::new(HashMap::new()),
             stream_init_lock: AsyncMutex::new(()),
@@ -683,6 +685,7 @@ impl MessageLog for ClusterMessageLog {
                 headers.insert("X-Dlq-Reason", reason.as_str());
                 headers.insert("X-Parent-Msg-Id", disp.parent_msg_id.to_string());
                 headers.insert("X-Part-No", disp.part_no.to_string());
+                headers.insert("X-Dlq-At", Utc::now().to_rfc3339());
 
                 let ack_fut = self
                     .jetstream
@@ -730,5 +733,153 @@ impl MessageLog for ClusterMessageLog {
 
     fn arrival_signal(&self, cid: &Cid) -> Option<ArrivalSignal> {
         Some(self.get_or_create_arrival_signal(cid))
+    }
+
+    async fn list_dlq(&self, cid: Option<&Cid>, limit: usize) -> StoreResult<Vec<DlqEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let info = self
+            .dlq_stream
+            .get_info()
+            .await
+            .map_err(|e| StoreError::Nats(format!("get {DLQ_STREAM_NAME} info: {e}")))?;
+        if info.state.messages == 0
+            || info.state.last_sequence == 0
+            || info.state.first_sequence > info.state.last_sequence
+        {
+            return Ok(Vec::new());
+        }
+
+        let mut out = Vec::new();
+        for seq in info.state.first_sequence..=info.state.last_sequence {
+            if out.len() >= limit {
+                break;
+            }
+            let raw = match self.dlq_stream.get_raw_message(seq).await {
+                Ok(msg) => msg,
+                Err(err) if err.kind() == RawMessageErrorKind::NoMessageFound => continue,
+                Err(err) => {
+                    return Err(StoreError::Nats(format!(
+                        "get DLQ message seq {seq}: {err}"
+                    )));
+                }
+            };
+
+            let payload: ClusterQueuePayload = match bincode::deserialize(&raw.payload) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!(seq, error = %e, "skipping corrupt DLQ payload in JetStream");
+                    continue;
+                }
+            };
+            if cid.is_some_and(|c| c != &payload.part.cid) {
+                continue;
+            }
+
+            let reason = raw
+                .headers
+                .get("X-Dlq-Reason")
+                .map(|v| v.as_str().to_owned())
+                .unwrap_or_default();
+            let dead_lettered_at = raw
+                .headers
+                .get("X-Dlq-At")
+                .and_then(|v| DateTime::parse_from_rfc3339(v.as_str()).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+                .or_else(|| {
+                    DateTime::<Utc>::from_timestamp(
+                        raw.time.unix_timestamp(),
+                        raw.time.nanosecond(),
+                    )
+                })
+                .unwrap_or_else(Utc::now);
+            let uid = payload
+                .charge
+                .as_ref()
+                .map(|c| c.uid.clone())
+                .unwrap_or_else(|| Uid::new_unchecked("unknown"));
+
+            out.push(DlqEntry {
+                id: seq.to_string(),
+                cid: payload.part.cid,
+                parent_msg_id: payload.part.parent_msg_id,
+                part_no: u16::from(payload.part.part_no),
+                total_parts: u16::from(payload.part.total_parts),
+                uid,
+                source_addr: payload.part.source_addr,
+                destination_addr: payload.part.destination_addr,
+                priority: payload.part.priority,
+                reason,
+                dead_lettered_at,
+            });
+        }
+
+        Ok(out)
+    }
+
+    async fn replay_dlq(&self, id: &str) -> StoreResult<bool> {
+        let Ok(seq) = id.parse::<u64>() else {
+            return Ok(false);
+        };
+
+        let raw = match self.dlq_stream.get_raw_message(seq).await {
+            Ok(msg) => msg,
+            Err(err) if err.kind() == RawMessageErrorKind::NoMessageFound => return Ok(false),
+            Err(err) => {
+                return Err(StoreError::Nats(format!(
+                    "get DLQ message seq {seq} for replay: {err}"
+                )));
+            }
+        };
+
+        let payload: ClusterQueuePayload =
+            bincode::deserialize(&raw.payload).map_err(|e| StoreError::Codec(e.to_string()))?;
+
+        let safe_cid = sanitize_nats_token(payload.part.cid.as_str());
+        let subject = format!("smsg.mt.{safe_cid}.{}", payload.part.priority);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            NATS_MSG_ID_HEADER,
+            format!(
+                "replay:{}:{}:{}",
+                seq, payload.part.parent_msg_id, payload.part.part_no
+            ),
+        );
+
+        let ack_fut = self
+            .jetstream
+            .publish_with_headers(subject, headers, raw.payload)
+            .await
+            .map_err(|e| StoreError::Nats(format!("publish replayed DLQ seq {seq}: {e}")))?;
+        ack_fut
+            .await
+            .map_err(|e| StoreError::Nats(format!("await replay publish ack seq {seq}: {e}")))?;
+
+        self.dlq_stream
+            .delete_message(seq)
+            .await
+            .map_err(|e| StoreError::Nats(format!("delete replayed DLQ seq {seq}: {e}")))?;
+
+        Ok(true)
+    }
+
+    async fn purge_dlq(&self, cid: Option<&Cid>) -> StoreResult<u64> {
+        let res = match cid {
+            Some(c) => {
+                let filter = format!("smsg.dlq.{}", sanitize_nats_token(c.as_str()));
+                self.dlq_stream
+                    .purge()
+                    .filter(filter)
+                    .await
+                    .map_err(|e| StoreError::Nats(format!("purge DLQ for {c}: {e}")))?
+            }
+            None => self
+                .dlq_stream
+                .purge()
+                .await
+                .map_err(|e| StoreError::Nats(format!("purge DLQ: {e}")))?,
+        };
+        Ok(res.purged)
     }
 }

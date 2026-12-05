@@ -3121,6 +3121,7 @@ dependencies = [
  "compact_str",
  "hex",
  "ipnet",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
@@ -3139,6 +3140,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 
