@@ -123,10 +123,13 @@ impl ClusterConfigStore {
     /// Subscribes to [`CLUSTER_CONFIG_CHANGED_SUBJECT`] so cluster nodes can reload
     /// their `GatewaySnapshot` in `< 5 ms`.
     pub async fn subscribe_changes(&self) -> StoreResult<async_nats::Subscriber> {
-        self.nats
+        let sub = self
+            .nats
             .subscribe(CLUSTER_CONFIG_CHANGED_SUBJECT)
             .await
-            .map_err(|e| StoreError::Nats(format!("subscribe config changes: {e}")))
+            .map_err(|e| StoreError::Nats(format!("subscribe config changes: {e}")))?;
+        let _ = self.nats.flush().await;
+        Ok(sub)
     }
 
     async fn bump_version_and_notify(&self) -> StoreResult<i64> {
@@ -153,6 +156,7 @@ impl ClusterConfigStore {
             .publish(CLUSTER_CONFIG_CHANGED_SUBJECT, payload.into())
             .await
             .map_err(|e| StoreError::Nats(format!("publish config change: {e}")))?;
+        let _ = self.nats.flush().await;
         Ok(())
     }
 }

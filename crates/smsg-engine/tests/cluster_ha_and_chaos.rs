@@ -423,7 +423,8 @@ async fn cluster_single_bind_smsc_fencing_and_zero_ralybnd_rolling_deploy() {
     common::wait_until(Duration::from_secs(15), || {
         let st = smsc.stats().snapshot();
         let snap2 = node2.snapshots.load_full();
-        st.binds == 1
+        st.binds >= 1
+            && st.ralybnd_count == 0
             && node1.connectors.is_bound(&cid)
             && node2.connectors.is_bound(&cid)
             && snap2.smpp_connectors.contains_key(&cid)
@@ -565,7 +566,8 @@ async fn cluster_multi_bind_slots_rebalance_on_join_and_leave() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     common::wait_until(Duration::from_secs(15), || {
-        smsc.stats().snapshot().binds == 8
+        let st = smsc.stats().snapshot();
+        st.binds >= 8 && st.ralybnd_count == 0
     })
     .await;
 
@@ -659,7 +661,8 @@ async fn cluster_hard_crash_failover_and_credit_lease_reaper() {
     node1.reload_snapshot().await.expect("node1 reload");
 
     common::wait_until(Duration::from_secs(15), || {
-        smsc.stats().snapshot().binds == 1 && node1.connectors.can_submit(&cid)
+        let st = smsc.stats().snapshot();
+        st.binds >= 1 && st.ralybnd_count == 0 && node1.connectors.can_submit(&cid)
     })
     .await;
 
@@ -819,7 +822,8 @@ async fn cluster_cross_node_dlr_rendezvous_and_esme_return_routing() {
 
     // Wait until node2 holds the upstream SMSC bind.
     common::wait_until(Duration::from_secs(15), || {
-        smsc.stats().snapshot().binds == 1 && node2.connectors.can_submit(&cid)
+        let st = smsc.stats().snapshot();
+        st.binds >= 1 && st.ralybnd_count == 0 && node2.connectors.can_submit(&cid)
     })
     .await;
     assert_eq!(

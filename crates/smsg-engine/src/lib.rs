@@ -355,14 +355,22 @@ impl GatewayEngine {
         lease_controller.start();
         esme_router.start();
 
-        // Spawn NATS config-change subscriber so remote mutations reload this node's snapshot.
+        // Spawn NATS config-change subscriber (+ lightweight version poll fallback)
+        // so remote mutations reload this node's snapshot promptly and self-heal if a
+        // core NATS pub/sub notification is ever dropped during reconnect/startup.
         let mut config_sub =
             stores.config_store.subscribe_changes().await.map_err(|e| {
                 GatewayError::Internal(format!("subscribe config changes failed: {e}"))
             })?;
+        let cfg_store_bg = stores.config_store.clone();
+        let mut last_cfg_version = cfg_store_bg.current_version().await.unwrap_or(0);
         let cfg_engine = Arc::downgrade(&engine);
         let cfg_cancel = engine.cancel.clone();
         tokio::spawn(async move {
+            let mut poll = tokio::time::interval(Duration::from_millis(500));
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Consume the immediate first tick so we start polling 500 ms later.
+            poll.tick().await;
             loop {
                 tokio::select! {
                     _ = cfg_cancel.cancelled() => break,
@@ -373,8 +381,24 @@ impl GatewayEngine {
                         let Some(engine) = cfg_engine.upgrade() else {
                             break;
                         };
+                        if let Ok(v) = cfg_store_bg.current_version().await {
+                            last_cfg_version = last_cfg_version.max(v);
+                        }
                         if let Err(err) = engine.reload_snapshot().await {
                             warn!(error = %err, "failed to reload snapshot on cluster config change");
+                        }
+                    }
+                    _ = poll.tick() => {
+                        let Some(engine) = cfg_engine.upgrade() else {
+                            break;
+                        };
+                        if let Ok(v) = cfg_store_bg.current_version().await
+                            && v > last_cfg_version
+                        {
+                            last_cfg_version = v;
+                            if let Err(err) = engine.reload_snapshot().await {
+                                warn!(error = %err, "failed to reload snapshot on cluster version poll");
+                            }
                         }
                     }
                 }

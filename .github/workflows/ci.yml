@@ -13,7 +13,7 @@ jobs:
     name: Format, Clippy & Cargo Deny
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -29,7 +29,7 @@ jobs:
     name: Workspace & Cluster Chaos Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-nextest
@@ -45,7 +45,7 @@ jobs:
     name: SMPP Server Coverage Gate (>= 92%)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
@@ -56,32 +56,37 @@ jobs:
           tool: cargo-llvm-cov,nextest
       - name: Measure coverage and enforce >= 92.0% on crates/smsg-smpp/src/session/server/
         run: |
-          cargo llvm-cov nextest -p smsg-smpp -p smsg-engine -E 'not binary(cluster_ha_and_chaos)' --summary-only --json > cov.json
+          cargo llvm-cov nextest -p smsg-smpp -p smsg-engine -E 'not binary(cluster_ha_and_chaos)' --lcov --output-path cov.lcov
           python3 - <<'PY'
-          import json, sys
+          from collections import defaultdict
+          import sys
 
-          with open("cov.json", "r", encoding="utf-8") as f:
-              data = json.load(f)
+          files = defaultdict(dict)
+          cur = None
+          with open("cov.lcov", "r", encoding="utf-8") as f:
+              for raw in f:
+                  line = raw.strip()
+                  if line.startswith("SF:"):
+                      cur = line[3:].replace("\\", "/")
+                  elif cur and "crates/smsg-smpp/src/session/server/" in cur and line.startswith("DA:"):
+                      ln_s, hits_s = line[3:].split(",", 1)
+                      ln, hits = int(ln_s), int(hits_s)
+                      files[cur][ln] = files[cur].get(ln, 0) + hits
+
+          if not files:
+              print("ERROR: No LCOV coverage entries found for crates/smsg-smpp/src/session/server/", file=sys.stderr)
+              sys.exit(1)
 
           covered = 0
           count = 0
-          matched = []
-          for entry in data.get("data", []):
-              for file_rec in entry.get("files", []):
-                  fname = file_rec.get("filename", "").replace("\\", "/")
-                  if "crates/smsg-smpp/src/session/server/" in fname:
-                      lines = file_rec["summary"]["lines"]
-                      covered += lines["covered"]
-                      count += lines["count"]
-                      matched.append((fname, lines["covered"], lines["count"], lines["percent"]))
-
-          if count == 0:
-              print("ERROR: No coverage entries found for crates/smsg-smpp/src/session/server/", file=sys.stderr)
-              sys.exit(1)
+          for fname, line_map in sorted(files.items()):
+              c = sum(1 for h in line_map.values() if h > 0)
+              n = len(line_map)
+              covered += c
+              count += n
+              print(f"  {fname}: {c}/{n} ({(c / n) * 100.0:.2f}%)")
 
           pct = (covered / count) * 100.0
-          for fname, c, n, p in sorted(matched):
-              print(f"  {fname}: {c}/{n} ({p:.2f}%)")
           print(f"Total crates/smsg-smpp/src/session/server/: {covered}/{count} ({pct:.2f}%)")
           if pct < 92.0:
               print(f"FAIL: line coverage {pct:.2f}% is below required 92.0%", file=sys.stderr)
@@ -93,13 +98,13 @@ jobs:
     name: Docker, Compose & Helm Validation
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Validate Docker Compose cluster config
         run: docker compose -f deploy/docker-compose.cluster.yml config -q
       - name: Build production Docker image
         run: docker build -f deploy/docker/Dockerfile .
       - name: Install Helm
-        uses: azure/setup-helm@v4
+        uses: azure/setup-helm@v5
       - name: Lint and render Helm chart
         run: |
           helm lint deploy/helm/smsg-rs
