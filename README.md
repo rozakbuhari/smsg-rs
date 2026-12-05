@@ -3,7 +3,7 @@
 [![CI](https://github.com/rozakbuhari/smsg-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/rozakbuhari/smsg-rs/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/tag/rozakbuhari/smsg-rs?label=release)](https://github.com/rozakbuhari/smsg-rs/tags)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![Rust](https://img.shields.io/badge/rust-1.90%2B%20(edition%202024)-orange.svg)](rust-toolchain.toml)
+[![Rust](https://img.shields.io/badge/rust-1.100%2B%20(edition%202024)-orange.svg)](rust-toolchain.toml)
 
 **High-throughput, carrier-grade SMS gateway in Rust** — built as a client-level drop-in replacement for [Jasmin SMS Gateway](https://github.com/jookies/jasmin) with modern multi-core performance, horizontal active-active scaling, fenced High Availability, and a streaming gRPC v2 API.
 
@@ -133,7 +133,7 @@ Measured on Intel Core i7-14700K (Linux, NVMe, pinned CPUs, `--release`, full `S
 
 ### Prerequisites
 
-- **From source:** Rust `1.90+` (Edition 2024; see [rust-toolchain.toml](rust-toolchain.toml)). No external `protoc` or `cmake` required (`protox` and `ring` are compiled in Rust).
+- **From source:** Rust `1.100+` (Edition 2024; see [rust-toolchain.toml](rust-toolchain.toml)). No external `protoc` or `cmake` required (`protox` and `ring` are compiled in Rust).
 - **Cluster mode:** Docker + Docker Compose v2 (or NATS 2.11+ with JetStream and PostgreSQL 16+).
 
 ### Standalone Mode (Single Binary)

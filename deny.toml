@@ -7,7 +7,7 @@ ignore = [
     "RUSTSEC-2025-0134", # rustls-pemfile
     "RUSTSEC-2025-0141", # bincode 1.x
     "RUSTSEC-2026-0543", # chrono
-    # Local-only / non-panicking key comparator advisories in pinned MSRV 1.90 deps
+    # Local-only / non-panicking key comparator advisories in transitive deps
     "RUSTSEC-2026-0205", # scc 2.x (requires user Eq/Ord panic; we only use non-panicking String/u64 keys)
     "RUSTSEC-2026-0459", # sqlx 0.8 bundled sqlite (only affects opening untrusted -wal files; local private data_dir)
 ]

@@ -1,2 +1,2 @@
-msrv = "1.90"
+msrv = "1.100"
 too-many-arguments-threshold = 10
