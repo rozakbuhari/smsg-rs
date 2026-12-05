@@ -1,0 +1,22 @@
+changelog:
+  exclude:
+    authors:
+      - dependabot
+  categories:
+    - title: Features
+      labels:
+        - enhancement
+        - feature
+    - title: Security & Bug Fixes
+      labels:
+        - bug
+        - security
+    - title: Performance
+      labels:
+        - performance
+    - title: Documentation & Operations
+      labels:
+        - documentation
+    - title: Other Changes
+      labels:
+        - "*"

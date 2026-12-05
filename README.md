@@ -18,7 +18,8 @@
 - [Features](#features)
 - [Benchmarks](#benchmarks)
 - [Quick Start](#quick-start)
-  - [Standalone Mode (Single Binary)](#standalone-mode-single-binary)
+  - [Prebuilt Binaries & Container Images](#prebuilt-binaries--container-images)
+  - [Standalone Mode (Build from Source)](#standalone-mode-build-from-source)
   - [Active-Active Cluster (Docker Compose)](#active-active-cluster-docker-compose)
   - [Kubernetes (Helm)](#kubernetes-helm)
   - [Built-in Simulators & Load Generators](#built-in-simulators--load-generators)
@@ -136,7 +137,18 @@ Measured on Intel Core i7-14700K (Linux, NVMe, pinned CPUs, `--release`, full `S
 - **From source:** Rust `1.100+` (Edition 2024; see [rust-toolchain.toml](rust-toolchain.toml)). No external `protoc` or `cmake` required (`protox` and `ring` are compiled in Rust).
 - **Cluster mode:** Docker + Docker Compose v2 (or NATS 2.11+ with JetStream and PostgreSQL 16+).
 
-### Standalone Mode (Single Binary)
+### Prebuilt Binaries & Container Images
+
+Download a static Linux (`musl`/`gnu`) or macOS binary from [GitHub Releases](https://github.com/rozakbuhari/smsg-rs/releases):
+
+```bash
+# Example: Linux x86_64 static musl binary
+curl -LO https://github.com/rozakbuhari/smsg-rs/releases/latest/download/SHA256SUMS.txt
+# Or pull the multi-arch (linux/amd64 + linux/arm64) GHCR image:
+docker pull ghcr.io/rozakbuhari/smsg-rs:latest
+```
+
+### Standalone Mode (Build from Source)
 
 ```bash
 git clone https://github.com/rozakbuhari/smsg-rs.git

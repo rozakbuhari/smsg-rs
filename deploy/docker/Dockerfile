@@ -23,6 +23,11 @@ RUN cargo build --release --locked --bin smsg
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
+LABEL org.opencontainers.image.title="smsg-rs" \
+      org.opencontainers.image.description="High-throughput, carrier-grade SMS gateway in Rust (Jasmin drop-in, active-active HA, gRPC v2)" \
+      org.opencontainers.image.source="https://github.com/rozakbuhari/smsg-rs" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0"
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
