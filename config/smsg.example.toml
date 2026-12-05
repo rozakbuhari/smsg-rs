@@ -19,11 +19,28 @@ response_timeout_secs = 60
 pdu_read_timeout_secs = 10
 max_unauthenticated_conns = 256
 
+[grpc]
+bind = "127.0.0.1:50051"
+
 [admin]
 bind = "127.0.0.1:8991"
 # Set token here or via SMSG_ADMIN_TOKEN environment variable.
 token = "change-me-to-a-strong-random-token"
 insecure_dev_admin = false
+
+# Optional active-active cluster configuration (set mode = "cluster" above):
+# [cluster]
+# # Override per node via SMSG_NODE_ID environment variable.
+# node_id = "smsg-1"
+# nats_urls = ["nats://127.0.0.1:4222"]
+# # Override via SMSG_POSTGRES_URL environment variable.
+# postgres_url = "postgres://smsg:smsg@127.0.0.1:5432/smsg"
+# stream_replicas = 3
+# lease_ttl_secs = 15
+# lease_renew_secs = 5
+# self_fence_secs = 10.0
+# credit_lease_chunk = 100.0
+# credit_lease_ttl_secs = 60
 
 [security]
 allow_private_webhooks = false

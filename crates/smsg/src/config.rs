@@ -10,7 +10,7 @@ use smsg_engine::{EngineConfig, GatewayEngine};
 use smsg_router::{FilterDef, MoRoute, MoRouteKind, MtRoute, MtRouteKind};
 use smsg_smpp::SmppServerConfig;
 use smsg_sms::{DlrPduMode, SplitMethod};
-use smsg_store::{ConfigStore, MoRouteRecord, MtRouteRecord};
+use smsg_store::{ClusterStoreConfig, ConfigStore, MoRouteRecord, MtRouteRecord};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -27,7 +27,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub smpp_server: SmppServerSection,
     #[serde(default)]
+    pub grpc: GrpcConfig,
+    #[serde(default)]
     pub admin: AdminConfig,
+    #[serde(default)]
+    pub cluster: Option<ClusterTomlConfig>,
     #[serde(default)]
     pub security: SecurityConfig,
     #[serde(default)]
@@ -133,6 +137,98 @@ impl Default for SmppServerSection {
             response_timeout_secs: 60,
             pdu_read_timeout_secs: 10,
             max_unauthenticated_conns: 256,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct GrpcConfig {
+    #[serde(default)]
+    pub bind: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterTomlConfig {
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub nats_urls: Vec<String>,
+    #[serde(default)]
+    pub postgres_url: String,
+    #[serde(default = "default_stream_replicas")]
+    pub stream_replicas: usize,
+    #[serde(default = "default_lease_ttl_secs")]
+    pub lease_ttl_secs: u64,
+    #[serde(default = "default_lease_renew_secs")]
+    pub lease_renew_secs: u64,
+    #[serde(default = "default_self_fence_secs")]
+    pub self_fence_secs: f64,
+    #[serde(default = "default_credit_lease_chunk")]
+    pub credit_lease_chunk: f64,
+    #[serde(default = "default_credit_lease_ttl_secs")]
+    pub credit_lease_ttl_secs: u64,
+}
+
+fn default_stream_replicas() -> usize {
+    1
+}
+fn default_lease_ttl_secs() -> u64 {
+    15
+}
+fn default_lease_renew_secs() -> u64 {
+    5
+}
+fn default_self_fence_secs() -> f64 {
+    10.0
+}
+fn default_credit_lease_chunk() -> f64 {
+    10.0
+}
+fn default_credit_lease_ttl_secs() -> u64 {
+    60
+}
+
+impl Default for ClusterTomlConfig {
+    fn default() -> Self {
+        Self {
+            node_id: None,
+            nats_urls: Vec::new(),
+            postgres_url: String::new(),
+            stream_replicas: default_stream_replicas(),
+            lease_ttl_secs: default_lease_ttl_secs(),
+            lease_renew_secs: default_lease_renew_secs(),
+            self_fence_secs: default_self_fence_secs(),
+            credit_lease_chunk: default_credit_lease_chunk(),
+            credit_lease_ttl_secs: default_credit_lease_ttl_secs(),
+        }
+    }
+}
+
+impl ClusterTomlConfig {
+    pub fn to_store_config(&self) -> ClusterStoreConfig {
+        let node_id = self
+            .node_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(CompactString::new)
+            .or_else(|| {
+                std::env::var("HOSTNAME")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(CompactString::from)
+            })
+            .unwrap_or_else(|| CompactString::from("node-1"));
+
+        ClusterStoreConfig {
+            node_id,
+            nats_urls: self.nats_urls.clone(),
+            postgres_url: self.postgres_url.clone(),
+            stream_replicas: self.stream_replicas.max(1),
+            lease_ttl_secs: self.lease_ttl_secs,
+            lease_renew_secs: self.lease_renew_secs,
+            self_fence_secs: self.self_fence_secs,
+            credit_lease_chunk: Money::from_f64_rounded(self.credit_lease_chunk),
+            credit_lease_ttl_secs: self.credit_lease_ttl_secs,
         }
     }
 }
@@ -378,6 +474,19 @@ impl AppConfig {
             cfg.admin.token = Some(env_tok);
         }
 
+        if let Some(ref mut cluster) = cfg.cluster {
+            if let Ok(env_node_id) = std::env::var("SMSG_NODE_ID")
+                && !env_node_id.is_empty()
+            {
+                cluster.node_id = Some(env_node_id);
+            }
+            if let Ok(env_pg) = std::env::var("SMSG_POSTGRES_URL")
+                && !env_pg.is_empty()
+            {
+                cluster.postgres_url = env_pg;
+            }
+        }
+
         cfg.validate()?;
         Ok(cfg)
     }
@@ -391,11 +500,27 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.mode != "standalone" {
-            bail!(
-                "unsupported mode '{}': only 'standalone' is supported",
-                self.mode
-            );
+        match self.mode.as_str() {
+            "standalone" => {}
+            "cluster" => {
+                let cluster = self
+                    .cluster
+                    .as_ref()
+                    .context("mode = \"cluster\" requires a [cluster] configuration section")?;
+                if cluster.nats_urls.is_empty() {
+                    bail!("[cluster].nats_urls must contain at least one NATS URL");
+                }
+                if cluster.postgres_url.trim().is_empty() {
+                    bail!("[cluster].postgres_url (or SMSG_POSTGRES_URL) must be non-empty");
+                }
+            }
+            other => {
+                bail!("unsupported mode '{other}': expected 'standalone' or 'cluster'");
+            }
+        }
+        if let Some(ref addr) = self.grpc.bind {
+            addr.parse::<SocketAddr>()
+                .with_context(|| format!("invalid [grpc].bind '{addr}'"))?;
         }
         if !self.admin.insecure_dev_admin && self.effective_admin_token().is_none() {
             bail!(

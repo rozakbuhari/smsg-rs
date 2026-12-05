@@ -1,0 +1,504 @@
+use crate::cluster::{ClusterConfigStore, ClusterDlrStore, ClusterLedger, ClusterMessageLog};
+use crate::error::StoreResult;
+use crate::standalone::{
+    StandaloneConfigStore, StandaloneDlrStore, StandaloneLedger, StandaloneMessageLog,
+};
+use crate::traits::{
+    BillingEvent, ChargeReservation, ChargeSpec, ConfigStore, DlrKey, DlrOrigin, DlrReceiptRecord,
+    DlrRegistration, DlrStore, EgressDisposition, FastCharge, FilterRecord, IngressEnvelope,
+    InterceptorDirection, InterceptorRecord, LeasedPart, Ledger, MessageLog, MoRouteRecord,
+    MtRouteRecord, PartitionKey, QuotaOp, RecordId,
+};
+use smallvec::SmallVec;
+use smsg_core::{
+    Cid, Fid, GatewayError, Gid, Group, HttpConnector, MtQuotas, SmppClientConfig, Uid, User,
+};
+use std::sync::Arc;
+use std::time::Duration;
+use uuid::Uuid;
+
+/// Zero-cost polymorphic message log supporting standalone (`fjall` WAL) and cluster (NATS JetStream).
+pub enum AnyMessageLog {
+    Standalone(Arc<StandaloneMessageLog>),
+    Cluster(Arc<ClusterMessageLog>),
+}
+
+impl AnyMessageLog {
+    pub fn standalone(log: Arc<StandaloneMessageLog>) -> Arc<Self> {
+        Arc::new(Self::Standalone(log))
+    }
+
+    pub fn cluster(log: Arc<ClusterMessageLog>) -> Arc<Self> {
+        Arc::new(Self::Cluster(log))
+    }
+
+    pub fn active_segment_count(&self) -> usize {
+        match self {
+            Self::Standalone(s) => s.active_segment_count(),
+            Self::Cluster(_) => 0,
+        }
+    }
+
+    pub fn last_wal_seq(&self) -> u64 {
+        match self {
+            Self::Standalone(s) => s.last_wal_seq(),
+            Self::Cluster(_) => 0,
+        }
+    }
+
+    pub fn advance_checkpoint(&self, seq: u64) -> usize {
+        match self {
+            Self::Standalone(s) => s.advance_checkpoint(seq),
+            Self::Cluster(_) => 0,
+        }
+    }
+
+    pub async fn shutdown(&self) -> StoreResult<()> {
+        match self {
+            Self::Standalone(s) => s.shutdown().await,
+            Self::Cluster(_) => Ok(()),
+        }
+    }
+}
+
+impl MessageLog for AnyMessageLog {
+    async fn append_ingress(&self, env: IngressEnvelope) -> StoreResult<RecordId> {
+        match self {
+            Self::Standalone(s) => s.append_ingress(env).await,
+            Self::Cluster(c) => c.append_ingress(env).await,
+        }
+    }
+
+    async fn lease(
+        &self,
+        key: &PartitionKey,
+        max: usize,
+        lease_ttl: Duration,
+    ) -> StoreResult<Vec<LeasedPart>> {
+        match self {
+            Self::Standalone(s) => s.lease(key, max, lease_ttl).await,
+            Self::Cluster(c) => c.lease(key, max, lease_ttl).await,
+        }
+    }
+
+    async fn extend_lease(&self, record_id: RecordId, ttl: Duration) -> StoreResult<bool> {
+        match self {
+            Self::Standalone(s) => s.extend_lease(record_id, ttl).await,
+            Self::Cluster(c) => c.extend_lease(record_id, ttl).await,
+        }
+    }
+
+    async fn settle_egress(&self, disp: EgressDisposition) -> StoreResult<()> {
+        match self {
+            Self::Standalone(s) => s.settle_egress(disp).await,
+            Self::Cluster(c) => c.settle_egress(disp).await,
+        }
+    }
+
+    fn pending_count(&self, key: &PartitionKey) -> usize {
+        match self {
+            Self::Standalone(s) => s.pending_count(key),
+            Self::Cluster(c) => c.pending_count(key),
+        }
+    }
+}
+
+/// Zero-cost polymorphic DLR correlation store.
+pub enum AnyDlrStore {
+    Standalone(Arc<StandaloneDlrStore>),
+    Cluster(Arc<ClusterDlrStore>),
+}
+
+impl AnyDlrStore {
+    pub fn standalone(store: Arc<StandaloneDlrStore>) -> Arc<Self> {
+        Arc::new(Self::Standalone(store))
+    }
+
+    pub fn cluster(store: Arc<ClusterDlrStore>) -> Arc<Self> {
+        Arc::new(Self::Cluster(store))
+    }
+
+    pub fn active_hour_keyspace_count(&self) -> usize {
+        match self {
+            Self::Standalone(s) => s.active_hour_keyspace_count(),
+            Self::Cluster(_) => 0,
+        }
+    }
+}
+
+impl DlrStore for AnyDlrStore {
+    async fn on_submit_resp(
+        &self,
+        key: DlrKey,
+        reg: DlrRegistration,
+    ) -> StoreResult<SmallVec<[DlrReceiptRecord; 1]>> {
+        match self {
+            Self::Standalone(s) => s.on_submit_resp(key, reg).await,
+            Self::Cluster(c) => c.on_submit_resp(key, reg).await,
+        }
+    }
+
+    async fn on_receipt(
+        &self,
+        key: DlrKey,
+        receipt: DlrReceiptRecord,
+    ) -> StoreResult<Option<DlrRegistration>> {
+        match self {
+            Self::Standalone(s) => s.on_receipt(key, receipt).await,
+            Self::Cluster(c) => c.on_receipt(key, receipt).await,
+        }
+    }
+
+    async fn register_pending_msg(
+        &self,
+        msg_id: Uuid,
+        origin: DlrOrigin,
+        expiry_secs: u64,
+    ) -> StoreResult<()> {
+        match self {
+            Self::Standalone(s) => s.register_pending_msg(msg_id, origin, expiry_secs).await,
+            Self::Cluster(c) => c.register_pending_msg(msg_id, origin, expiry_secs).await,
+        }
+    }
+
+    async fn take_pending_msg(&self, msg_id: Uuid) -> StoreResult<Option<DlrOrigin>> {
+        match self {
+            Self::Standalone(s) => s.take_pending_msg(msg_id).await,
+            Self::Cluster(c) => c.take_pending_msg(msg_id).await,
+        }
+    }
+
+    async fn evict_expired_hours(&self) -> StoreResult<usize> {
+        match self {
+            Self::Standalone(s) => s.evict_expired_hours().await,
+            Self::Cluster(c) => c.evict_expired_hours().await,
+        }
+    }
+}
+
+/// Zero-cost polymorphic billing ledger.
+pub enum AnyLedger {
+    Standalone(Arc<StandaloneLedger>),
+    Cluster(Arc<ClusterLedger>),
+}
+
+impl AnyLedger {
+    pub fn standalone(ledger: Arc<StandaloneLedger>) -> Arc<Self> {
+        Arc::new(Self::Standalone(ledger))
+    }
+
+    pub fn cluster(ledger: Arc<ClusterLedger>) -> Arc<Self> {
+        Arc::new(Self::Cluster(ledger))
+    }
+
+    pub fn attach_wal_seq_provider(&self, provider: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        match self {
+            Self::Standalone(s) => s.attach_wal_seq_provider(provider),
+            Self::Cluster(_) => {}
+        }
+    }
+
+    pub fn checkpoint_wal_seq(&self) -> u64 {
+        match self {
+            Self::Standalone(s) => s.checkpoint_wal_seq(),
+            Self::Cluster(_) => 0,
+        }
+    }
+
+    pub async fn ensure_user(&self, uid: &Uid, initial: &MtQuotas) -> StoreResult<()> {
+        match self {
+            Self::Standalone(s) => s.ensure_user(uid, initial).await,
+            Self::Cluster(c) => c.ensure_user(uid, initial).await,
+        }
+    }
+
+    pub async fn checkpoint(&self, wal_seq: u64) -> StoreResult<()> {
+        match self {
+            Self::Standalone(s) => s.checkpoint_to_sqlite(wal_seq).await.map(|_| ()),
+            Self::Cluster(c) => c.flush_and_renew_leases().await,
+        }
+    }
+
+    pub async fn release_all_leases(&self) -> StoreResult<()> {
+        match self {
+            Self::Standalone(_) => Ok(()),
+            Self::Cluster(c) => c.release_all_leases().await,
+        }
+    }
+}
+
+impl Ledger for AnyLedger {
+    fn try_charge_fast(&self, uid: &Uid, spec: &ChargeSpec) -> FastCharge {
+        match self {
+            Self::Standalone(s) => s.try_charge_fast(uid, spec),
+            Self::Cluster(c) => c.try_charge_fast(uid, spec),
+        }
+    }
+
+    async fn charge_slow(
+        &self,
+        uid: &Uid,
+        spec: &ChargeSpec,
+    ) -> StoreResult<Result<ChargeReservation, GatewayError>> {
+        match self {
+            Self::Standalone(s) => s.charge_slow(uid, spec).await,
+            Self::Cluster(c) => c.charge_slow(uid, spec).await,
+        }
+    }
+
+    async fn abort_charge(&self, reservation: ChargeReservation) -> StoreResult<()> {
+        match self {
+            Self::Standalone(s) => s.abort_charge(reservation).await,
+            Self::Cluster(c) => c.abort_charge(reservation).await,
+        }
+    }
+
+    async fn settle(&self, event: BillingEvent) -> StoreResult<bool> {
+        match self {
+            Self::Standalone(s) => s.settle(event).await,
+            Self::Cluster(c) => c.settle(event).await,
+        }
+    }
+
+    async fn apply_quota_change(&self, uid: &Uid, op: QuotaOp) -> StoreResult<MtQuotas> {
+        match self {
+            Self::Standalone(s) => s.apply_quota_change(uid, op).await,
+            Self::Cluster(c) => c.apply_quota_change(uid, op).await,
+        }
+    }
+
+    fn get_quotas(&self, uid: &Uid) -> Option<MtQuotas> {
+        match self {
+            Self::Standalone(s) => s.get_quotas(uid),
+            Self::Cluster(c) => c.get_quotas(uid),
+        }
+    }
+}
+
+/// Zero-cost polymorphic configuration store.
+pub enum AnyConfigStore {
+    Standalone(Arc<StandaloneConfigStore>),
+    Cluster(Arc<ClusterConfigStore>),
+}
+
+impl AnyConfigStore {
+    pub fn standalone(store: Arc<StandaloneConfigStore>) -> Arc<Self> {
+        Arc::new(Self::Standalone(store))
+    }
+
+    pub fn cluster(store: Arc<ClusterConfigStore>) -> Arc<Self> {
+        Arc::new(Self::Cluster(store))
+    }
+}
+
+impl ConfigStore for AnyConfigStore {
+    async fn upsert_group(&self, group: &Group) -> StoreResult<()> {
+        match self {
+            Self::Standalone(s) => s.upsert_group(group).await,
+            Self::Cluster(c) => c.upsert_group(group).await,
+        }
+    }
+
+    async fn get_group(&self, gid: &Gid) -> StoreResult<Option<Group>> {
+        match self {
+            Self::Standalone(s) => s.get_group(gid).await,
+            Self::Cluster(c) => c.get_group(gid).await,
+        }
+    }
+
+    async fn list_groups(&self) -> StoreResult<Vec<Group>> {
+        match self {
+            Self::Standalone(s) => s.list_groups().await,
+            Self::Cluster(c) => c.list_groups().await,
+        }
+    }
+
+    async fn delete_group(&self, gid: &Gid) -> StoreResult<bool> {
+        match self {
+            Self::Standalone(s) => s.delete_group(gid).await,
+            Self::Cluster(c) => c.delete_group(gid).await,
+        }
+    }
+
+    async fn upsert_user(&self, user: &User) -> StoreResult<()> {
+        match self {
+            Self::Standalone(s) => s.upsert_user(user).await,
+            Self::Cluster(c) => c.upsert_user(user).await,
+        }
+    }
+
+    async fn get_user(&self, uid: &Uid) -> StoreResult<Option<User>> {
+        match self {
+            Self::Standalone(s) => s.get_user(uid).await,
+            Self::Cluster(c) => c.get_user(uid).await,
+        }
+    }
+
+    async fn get_user_by_username(&self, username: &str) -> StoreResult<Option<User>> {
+        match self {
+            Self::Standalone(s) => s.get_user_by_username(username).await,
+            Self::Cluster(c) => c.get_user_by_username(username).await,
+        }
+    }
+
+    async fn list_users(&self) -> StoreResult<Vec<User>> {
+        match self {
+            Self::Standalone(s) => s.list_users().await,
+            Self::Cluster(c) => c.list_users().await,
+        }
+    }
+
+    async fn delete_user(&self, uid: &Uid) -> StoreResult<bool> {
+        match self {
+            Self::Standalone(s) => s.delete_user(uid).await,
+            Self::Cluster(c) => c.delete_user(uid).await,
+        }
+    }
+
+    async fn upsert_smpp_connector(&self, cfg: &SmppClientConfig) -> StoreResult<()> {
+        match self {
+            Self::Standalone(s) => s.upsert_smpp_connector(cfg).await,
+            Self::Cluster(c) => c.upsert_smpp_connector(cfg).await,
+        }
+    }
+
+    async fn get_smpp_connector(&self, cid: &Cid) -> StoreResult<Option<SmppClientConfig>> {
+        match self {
+            Self::Standalone(s) => s.get_smpp_connector(cid).await,
+            Self::Cluster(c) => c.get_smpp_connector(cid).await,
+        }
+    }
+
+    async fn list_smpp_connectors(&self) -> StoreResult<Vec<SmppClientConfig>> {
+        match self {
+            Self::Standalone(s) => s.list_smpp_connectors().await,
+            Self::Cluster(c) => c.list_smpp_connectors().await,
+        }
+    }
+
+    async fn delete_smpp_connector(&self, cid: &Cid) -> StoreResult<bool> {
+        match self {
+            Self::Standalone(s) => s.delete_smpp_connector(cid).await,
+            Self::Cluster(c) => c.delete_smpp_connector(cid).await,
+        }
+    }
+
+    async fn upsert_http_connector(&self, cfg: &HttpConnector) -> StoreResult<()> {
+        match self {
+            Self::Standalone(s) => s.upsert_http_connector(cfg).await,
+            Self::Cluster(c) => c.upsert_http_connector(cfg).await,
+        }
+    }
+
+    async fn get_http_connector(&self, cid: &Cid) -> StoreResult<Option<HttpConnector>> {
+        match self {
+            Self::Standalone(s) => s.get_http_connector(cid).await,
+            Self::Cluster(c) => c.get_http_connector(cid).await,
+        }
+    }
+
+    async fn list_http_connectors(&self) -> StoreResult<Vec<HttpConnector>> {
+        match self {
+            Self::Standalone(s) => s.list_http_connectors().await,
+            Self::Cluster(c) => c.list_http_connectors().await,
+        }
+    }
+
+    async fn delete_http_connector(&self, cid: &Cid) -> StoreResult<bool> {
+        match self {
+            Self::Standalone(s) => s.delete_http_connector(cid).await,
+            Self::Cluster(c) => c.delete_http_connector(cid).await,
+        }
+    }
+
+    async fn upsert_filter(&self, record: &FilterRecord) -> StoreResult<()> {
+        match self {
+            Self::Standalone(s) => s.upsert_filter(record).await,
+            Self::Cluster(c) => c.upsert_filter(record).await,
+        }
+    }
+
+    async fn list_filters(&self) -> StoreResult<Vec<FilterRecord>> {
+        match self {
+            Self::Standalone(s) => s.list_filters().await,
+            Self::Cluster(c) => c.list_filters().await,
+        }
+    }
+
+    async fn delete_filter(&self, fid: &Fid) -> StoreResult<bool> {
+        match self {
+            Self::Standalone(s) => s.delete_filter(fid).await,
+            Self::Cluster(c) => c.delete_filter(fid).await,
+        }
+    }
+
+    async fn upsert_mt_route(&self, record: &MtRouteRecord) -> StoreResult<()> {
+        match self {
+            Self::Standalone(s) => s.upsert_mt_route(record).await,
+            Self::Cluster(c) => c.upsert_mt_route(record).await,
+        }
+    }
+
+    async fn list_mt_routes(&self) -> StoreResult<Vec<MtRouteRecord>> {
+        match self {
+            Self::Standalone(s) => s.list_mt_routes().await,
+            Self::Cluster(c) => c.list_mt_routes().await,
+        }
+    }
+
+    async fn delete_mt_route(&self, order: u32) -> StoreResult<bool> {
+        match self {
+            Self::Standalone(s) => s.delete_mt_route(order).await,
+            Self::Cluster(c) => c.delete_mt_route(order).await,
+        }
+    }
+
+    async fn upsert_mo_route(&self, record: &MoRouteRecord) -> StoreResult<()> {
+        match self {
+            Self::Standalone(s) => s.upsert_mo_route(record).await,
+            Self::Cluster(c) => c.upsert_mo_route(record).await,
+        }
+    }
+
+    async fn list_mo_routes(&self) -> StoreResult<Vec<MoRouteRecord>> {
+        match self {
+            Self::Standalone(s) => s.list_mo_routes().await,
+            Self::Cluster(c) => c.list_mo_routes().await,
+        }
+    }
+
+    async fn delete_mo_route(&self, order: u32) -> StoreResult<bool> {
+        match self {
+            Self::Standalone(s) => s.delete_mo_route(order).await,
+            Self::Cluster(c) => c.delete_mo_route(order).await,
+        }
+    }
+
+    async fn upsert_interceptor(&self, record: &InterceptorRecord) -> StoreResult<()> {
+        match self {
+            Self::Standalone(s) => s.upsert_interceptor(record).await,
+            Self::Cluster(c) => c.upsert_interceptor(record).await,
+        }
+    }
+
+    async fn list_interceptors(
+        &self,
+        direction: InterceptorDirection,
+    ) -> StoreResult<Vec<InterceptorRecord>> {
+        match self {
+            Self::Standalone(s) => s.list_interceptors(direction).await,
+            Self::Cluster(c) => c.list_interceptors(direction).await,
+        }
+    }
+
+    async fn delete_interceptor(
+        &self,
+        direction: InterceptorDirection,
+        order: u32,
+    ) -> StoreResult<bool> {
+        match self {
+            Self::Standalone(s) => s.delete_interceptor(direction, order).await,
+            Self::Cluster(c) => c.delete_interceptor(direction, order).await,
+        }
+    }
+}

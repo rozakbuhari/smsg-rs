@@ -21,6 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 smsg-core.workspace = true
 smsg-engine.workspace = true
+smsg-grpc.workspace = true
 smsg-http.workspace = true
 smsg-router.workspace = true
 smsg-sim.workspace = true

@@ -1,3 +1,4 @@
+use crate::cluster_ha::ClusterEsmeRouter;
 use crate::config::EngineConfig;
 use crate::interceptor::{InterceptOutcome, InterceptorClient};
 use crate::privacy::redact_content;
@@ -10,7 +11,7 @@ use smsg_core::{Cid, CustomTlv, MoConnectorRef, RoutableMo, TlvValueType};
 use smsg_router::{
     FilterContext, GatewaySnapshot, MoRouteKind, SnapshotStore, select_mo_connector,
 };
-use smsg_smpp::{DeliverSm, InboundPdu, SmppServerRegistry, Tlv, find_tlv, tlv_tag};
+use smsg_smpp::{DeliverError, DeliverSm, InboundPdu, SmppServerRegistry, Tlv, find_tlv, tlv_tag};
 use smsg_sms::{MoReassembler, detect_multipart};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +24,7 @@ use uuid::Uuid;
 /// 3. Resolves `MORoutingTable` (`Default`, `Static`, `RandomRoundrobin`, sequential `Failover`).
 /// 4. SMPP Server targets receive raw segments; HTTP targets receive reassembled single messages
 ///    via `MoReassembler` (any-order safe) and `deliverSmThrower`.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_inbound_mo(
     cid: &Cid,
     inbound: InboundPdu,
@@ -30,6 +32,7 @@ pub async fn handle_inbound_mo(
     interceptor_client: &Arc<InterceptorClient>,
     mo_reassembler: &Arc<MoReassembler>,
     smpp_registry: &Arc<SmppServerRegistry>,
+    cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     config: &EngineConfig,
 ) {
     let (mut routable, sar, raw_tlvs) = extract_routable_mo(cid, &inbound);
@@ -82,6 +85,7 @@ pub async fn handle_inbound_mo(
                 &snapshot,
                 mo_reassembler,
                 smpp_registry,
+                cluster_esme_router,
                 config,
             )
             .await;
@@ -91,6 +95,7 @@ pub async fn handle_inbound_mo(
                 MoConnectorRef::Http(http_cid) => snapshot.http_connectors.contains_key(http_cid),
                 MoConnectorRef::Smpps(sys_id) => {
                     smpp_registry.active_bind_count(sys_id.as_str()) > 0
+                        || cluster_esme_router.is_some()
                 }
             });
             if let Some(target) = target {
@@ -102,6 +107,7 @@ pub async fn handle_inbound_mo(
                     &snapshot,
                     mo_reassembler,
                     smpp_registry,
+                    cluster_esme_router,
                     config,
                 )
                 .await;
@@ -119,6 +125,7 @@ async fn dispatch_mo_failover(
     snapshot: &GatewaySnapshot,
     mo_reassembler: &Arc<MoReassembler>,
     smpp_registry: &Arc<SmppServerRegistry>,
+    cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     config: &EngineConfig,
 ) {
     // For HTTP FailoverMO, reassemble once before trying HTTP connectors sequentially.
@@ -146,7 +153,14 @@ async fn dispatch_mo_failover(
     } else {
         for target in targets {
             if let MoConnectorRef::Smpps(system_id) = target
-                && deliver_mo_to_smpps(system_id, routable, raw_tlvs, smpp_registry).await
+                && deliver_mo_to_smpps(
+                    system_id,
+                    routable,
+                    raw_tlvs,
+                    smpp_registry,
+                    cluster_esme_router,
+                )
+                .await
             {
                 return;
             }
@@ -164,12 +178,20 @@ async fn dispatch_mo_target(
     snapshot: &GatewaySnapshot,
     mo_reassembler: &Arc<MoReassembler>,
     smpp_registry: &Arc<SmppServerRegistry>,
+    cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     config: &EngineConfig,
 ) {
     match target {
         MoConnectorRef::Smpps(system_id) => {
             // SMPP Server targets always receive raw segments directly without reassembly.
-            let _ = deliver_mo_to_smpps(system_id, routable, raw_tlvs, smpp_registry).await;
+            let _ = deliver_mo_to_smpps(
+                system_id,
+                routable,
+                raw_tlvs,
+                smpp_registry,
+                cluster_esme_router,
+            )
+            .await;
         }
         MoConnectorRef::Http(http_cid) => {
             let Some(http_conn) = snapshot.http_connectors.get(http_cid) else {
@@ -228,6 +250,7 @@ async fn deliver_mo_to_smpps(
     routable: &RoutableMo,
     raw_tlvs: &[Tlv],
     smpp_registry: &Arc<SmppServerRegistry>,
+    cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
 ) -> bool {
     let mut tlvs = raw_tlvs.to_vec();
     for custom in &routable.custom_tlvs {
@@ -260,12 +283,25 @@ async fn deliver_mo_to_smpps(
     };
 
     match smpp_registry
-        .deliver_to_user(system_id.as_str(), pdu, Duration::from_secs(30))
+        .deliver_to_user(system_id.as_str(), pdu.clone(), Duration::from_secs(30))
         .await
     {
         Ok(status) => {
             debug!(system_id = %system_id, ?status, "delivered MO to SMPP Server user");
             status.is_ok()
+        }
+        Err(DeliverError::NoBoundReceiver(_)) if cluster_esme_router.is_some() => {
+            let router = cluster_esme_router.expect("checked is_some");
+            match router.publish_deliver_sm(system_id.as_str(), &pdu).await {
+                Ok(()) => {
+                    debug!(system_id = %system_id, "forwarded MO via ClusterEsmeRouter");
+                    true
+                }
+                Err(err) => {
+                    warn!(system_id = %system_id, error = %err, "failed to forward MO via ClusterEsmeRouter");
+                    false
+                }
+            }
         }
         Err(err) => {
             warn!(system_id = %system_id, error = %err, "failed to deliver MO to SMPP Server user");

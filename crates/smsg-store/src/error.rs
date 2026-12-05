@@ -27,6 +27,12 @@ pub enum StoreError {
     #[error("storage flusher channel closed")]
     ChannelClosed,
 
+    #[error("NATS error: {0}")]
+    Nats(String),
+
+    #[error("cluster storage error: {0}")]
+    Cluster(String),
+
     #[error("internal storage error: {0}")]
     Internal(String),
 }

@@ -1,0 +1,57 @@
+# smsg — Active-Active Cluster Production Configuration
+mode = "cluster"
+data_dir = "/var/lib/smsg"
+
+[http]
+legacy_bind = "0.0.0.0:1401"
+rest_bind = "0.0.0.0:1402"
+
+[smpp_server]
+bind = "0.0.0.0:2775"
+system_id = "smsg"
+bind_timeout_secs = 30
+enquire_link_interval_secs = 30
+inactivity_timeout_secs = 300
+response_timeout_secs = 60
+pdu_read_timeout_secs = 10
+max_unauthenticated_conns = 256
+
+[grpc]
+bind = "0.0.0.0:50051"
+
+[admin]
+bind = "0.0.0.0:8991"
+# Override in production via SMSG_ADMIN_TOKEN environment variable.
+token = "change-me-to-a-strong-random-token"
+insecure_dev_admin = false
+
+[cluster]
+# Override per node via SMSG_NODE_ID environment variable.
+node_id = "smsg-1"
+nats_urls = [
+    "nats://nats-1:4222",
+    "nats://nats-2:4222",
+    "nats://nats-3:4222",
+]
+postgres_url = "postgres://smsg:smsg@postgres:5432/smsg"
+stream_replicas = 3
+lease_ttl_secs = 15
+credit_lease_chunk = 100
+
+[security]
+allow_private_webhooks = false
+allowed_webhook_cidrs = []
+
+[compat]
+jasmin_rest_quirks = true
+long_content_max_parts = 5
+long_content_split = "sar"
+dlr_pdu_mode = "deliver_sm"
+smpp_receipt_on_success_submit_sm_resp = false
+billing_http = true
+billing_smpps = true
+
+[logging]
+level = "info"
+json = true
+log_privacy = true

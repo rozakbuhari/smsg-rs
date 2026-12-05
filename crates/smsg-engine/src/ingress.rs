@@ -19,8 +19,8 @@ use smsg_router::{
 use smsg_smpp::SmppTime;
 use smsg_sms::{SmsSegment, encode_text, split_sms, validate_data_coding};
 use smsg_store::{
-    ChargeReservation, ChargeSpec, ConfigStore, DlrOrigin, FastCharge, IngressEnvelope, Ledger,
-    MessageLog, MtPart, StandaloneConfigStore, StandaloneLedger, StandaloneMessageLog,
+    AnyConfigStore, AnyLedger, AnyMessageLog, ChargeReservation, ChargeSpec, ConfigStore,
+    DlrOrigin, FastCharge, IngressEnvelope, Ledger, MessageLog, MtPart,
 };
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -184,9 +184,9 @@ fn next_sar_ref() -> u16 {
 pub(crate) struct IngressContext<'a> {
     pub config: &'a EngineConfig,
     pub snapshots: &'a Arc<SnapshotStore>,
-    pub message_log: &'a Arc<StandaloneMessageLog>,
-    pub ledger: &'a Arc<StandaloneLedger>,
-    pub config_store: &'a Arc<StandaloneConfigStore>,
+    pub message_log: &'a Arc<AnyMessageLog>,
+    pub ledger: &'a Arc<AnyLedger>,
+    pub config_store: &'a Arc<AnyConfigStore>,
     pub auth_cache: &'a Arc<AuthCache>,
     pub connectors: &'a Arc<ConnectorManager>,
     pub interceptor_client: &'a Arc<InterceptorClient>,
@@ -595,7 +595,7 @@ async fn authenticate_user<'a>(
 pub(crate) fn schedule_md5_upgrade(
     mut user: User,
     plain_password: String,
-    config_store: Arc<StandaloneConfigStore>,
+    config_store: Arc<AnyConfigStore>,
     snapshots: Arc<SnapshotStore>,
 ) {
     tokio::spawn(async move {
@@ -979,7 +979,7 @@ fn compute_expires_at(validity_period: Option<&str>, now: DateTime<Utc>) -> Opti
 }
 
 async fn reserve_charge(
-    ledger: &Arc<StandaloneLedger>,
+    ledger: &Arc<AnyLedger>,
     uid: &Uid,
     bill: &smsg_router::SubmitSmBill,
 ) -> Result<Option<ChargeReservation>, GatewayError> {
@@ -1008,7 +1008,7 @@ async fn reserve_charge(
 }
 
 /// Helper to read `MtQuotas` from live ledger or snapshot fallback.
-pub fn effective_quotas(ledger: &StandaloneLedger, user: &User) -> MtQuotas {
+pub fn effective_quotas(ledger: &AnyLedger, user: &User) -> MtQuotas {
     ledger
         .get_quotas(&user.uid)
         .unwrap_or_else(|| user.mt.quotas.clone())

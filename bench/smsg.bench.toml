@@ -16,6 +16,9 @@ response_timeout_secs = 60
 pdu_read_timeout_secs = 10
 max_unauthenticated_conns = 1024
 
+[grpc]
+bind = "127.0.0.1:50051"
+
 [admin]
 bind = "127.0.0.1:8991"
 insecure_dev_admin = true

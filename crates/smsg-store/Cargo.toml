@@ -6,12 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+async-nats.workspace = true
 bincode.workspace = true
+blake3.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 compact_str.workspace = true
 fjall.workspace = true
 futures-core.workspace = true
+futures-util.workspace = true
 moka.workspace = true
 parking_lot.workspace = true
 serde.workspace = true

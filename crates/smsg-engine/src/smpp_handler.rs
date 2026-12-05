@@ -81,6 +81,12 @@ impl SmppServerHandler for EngineSmppServerHandler {
             );
         }
 
+        if matches!(mode, BindMode::Receiver | BindMode::Transceiver)
+            && let Some(ref router) = self.engine.cluster_esme_router
+        {
+            router.notify_bind(req.system_id.as_str());
+        }
+
         debug!(uid = %user.uid, system_id = %req.system_id, ?mode, %peer_addr, "SMPP bind authenticated");
         BindAuthResult::Ok {
             uid: CompactString::new(user.uid.as_str()),

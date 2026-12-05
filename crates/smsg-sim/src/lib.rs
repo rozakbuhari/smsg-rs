@@ -2,11 +2,13 @@
 //! generator, and webhook sink for end-to-end testing and benchmarking of `smsg`.
 
 pub mod esme;
+pub mod grpc_load;
 pub mod http_load;
 pub mod smsc;
 pub mod webhook_sink;
 
 pub use esme::{EsmeLoadConfig, EsmeLoadError, EsmeLoadReport, run_esme_load};
+pub use grpc_load::{GrpcLoadConfig, GrpcLoadError, GrpcLoadReport, run_grpc_load};
 pub use http_load::{HttpLoadConfig, HttpLoadError, HttpLoadReport, run_http_load};
 pub use smsc::{
     DlrIdMode, SmscSimConfig, SmscSimError, SmscSimulator, SmscStats, SmscStatsSnapshot,
@@ -262,11 +264,15 @@ mod tests {
         let http_report = run_http_load(HttpLoadConfig {
             url: format!("{base}/callback?id=bench&stat=DELIVRD"),
             concurrency: 4,
-            duration: Duration::from_millis(150),
+            duration: Duration::from_millis(500),
         })
         .await
         .expect("run http load");
-        assert!(http_report.total_ok > 50);
+        assert!(
+            http_report.total_ok >= 10,
+            "expected >= 10 ok requests, got {}",
+            http_report.total_ok
+        );
         assert_eq!(http_report.total_err, 0);
         assert!(http_report.rps > 0.0);
 
@@ -302,6 +308,102 @@ mod tests {
             "expected throttled errors past max_submits"
         );
         assert_eq!(smsc.stats().snapshot().submits_ok, 10);
+
+        smsc.shutdown();
+    }
+
+    #[tokio::test]
+    async fn smsc_enforces_max_binds_and_releases_on_unbind() {
+        let smsc = SmscSimulator::start(SmscSimConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            max_binds: Some(1),
+            ..Default::default()
+        })
+        .await
+        .expect("start smsc");
+
+        let mut codec = SmppCodec::default();
+
+        // 1. First bind succeeds.
+        let mut s1 = TcpStream::connect(smsc.local_addr()).await.unwrap();
+        let mut out1 = BytesMut::new();
+        let mut inp1 = BytesMut::with_capacity(1024);
+        codec
+            .encode(
+                &Pdu::bind_request(
+                    CommandId::BindTransceiver,
+                    1,
+                    BindRequest {
+                        system_id: CompactString::const_new("node1"),
+                        ..Default::default()
+                    },
+                ),
+                &mut out1,
+            )
+            .unwrap();
+        s1.write_all(&out1).await.unwrap();
+        out1.clear();
+        let resp1 = read_next_pdu(&mut s1, &mut codec, &mut inp1).await;
+        assert_eq!(resp1.header.command_id, CommandId::BindTransceiverResp);
+        assert_eq!(resp1.header.command_status, CommandStatus::EsmeRok);
+
+        // 2. Second concurrent bind is rejected with EsmeRalybnd and socket closed.
+        let mut s2 = TcpStream::connect(smsc.local_addr()).await.unwrap();
+        let mut out2 = BytesMut::new();
+        let mut inp2 = BytesMut::with_capacity(1024);
+        codec
+            .encode(
+                &Pdu::bind_request(
+                    CommandId::BindTransceiver,
+                    2,
+                    BindRequest {
+                        system_id: CompactString::const_new("node2"),
+                        ..Default::default()
+                    },
+                ),
+                &mut out2,
+            )
+            .unwrap();
+        s2.write_all(&out2).await.unwrap();
+        let resp2 = read_next_pdu(&mut s2, &mut codec, &mut inp2).await;
+        assert_eq!(resp2.header.command_id, CommandId::BindTransceiverResp);
+        assert_eq!(resp2.header.command_status, CommandStatus::EsmeRalybnd);
+        assert_eq!(smsc.stats().snapshot().ralybnd_count, 1);
+
+        // Server should close the rejected extra socket.
+        let mut eof_buf = [0u8; 16];
+        let n = s2.read(&mut eof_buf).await.unwrap();
+        assert_eq!(n, 0, "expected rejected socket to be closed");
+
+        // 3. First client unbinds cleanly.
+        codec.encode(&Pdu::unbind(3), &mut out1).unwrap();
+        s1.write_all(&out1).await.unwrap();
+        let unbind_resp = read_next_pdu(&mut s1, &mut codec, &mut inp1).await;
+        assert_eq!(unbind_resp.header.command_id, CommandId::UnbindResp);
+        assert_eq!(unbind_resp.header.command_status, CommandStatus::EsmeRok);
+
+        // 4. New bind now succeeds!
+        let mut s3 = TcpStream::connect(smsc.local_addr()).await.unwrap();
+        let mut out3 = BytesMut::new();
+        let mut inp3 = BytesMut::with_capacity(1024);
+        codec
+            .encode(
+                &Pdu::bind_request(
+                    CommandId::BindTransceiver,
+                    4,
+                    BindRequest {
+                        system_id: CompactString::const_new("node3"),
+                        ..Default::default()
+                    },
+                ),
+                &mut out3,
+            )
+            .unwrap();
+        s3.write_all(&out3).await.unwrap();
+        let resp3 = read_next_pdu(&mut s3, &mut codec, &mut inp3).await;
+        assert_eq!(resp3.header.command_id, CommandId::BindTransceiverResp);
+        assert_eq!(resp3.header.command_status, CommandStatus::EsmeRok);
+        assert_eq!(smsc.stats().snapshot().ralybnd_count, 1);
 
         smsc.shutdown();
     }

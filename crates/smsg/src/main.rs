@@ -7,8 +7,8 @@ use smsg_core::PasswordHash;
 use smsg_engine::GatewayEngine;
 use smsg_http::{admin_router, bind_reuseport_listener, legacy_router, rest_router};
 use smsg_sim::{
-    EsmeLoadConfig, HttpLoadConfig, SmscSimConfig, SmscSimulator, WebhookSink, run_esme_load,
-    run_http_load,
+    EsmeLoadConfig, GrpcLoadConfig, HttpLoadConfig, SmscSimConfig, SmscSimulator, WebhookSink,
+    run_esme_load, run_grpc_load, run_http_load,
 };
 use smsg_smpp::{ReloadableServerTls, SmppServer};
 use std::net::SocketAddr;
@@ -31,13 +31,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run the SMS gateway server (Legacy HTTP, REST/v2, Admin, SMPP Server).
+    /// Run the SMS gateway server (Legacy HTTP, REST/v2, Admin, SMPP Server, optional gRPC v2).
     Run {
         /// Path to TOML configuration file.
         #[arg(short = 'c', long = "config")]
         config: PathBuf,
     },
-    /// Built-in simulators and load generators (SMSC, ESME, HTTP, webhook sink).
+    /// Built-in simulators and load generators (SMSC, ESME, HTTP, gRPC, webhook sink).
     Sim {
         #[command(subcommand)]
         sim: SimCommands,
@@ -96,6 +96,25 @@ enum SimCommands {
         concurrency: usize,
         #[arg(long = "duration-secs", default_value_t = 10)]
         duration_secs: u64,
+    },
+    /// Run a bidirectional streaming gRPC v2 load generator.
+    Grpc {
+        #[arg(long, default_value = "http://127.0.0.1:50051")]
+        target: String,
+        #[arg(long, default_value = "bench")]
+        username: String,
+        #[arg(long, default_value = "benchpw")]
+        password: String,
+        #[arg(long, default_value_t = 8)]
+        streams: usize,
+        #[arg(long, default_value_t = 64)]
+        in_flight: usize,
+        #[arg(long, default_value_t = 10)]
+        duration_secs: u64,
+        #[arg(long, default_value = "628123456789")]
+        to: String,
+        #[arg(long, default_value = "hello")]
+        content: String,
     },
     /// Start an HTTP DLR/MO webhook sink server.
     Sink {
@@ -195,9 +214,26 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
     init_tracing(&app_cfg.logging.level, app_cfg.logging.json);
 
     let engine_cfg = app_cfg.to_engine_config()?;
-    let engine = GatewayEngine::open(&app_cfg.data_dir, engine_cfg)
-        .await
-        .context("failed to initialize GatewayEngine")?;
+    let engine = if app_cfg.mode == "cluster" {
+        let cluster_cfg = app_cfg
+            .cluster
+            .as_ref()
+            .context("mode = \"cluster\" requires [cluster] configuration")?
+            .to_store_config();
+        info!(
+            node_id = %cluster_cfg.node_id,
+            nats_urls = ?cluster_cfg.nats_urls,
+            stream_replicas = cluster_cfg.stream_replicas,
+            "starting GatewayEngine in cluster mode"
+        );
+        GatewayEngine::open_cluster(cluster_cfg, engine_cfg)
+            .await
+            .context("failed to initialize GatewayEngine in cluster mode")?
+    } else {
+        GatewayEngine::open(&app_cfg.data_dir, engine_cfg)
+            .await
+            .context("failed to initialize GatewayEngine")?
+    };
 
     app_cfg.apply_bootstrap(&engine).await?;
 
@@ -313,6 +349,23 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
         None
     };
 
+    // 6. Optional gRPC v2 Server
+    let grpc_task = if let Some(ref raw_addr) = app_cfg.grpc.bind {
+        let grpc_addr: SocketAddr = raw_addr
+            .parse()
+            .with_context(|| format!("invalid [grpc].bind '{raw_addr}'"))?;
+        let grpc_engine = engine.clone();
+        let grpc_cancel = cancel.clone();
+        info!(%grpc_addr, "gRPC v2 API listening");
+        Some(tokio::spawn(async move {
+            if let Err(err) = smsg_grpc::serve_grpc(grpc_addr, grpc_engine, grpc_cancel).await {
+                error!(error = %err, "gRPC v2 server error");
+            }
+        }))
+    } else {
+        None
+    };
+
     wait_for_shutdown_signal().await;
     info!("shutdown signal received; draining servers and engine");
     cancel.cancel();
@@ -322,6 +375,9 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
     let _ = admin_task.await;
     let _ = smpp_task.await;
     if let Some(t) = smpp_tls_task {
+        let _ = t.await;
+    }
+    if let Some(t) = grpc_task {
         let _ = t.await;
     }
 
@@ -395,6 +451,30 @@ async fn cmd_sim(sim: SimCommands) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
+        SimCommands::Grpc {
+            target,
+            username,
+            password,
+            streams,
+            in_flight,
+            duration_secs,
+            to,
+            content,
+        } => {
+            let report = run_grpc_load(GrpcLoadConfig {
+                target,
+                username,
+                password,
+                streams,
+                in_flight_per_stream: in_flight,
+                duration: Duration::from_secs(duration_secs),
+                to,
+                content,
+            })
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
         SimCommands::Sink { bind } => {
             let sink = WebhookSink::start(bind).await?;
             info!(url = %sink.base_url(), "Webhook sink running (Ctrl+C to stop)");
@@ -451,6 +531,7 @@ insecure_dev_admin = false
             let cfg = AppConfig::load(&bench).expect("bench/smsg.bench.toml should parse");
             assert!(cfg.admin.insecure_dev_admin);
             assert!(cfg.security.allow_private_webhooks);
+            assert_eq!(cfg.grpc.bind.as_deref(), Some("127.0.0.1:50051"));
             assert_eq!(cfg.bootstrap.users.len(), 1);
             assert_eq!(cfg.bootstrap.smpp_connectors.len(), 1);
             assert_eq!(cfg.bootstrap.mt_routes.len(), 1);
@@ -459,6 +540,87 @@ insecure_dev_admin = false
         if example.exists() {
             let cfg = AppConfig::load(&example).expect("config/smsg.example.toml should parse");
             assert_eq!(cfg.mode, "standalone");
+            assert_eq!(cfg.grpc.bind.as_deref(), Some("127.0.0.1:50051"));
+        }
+        let cluster_example = workspace_root.join("deploy/config/smsg-cluster.toml");
+        if cluster_example.exists() {
+            let cfg = AppConfig::load(&cluster_example)
+                .expect("deploy/config/smsg-cluster.toml should parse");
+            assert_eq!(cfg.mode, "cluster");
+            assert_eq!(cfg.grpc.bind.as_deref(), Some("0.0.0.0:50051"));
+            let store_cfg = cfg
+                .cluster
+                .as_ref()
+                .expect("cluster section present")
+                .to_store_config();
+            assert_eq!(store_cfg.nats_urls.len(), 3);
+            assert_eq!(store_cfg.stream_replicas, 3);
+            assert_eq!(store_cfg.lease_ttl_secs, 15);
+            assert_eq!(store_cfg.credit_lease_chunk.micros(), 100_000_000);
+        }
+    }
+
+    #[test]
+    fn cluster_mode_validation_requires_cluster_section_and_urls() {
+        let tmp = std::env::temp_dir().join("smsg-test-cluster-missing.toml");
+        std::fs::write(
+            &tmp,
+            r#"
+mode = "cluster"
+[admin]
+insecure_dev_admin = true
+"#,
+        )
+        .unwrap();
+        let res = AppConfig::load(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(res.is_err());
+
+        let tmp2 = std::env::temp_dir().join("smsg-test-cluster-empty-nats.toml");
+        std::fs::write(
+            &tmp2,
+            r#"
+mode = "cluster"
+[admin]
+insecure_dev_admin = true
+[cluster]
+nats_urls = []
+postgres_url = "postgres://smsg:smsg@127.0.0.1:5432/smsg"
+"#,
+        )
+        .unwrap();
+        let res2 = AppConfig::load(&tmp2);
+        let _ = std::fs::remove_file(&tmp2);
+        assert!(res2.is_err());
+    }
+
+    #[test]
+    fn cli_parses_sim_grpc_defaults() {
+        let cli = Cli::try_parse_from(["smsg", "sim", "grpc"]).expect("parse sim grpc");
+        match cli.command {
+            Commands::Sim {
+                sim:
+                    SimCommands::Grpc {
+                        target,
+                        username,
+                        password,
+                        streams,
+                        in_flight,
+                        duration_secs,
+                        to,
+                        content,
+                    },
+            } => {
+                assert_eq!(target, "http://127.0.0.1:50051");
+                assert_eq!(username, "bench");
+                assert_eq!(password, "benchpw");
+                assert_eq!(streams, 8);
+                assert_eq!(in_flight, 64);
+                assert_eq!(duration_secs, 10);
+                assert_eq!(to, "628123456789");
+                assert_eq!(content, "hello");
+            }
+            _ => panic!("expected SimCommands::Grpc"),
         }
     }
 }

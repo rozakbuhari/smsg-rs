@@ -1,4 +1,6 @@
-# smsg-rs Milestone 1 — Verification & Benchmark Results
+# smsg-rs Verification & Benchmark Results (Milestones 1–2)
+
+# Milestone 1 — Standalone Engine
 
 **Date:** 2026-12-05
 **Host:** `MSI-UBUNTU` — Intel Core i7-14700K (28 logical CPUs), Ubuntu 26.04.1 LTS (`Linux 7.0.0-44-generic x86_64`), NVMe SSD
@@ -59,3 +61,72 @@ Gateway strictly pinned to 8 logical CPUs (`taskset -c 0-7 ./target/release/smsg
 | **Gate 1 — SMPP Steady-State Ingest → Durable WAL → 8-Bind SMSC Egress** (30s, 8 binds × 64 window) | `>= 100,000 msg/s`, `p99 < 5 ms`, `RSS < 1.0 GB` | **119,870 msg/s** (3,596,833 ingested / 3,596,798 egressed, 0 errors), **p50 0.51 ms / p95 0.95 ms / p99 3.35 ms**, **420 MiB RSS**, `pending=0`, `active_wal_segments=1` | **PASS** |
 | **Gate 1B — SMPP Peak Uncapped Ingest Burst** (30s, 8 binds × 256 window, `--rate 0`) | Informational ceiling | **262,151 msg/s** (7,867,046 messages, 0 errors) | **INFO** |
 | **Gate 2 — HTTP `/send` → Durable WAL → Egress** (30s, `oha -c 128`) | `>= 50,000 RPS`, `p99 < 10 ms` | **191,327 RPS** (5,740,592 requests), **p50 0.49 ms / p95 1.57 ms / p99 2.64 ms / p99.9 5.79 ms** | **PASS (3.8× above gate)** |
+
+
+---
+---
+
+# smsg-rs Milestone 2 — Active-Active Cluster, gRPC v2 & HA Failover Results
+
+**Date:** 2026-12-05 · same host and toolchain as Milestone 1 · Docker `29.10.1` (`nats:2.11-alpine -js`, `postgres:17-alpine`)
+
+## 5. Automated Quality, Policy & Test Suite
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | **PASS** |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** (0 warnings) |
+| `cargo deny check` | **PASS** (`advisories ok, bans ok, licenses ok, sources ok`; `async-nats` built with `ring` only, no `curve25519-dalek`) |
+| `cargo nextest run --workspace` | **PASS — 134/134 across 23 binaries, 0 skipped**, run twice back-to-back (≈62 s each, including 10 real Docker NATS/Postgres containers started in parallel) |
+
+## 6. Real Docker Multi-Node Cluster HA & Chaos Suite (`crates/smsg-engine/tests/cluster_ha_and_chaos.rs`)
+
+Each test starts its own `nats:2.11-alpine -js` and `postgres:17-alpine` containers and two or more `GatewayEngine::open_cluster` nodes, then removes them all (0 leftover containers).
+
+| Scenario | Measured |
+|---|---|
+| Config change on node-1 → compiled snapshot on node-2 (PostgreSQL + NATS `smsg.cluster.config.changed`) | **4–6 ms** |
+| Disable a user (`auth_epoch += 1`) on node-1 → node-2 rejects it (keyed-BLAKE3 auth cache) | **18 ms** |
+| Strict single-bind SMSC (`max_binds = 1`), graceful rolling deploy of the active node | standby takes over the bind in **78–115 ms**, +20 MTs delivered in ≤ 250 ms, **`ESME_RALYBND` = 0** |
+| Hard crash (engine dropped, no unbind) | self-fence + lease TTL takeover in **≈4.0 s** (`lease_ttl_secs = 3`), PostgreSQL credit-lease reaper restores balance to exactly **15.0** in ≈4.4 s |
+| Cross-node DLR rendezvous (50 % of receipts arrive *before* `submit_sm_resp`, on the other node) + MO return routing to an ESME bound on the other node | **30/30 `DELIVRD` + 1/1 MO** |
+| **New:** 8-bind connector, node-2 joins then leaves | **8+0 → 4+4 in 1.02 s** on join (surplus slots unbound before their lease key is CAS-deleted), **4+4 → 8+0 in 116 ms** on leave, `ESME_RALYBND` = 0, never more than 8 binds |
+
+## 7. Release Benchmark A — gRPC v2 `StreamSubmit`, Standalone, Pinned 8 vCPU (`SyncData` fsync ON)
+
+Gateway `taskset -c 0-7`, SMSC simulator `8-15` (`--latency-ms 20 --window 512`, 8 binds), `smsg sim grpc` load `16-27`, 30 s each.
+
+| Profile | Accepted (durable) | Errors | Throughput | p50 / p95 / p99 | RSS at end |
+|---|---:|---:|---:|---|---:|
+| **Steady state** — 8 streams × 32 in flight | 7,617,696 | 15,355 (0.20 %) | **253,884 msg/s** | **0.82 / 2.15 / 3.57 ms** | 4,845 MiB |
+| **Peak** — 16 streams × 128 in flight | 7,841,672 | 19,556 (0.25 %) | **261,331 msg/s** | 7.72 / 11.56 / 14.90 ms | 5,850 MiB |
+
+Gate (`≥ 150,000 msg/s`, `p99 < 5 ms`): **PASS** on the steady-state profile.
+
+> [!NOTE]
+> gRPC ingress outruns the 8-bind SMSC egress, so the WAL backlog grows during these runs (`smsg_wal_pending_messages` 3.2–4.2 M at the end, 103–126 active segments). The RSS figures are that backlog's in-memory index and the `fjall` memtables. They are not steady-state memory; Milestone 1 Gate 1 (ingress ≈ egress) ran at 420 MiB. Errors are server-side admission rejections under overload, returned per message in the stream.
+
+## 8. Release Benchmark B — 2-Node Active-Active Cluster (NATS JetStream R1 + PostgreSQL)
+
+node-1 `taskset -c 0-3`, node-2 `4-7` (8 gateway vCPUs in total), SMSC simulator `8-15` (`--latency-ms 20`), one gRPC load generator per node (`16-21`, `22-27`, 8 streams × 64 in flight each), 30 s. NATS and Postgres ran as single Docker containers on the same host.
+
+| Metric | node-1 | node-2 | **Cluster** |
+|---|---:|---:|---:|
+| SMSC bind slots leased (fair split) | 4 | 4 | **8** |
+| gRPC accepted (durably published to JetStream `SMSG_MT`) | 3,518,191 | 3,560,544 | **7,078,735** |
+| Ingress throughput | 117,263 msg/s | 118,674 msg/s | **235,937 msg/s** |
+| Ingress latency p50 / p95 / p99 | 4.30 / 7.69 / 10.81 ms | 4.26 / 7.58 / 10.73 ms | — |
+| Errors (admission rejections) | 5,588 | 5,568 | 0.16 % |
+| RSS | 165 MiB | 165 MiB | — |
+| Egress drain after load (10 s, no ingress) | 16,281 msg/s | 16,260 msg/s | **32,542 msg/s** |
+
+Mid-load CPU: NATS container ≈250 %, each node ≈140 % (of 400 %), PostgreSQL ≈0 % (not on the hot path).
+
+> [!WARNING]
+> **Known limitation: cluster egress drain is about 32k msg/s, a long way below the about 236k msg/s durable ingress.** Profiling:
+> - NATS sits at only about 24 % CPU during drain, and both nodes are mostly idle.
+> - With 0 ms SMSC latency, drain only rises to about 48k msg/s.
+>
+> So the limit is per-message overhead in the JetStream pull/ack egress path (one-shot `fetch` per lease cycle plus an individual ack per message), not capacity. One real defect found during this benchmark is fixed: JetStream's default `max_ack_pending = 1000` capped the whole cluster at 1,000 in-flight egress messages (now 262,144).
+>
+> Planned for the next milestone: a persistent pull stream per partition instead of repeated `fetch` calls, batched acks, and a host-networked NATS for the benchmark. Standalone mode does not have this limit (Milestone 1 Gate 1: about 120k msg/s ingest = egress).

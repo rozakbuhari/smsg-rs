@@ -73,6 +73,7 @@ pub struct SmscSimConfig {
     pub dlr_before_resp_prob: f64,
     pub dlr_id_mode: DlrIdMode,
     pub max_submits: Option<u64>,
+    pub max_binds: Option<usize>,
 }
 
 impl Default for SmscSimConfig {
@@ -89,6 +90,7 @@ impl Default for SmscSimConfig {
             dlr_before_resp_prob: 0.0,
             dlr_id_mode: DlrIdMode::SameHex,
             max_submits: None,
+            max_binds: None,
         }
     }
 }
@@ -97,6 +99,7 @@ impl Default for SmscSimConfig {
 #[derive(Debug, Default)]
 pub struct SmscStats {
     pub binds: AtomicU64,
+    pub ralybnd_count: AtomicU64,
     pub submits_received: AtomicU64,
     pub submits_ok: AtomicU64,
     pub dlrs_sent: AtomicU64,
@@ -107,6 +110,7 @@ pub struct SmscStats {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmscStatsSnapshot {
     pub binds: u64,
+    pub ralybnd_count: u64,
     pub submits_received: u64,
     pub submits_ok: u64,
     pub dlrs_sent: u64,
@@ -117,6 +121,7 @@ impl SmscStats {
     pub fn snapshot(&self) -> SmscStatsSnapshot {
         SmscStatsSnapshot {
             binds: self.binds.load(Ordering::Relaxed),
+            ralybnd_count: self.ralybnd_count.load(Ordering::Relaxed),
             submits_received: self.submits_received.load(Ordering::Relaxed),
             submits_ok: self.submits_ok.load(Ordering::Relaxed),
             dlrs_sent: self.dlrs_sent.load(Ordering::Relaxed),
@@ -144,6 +149,7 @@ struct ReceiverHandle {
 struct SimShared {
     config: SmscSimConfig,
     stats: Arc<SmscStats>,
+    active_binds: AtomicUsize,
     next_msg_id: AtomicU64,
     next_session_id: AtomicU64,
     receivers: RwLock<Vec<ReceiverHandle>>,
@@ -158,12 +164,43 @@ impl SimShared {
         Self {
             config,
             stats: Arc::new(SmscStats::default()),
+            active_binds: AtomicUsize::new(0),
             next_msg_id: AtomicU64::new(0x1000),
             next_session_id: AtomicU64::new(1),
             receivers: RwLock::new(Vec::new()),
             rr_cursor: AtomicUsize::new(0),
             dlr_date_cache: RwLock::new((now.timestamp(), initial_ts)),
         }
+    }
+
+    fn try_acquire_bind(&self) -> bool {
+        match self.config.max_binds {
+            None => {
+                self.active_binds.fetch_add(1, Ordering::AcqRel);
+                true
+            }
+            Some(max) => {
+                let mut cur = self.active_binds.load(Ordering::Acquire);
+                loop {
+                    if cur >= max {
+                        return false;
+                    }
+                    match self.active_binds.compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return true,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+        }
+    }
+
+    fn release_bind(&self) {
+        self.active_binds.fetch_sub(1, Ordering::AcqRel);
     }
 
     fn current_dlr_date(&self) -> CompactString {
@@ -430,12 +467,36 @@ async fn handle_connection(
                 break;
             }
         }
+        let _ = write_half.flush().await;
+        let _ = write_half.shutdown().await;
     });
+
+    struct BindSlotGuard<'a> {
+        shared: &'a SimShared,
+        held: bool,
+    }
+    impl BindSlotGuard<'_> {
+        fn release(&mut self) {
+            if self.held {
+                self.held = false;
+                self.shared.release_bind();
+            }
+        }
+    }
+    impl Drop for BindSlotGuard<'_> {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
 
     let mut read_buf = BytesMut::with_capacity(IO_BUF_CAPACITY);
     let mut codec = SmppCodec::default();
     let mut rng = FastRng::new();
     let mut registered_receiver = false;
+    let mut bind_guard = BindSlotGuard {
+        shared: &shared,
+        held: false,
+    };
 
     loop {
         let n = tokio::select! {
@@ -472,6 +533,18 @@ async fn handle_connection(
                         .command_id
                         .response_id()
                         .unwrap_or(CommandId::BindTransceiverResp);
+                    if !bind_guard.held {
+                        if !shared.try_acquire_bind() {
+                            shared.stats.ralybnd_count.fetch_add(1, Ordering::Relaxed);
+                            let resp =
+                                Pdu::bind_resp(resp_cmd, CommandStatus::EsmeRalybnd, req_seq, "");
+                            let _ = out_tx.send(resp).await;
+                            drop(out_tx);
+                            let _ = writer_handle.await;
+                            return Ok(());
+                        }
+                        bind_guard.held = true;
+                    }
                     shared.stats.binds.fetch_add(1, Ordering::Relaxed);
                     if matches!(
                         pdu.header.command_id,
@@ -506,6 +579,10 @@ async fn handle_connection(
                     }
                 }
                 CommandId::Unbind => {
+                    if registered_receiver {
+                        shared.unregister_receiver(session_id);
+                    }
+                    bind_guard.release();
                     let resp = Pdu {
                         header: PduHeader::new(
                             CommandId::UnbindResp,
@@ -515,9 +592,6 @@ async fn handle_connection(
                         body: PduBody::Empty,
                     };
                     let _ = out_tx.send(resp).await;
-                    if registered_receiver {
-                        shared.unregister_receiver(session_id);
-                    }
                     drop(out_tx);
                     let _ = writer_handle.await;
                     return Ok(());

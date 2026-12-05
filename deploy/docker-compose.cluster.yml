@@ -1,0 +1,184 @@
+name: smsg-cluster
+
+x-nats-common: &nats-common
+  image: nats:2.11-alpine
+  restart: unless-stopped
+  networks:
+    - smsg-net
+  healthcheck:
+    test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8222/healthz"]
+    interval: 5s
+    timeout: 3s
+    retries: 10
+    start_period: 5s
+
+x-smsg-common: &smsg-common
+  build:
+    context: ..
+    dockerfile: deploy/docker/Dockerfile
+  restart: unless-stopped
+  networks:
+    - smsg-net
+  depends_on:
+    postgres:
+      condition: service_healthy
+    nats-1:
+      condition: service_healthy
+    nats-2:
+      condition: service_healthy
+    nats-3:
+      condition: service_healthy
+
+services:
+  # -------------------------------------------------------------------------
+  # 3-Node NATS JetStream Cluster
+  # -------------------------------------------------------------------------
+  nats-1:
+    <<: *nats-common
+    command:
+      - -js
+      - -cluster_name
+      - smsg-nats
+      - -name
+      - nats-1
+      - -sd
+      - /data
+      - -m
+      - "8222"
+      - -cluster
+      - nats://0.0.0.0:6222
+      - -routes
+      - nats://nats-1:6222,nats://nats-2:6222,nats://nats-3:6222
+    volumes:
+      - nats-1-data:/data
+
+  nats-2:
+    <<: *nats-common
+    command:
+      - -js
+      - -cluster_name
+      - smsg-nats
+      - -name
+      - nats-2
+      - -sd
+      - /data
+      - -m
+      - "8222"
+      - -cluster
+      - nats://0.0.0.0:6222
+      - -routes
+      - nats://nats-1:6222,nats://nats-2:6222,nats://nats-3:6222
+    volumes:
+      - nats-2-data:/data
+
+  nats-3:
+    <<: *nats-common
+    command:
+      - -js
+      - -cluster_name
+      - smsg-nats
+      - -name
+      - nats-3
+      - -sd
+      - /data
+      - -m
+      - "8222"
+      - -cluster
+      - nats://0.0.0.0:6222
+      - -routes
+      - nats://nats-1:6222,nats://nats-2:6222,nats://nats-3:6222
+    volumes:
+      - nats-3-data:/data
+
+  # -------------------------------------------------------------------------
+  # PostgreSQL 17 (Shared Config, Billing & Audit Store)
+  # -------------------------------------------------------------------------
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    networks:
+      - smsg-net
+    environment:
+      POSTGRES_DB: smsg
+      POSTGRES_USER: smsg
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-smsg}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U smsg -d smsg"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  # -------------------------------------------------------------------------
+  # Active-Active smsg Gateway Nodes
+  # -------------------------------------------------------------------------
+  smsg-1:
+    <<: *smsg-common
+    environment:
+      SMSG_NODE_ID: smsg-1
+      SMSG_ADMIN_TOKEN: ${SMSG_ADMIN_TOKEN:-change-me-to-a-strong-random-token}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - ./config/smsg-cluster.toml:/etc/smsg/smsg.toml:ro
+      - smsg-1-data:/var/lib/smsg
+
+  smsg-2:
+    <<: *smsg-common
+    environment:
+      SMSG_NODE_ID: smsg-2
+      SMSG_ADMIN_TOKEN: ${SMSG_ADMIN_TOKEN:-change-me-to-a-strong-random-token}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - ./config/smsg-cluster.toml:/etc/smsg/smsg.toml:ro
+      - smsg-2-data:/var/lib/smsg
+
+  # -------------------------------------------------------------------------
+  # HAProxy Load Balancer (HTTP :1401, REST :1402, SMPP :2775, gRPC :50051)
+  # -------------------------------------------------------------------------
+  haproxy:
+    image: haproxy:3.1-alpine
+    restart: unless-stopped
+    networks:
+      - smsg-net
+    ports:
+      - "1401:1401"
+      - "1402:1402"
+      - "2775:2775"
+      - "50051:50051"
+    volumes:
+      - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on:
+      - smsg-1
+      - smsg-2
+
+  # -------------------------------------------------------------------------
+  # Prometheus Metrics Scraper
+  # -------------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    restart: unless-stopped
+    networks:
+      - smsg-net
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    depends_on:
+      - smsg-1
+      - smsg-2
+
+networks:
+  smsg-net:
+    driver: bridge
+
+volumes:
+  nats-1-data:
+  nats-2-data:
+  nats-3-data:
+  postgres-data:
+  smsg-1-data:
+  smsg-2-data:
+  prometheus-data:

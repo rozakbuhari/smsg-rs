@@ -1,3 +1,4 @@
+use crate::cluster_ha::ClusterEsmeRouter;
 use crate::config::EngineConfig;
 use crate::dlr::{dispatch_dlr_receipt, dispatch_level1_dlr, handle_inbound_dlr, is_inbound_dlr};
 use crate::interceptor::InterceptorClient;
@@ -14,9 +15,8 @@ use smsg_smpp::{
 };
 use smsg_sms::{MoReassembler, normalize_smsc_id};
 use smsg_store::{
-    BillingEvent, DlrKey, DlrRegistration, DlrStore, EgressDisposition, EgressOutcome, LeasedPart,
-    Ledger, MessageLog, MtPart, PartitionKey, StandaloneDlrStore, StandaloneLedger,
-    StandaloneMessageLog,
+    AnyDlrStore, AnyLedger, AnyMessageLog, BillingEvent, DlrKey, DlrRegistration, DlrStore,
+    EgressDisposition, EgressOutcome, LeasedPart, Ledger, MessageLog, MtPart, PartitionKey,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -51,14 +51,26 @@ struct ConnectorPool {
     tasks: Vec<JoinHandle<()>>,
 }
 
+struct ConnectorSlot {
+    handle: SmppClientHandle,
+    notify: Arc<Notify>,
+    cancel: CancellationToken,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+type ClusterBoundChecker = Arc<dyn Fn(&Cid) -> bool + Send + Sync>;
+
 /// Manages upstream SMPP client bind pools, live bind health, egress lease workers,
 /// and inbound DLR/MO routing tasks.
 pub struct ConnectorManager {
     pools: RwLock<HashMap<Cid, ConnectorPool>>,
+    slots: RwLock<HashMap<(Cid, u16), ConnectorSlot>>,
+    cluster_bound_checker: RwLock<Option<ClusterBoundChecker>>,
+    cluster_esme_router: RwLock<Option<Arc<ClusterEsmeRouter>>>,
     snapshots: Arc<SnapshotStore>,
-    message_log: Arc<StandaloneMessageLog>,
-    dlr_store: Arc<StandaloneDlrStore>,
-    ledger: Arc<StandaloneLedger>,
+    message_log: Arc<AnyMessageLog>,
+    dlr_store: Arc<AnyDlrStore>,
+    ledger: Arc<AnyLedger>,
     smpp_registry: Arc<SmppServerRegistry>,
     interceptor_client: Arc<InterceptorClient>,
     mo_reassembler: Arc<MoReassembler>,
@@ -69,9 +81,9 @@ impl ConnectorManager {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         snapshots: Arc<SnapshotStore>,
-        message_log: Arc<StandaloneMessageLog>,
-        dlr_store: Arc<StandaloneDlrStore>,
-        ledger: Arc<StandaloneLedger>,
+        message_log: Arc<AnyMessageLog>,
+        dlr_store: Arc<AnyDlrStore>,
+        ledger: Arc<AnyLedger>,
         smpp_registry: Arc<SmppServerRegistry>,
         interceptor_client: Arc<InterceptorClient>,
         mo_reassembler: Arc<MoReassembler>,
@@ -79,6 +91,9 @@ impl ConnectorManager {
     ) -> Self {
         Self {
             pools: RwLock::new(HashMap::new()),
+            slots: RwLock::new(HashMap::new()),
+            cluster_bound_checker: RwLock::new(None),
+            cluster_esme_router: RwLock::new(None),
             snapshots,
             message_log,
             dlr_store,
@@ -90,49 +105,95 @@ impl ConnectorManager {
         }
     }
 
-    /// Returns `true` if at least one bind in connector `cid`'s pool is currently bound.
-    pub fn is_bound(&self, cid: &Cid) -> bool {
-        let guard = self.pools.read();
-        let Some(pool) = guard.get(cid) else {
-            return false;
-        };
-        pool.handles.iter().any(|h| h.state().is_bound())
+    /// Attaches a cluster-wide lease health predicate so [`Self::is_bound`] returns `true`
+    /// when `cid` is bound locally OR held by another live cluster node.
+    pub fn set_cluster_bound_checker(&self, checker: ClusterBoundChecker) {
+        *self.cluster_bound_checker.write() = Some(checker);
     }
 
-    /// Returns `true` if at least one bind in connector `cid`'s pool can submit MT PDUs.
+    /// Attaches a [`ClusterEsmeRouter`] so inbound DLRs and MOs can route across cluster nodes.
+    pub fn set_cluster_esme_router(&self, router: Arc<ClusterEsmeRouter>) {
+        *self.cluster_esme_router.write() = Some(router);
+    }
+
+    /// Returns `true` if at least one bind in connector `cid`'s pool or leased slots is
+    /// currently bound locally, OR if `cid` is held by another live cluster node.
+    pub fn is_bound(&self, cid: &Cid) -> bool {
+        if let Some(pool) = self.pools.read().get(cid)
+            && pool.handles.iter().any(|h| h.state().is_bound())
+        {
+            return true;
+        }
+        if self
+            .slots
+            .read()
+            .iter()
+            .any(|((c, _), s)| c == cid && s.handle.state().is_bound())
+        {
+            return true;
+        }
+        self.cluster_bound_checker
+            .read()
+            .as_ref()
+            .is_some_and(|checker| checker(cid))
+    }
+
+    /// Returns `true` if at least one bind in connector `cid`'s pool or leased slots can submit MT PDUs.
     pub fn can_submit(&self, cid: &Cid) -> bool {
-        let guard = self.pools.read();
-        let Some(pool) = guard.get(cid) else {
-            return false;
-        };
-        pool.handles.iter().any(|h| h.state().can_submit())
+        if let Some(pool) = self.pools.read().get(cid)
+            && pool.handles.iter().any(|h| h.state().can_submit())
+        {
+            return true;
+        }
+        self.slots
+            .read()
+            .iter()
+            .any(|((c, _), s)| c == cid && s.handle.state().can_submit())
     }
 
     /// Returns the live `SmppClientStats` handles for all binds of connector `cid`.
     pub fn connector_stats(&self, cid: &Cid) -> Vec<Arc<SmppClientStats>> {
-        let guard = self.pools.read();
-        guard
+        let mut out: Vec<Arc<SmppClientStats>> = self
+            .pools
+            .read()
             .get(cid)
             .map(|p| p.handles.iter().map(|h| h.stats().clone()).collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for ((c, _), s) in self.slots.read().iter() {
+            if c == cid {
+                out.push(s.handle.stats().clone());
+            }
+        }
+        out
     }
 
     /// Returns the current bind states for all managed connectors.
     pub fn list_connector_states(&self) -> Vec<(Cid, Vec<SmppClientState>)> {
-        let guard = self.pools.read();
-        guard
-            .iter()
-            .map(|(cid, pool)| {
-                let states = pool.handles.iter().map(SmppClientHandle::state).collect();
-                (cid.clone(), states)
-            })
-            .collect()
+        let mut grouped: HashMap<Cid, Vec<SmppClientState>> = HashMap::new();
+        for (cid, pool) in self.pools.read().iter() {
+            grouped
+                .entry(cid.clone())
+                .or_default()
+                .extend(pool.handles.iter().map(SmppClientHandle::state));
+        }
+        for ((cid, _), slot) in self.slots.read().iter() {
+            grouped
+                .entry(cid.clone())
+                .or_default()
+                .push(slot.handle.state());
+        }
+        grouped.into_iter().collect()
     }
 
-    /// Wakes the egress worker for `cid` immediately after new MT parts are appended.
+    /// Wakes the egress worker(s) for `cid` immediately after new MT parts are appended.
     pub fn notify_egress(&self, cid: &Cid) {
         if let Some(pool) = self.pools.read().get(cid) {
             pool.notify.notify_one();
+        }
+        for ((c, _), slot) in self.slots.read().iter() {
+            if c == cid {
+                slot.notify.notify_one();
+            }
         }
     }
 
@@ -148,6 +209,8 @@ impl ConnectorManager {
         let mut handles = Vec::with_capacity(bind_count);
         let mut tasks = Vec::with_capacity(bind_count * 2 + 1);
 
+        let esme_router = self.cluster_esme_router.read().clone();
+
         for bind_idx in 0..bind_count {
             let (handle, mut inbound_rx, session_join) =
                 SmppClientSession::spawn(cfg.clone(), 1024);
@@ -162,6 +225,7 @@ impl ConnectorManager {
             let snapshots = self.snapshots.clone();
             let interceptor_client = self.interceptor_client.clone();
             let mo_reassembler = self.mo_reassembler.clone();
+            let router_in = esme_router.clone();
             let engine_cfg = self.engine_config.clone();
             let in_cancel = cancel.clone();
 
@@ -180,6 +244,7 @@ impl ConnectorManager {
                                     &inbound,
                                     &dlr_store,
                                     &smpp_registry,
+                                    router_in.as_ref(),
                                     &engine_cfg,
                                 ).await;
                             } else {
@@ -190,6 +255,7 @@ impl ConnectorManager {
                                     &interceptor_client,
                                     &mo_reassembler,
                                     &smpp_registry,
+                                    router_in.as_ref(),
                                     &engine_cfg,
                                 ).await;
                             }
@@ -211,6 +277,7 @@ impl ConnectorManager {
         let dlr_store = self.dlr_store.clone();
         let ledger = self.ledger.clone();
         let smpp_registry = self.smpp_registry.clone();
+        let router_egress = esme_router;
         let engine_cfg = self.engine_config.clone();
 
         let egress_task = tokio::spawn(async move {
@@ -224,6 +291,7 @@ impl ConnectorManager {
                 dlr_store,
                 ledger,
                 smpp_registry,
+                router_egress,
                 engine_cfg,
             )
             .await;
@@ -296,11 +364,162 @@ impl ConnectorManager {
         }
     }
 
-    /// Stops all active connector pools cleanly.
+    /// Starts (or restarts) a single leased bind slot `(cid, slot)` for Cluster Mode,
+    /// spawning one `SmppClientSession`, its inbound DLR/MO dispatcher, and an egress worker.
+    pub async fn start_connector_slot(&self, cfg: SmppClientConfig, slot: u16) {
+        let cid = cfg.cid.clone();
+        self.stop_connector_slot(&cid, slot).await;
+
+        let cancel = CancellationToken::new();
+        let notify = Arc::new(Notify::new());
+        let rr_cursor = Arc::new(AtomicUsize::new(0));
+        let esme_router = self.cluster_esme_router.read().clone();
+
+        let (handle, mut inbound_rx, session_join) = SmppClientSession::spawn(cfg.clone(), 1024);
+        let mut tasks = Vec::with_capacity(3);
+        tasks.push(session_join);
+
+        // Inbound DLR/MO dispatcher for this leased slot.
+        let cid_in = cid.clone();
+        let dlr_base = cfg.dlr_msgid_base;
+        let dlr_store = self.dlr_store.clone();
+        let smpp_registry = self.smpp_registry.clone();
+        let snapshots = self.snapshots.clone();
+        let interceptor_client = self.interceptor_client.clone();
+        let mo_reassembler = self.mo_reassembler.clone();
+        let router_in = esme_router.clone();
+        let engine_cfg = self.engine_config.clone();
+        let in_cancel = cancel.clone();
+
+        let inbound_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = in_cancel.cancelled() => break,
+                    maybe_pdu = inbound_rx.recv() => {
+                        let Some(inbound) = maybe_pdu else {
+                            break;
+                        };
+                        if is_inbound_dlr(&inbound) {
+                            handle_inbound_dlr(
+                                &cid_in,
+                                dlr_base,
+                                &inbound,
+                                &dlr_store,
+                                &smpp_registry,
+                                router_in.as_ref(),
+                                &engine_cfg,
+                            ).await;
+                        } else {
+                            handle_inbound_mo(
+                                &cid_in,
+                                inbound,
+                                &snapshots,
+                                &interceptor_client,
+                                &mo_reassembler,
+                                &smpp_registry,
+                                router_in.as_ref(),
+                                &engine_cfg,
+                            ).await;
+                        }
+                    }
+                }
+            }
+            debug!(cid = %cid_in, slot, "cluster slot inbound DLR/MO task stopped");
+        });
+        tasks.push(inbound_task);
+
+        // Egress worker task for this leased slot.
+        let worker_handles = vec![handle.clone()];
+        let worker_cfg = cfg.clone();
+        let worker_notify = notify.clone();
+        let worker_cancel = cancel.clone();
+        let message_log = self.message_log.clone();
+        let dlr_store = self.dlr_store.clone();
+        let ledger = self.ledger.clone();
+        let smpp_registry = self.smpp_registry.clone();
+        let engine_cfg = self.engine_config.clone();
+
+        let egress_task = tokio::spawn(async move {
+            run_connector_egress_worker(
+                worker_cfg,
+                worker_handles,
+                rr_cursor,
+                worker_notify,
+                worker_cancel,
+                message_log,
+                dlr_store,
+                ledger,
+                smpp_registry,
+                esme_router,
+                engine_cfg,
+            )
+            .await;
+        });
+        tasks.push(egress_task);
+
+        info!(cid = %cid, slot, "started cluster SMPP connector slot");
+        self.slots.write().insert(
+            (cid, slot),
+            ConnectorSlot {
+                handle,
+                notify,
+                cancel,
+                tasks,
+            },
+        );
+    }
+
+    /// Gracefully unbinds and closes ONLY the specified `(cid, slot)` session and stops its
+    /// egress and inbound tasks.
+    pub async fn stop_connector_slot(&self, cid: &Cid, slot: u16) {
+        let removed = self.slots.write().remove(&(cid.clone(), slot));
+        let Some(entry) = removed else {
+            return;
+        };
+
+        entry.handle.unbind().await;
+        entry.handle.shutdown();
+        entry.cancel.cancel();
+        entry.notify.notify_waiters();
+
+        for task in entry.tasks {
+            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        }
+        info!(cid = %cid, slot, "stopped cluster SMPP connector slot");
+    }
+
+    /// Stops all active connector pools and leased cluster slots cleanly.
     pub async fn shutdown_all(&self) {
         let cids: Vec<Cid> = self.pools.read().keys().cloned().collect();
         for cid in cids {
             self.stop_connector(&cid).await;
+        }
+        let slot_keys: Vec<(Cid, u16)> = self.slots.read().keys().cloned().collect();
+        for (cid, slot) in slot_keys {
+            self.stop_connector_slot(&cid, slot).await;
+        }
+    }
+
+    /// Synchronously aborts all active connector pools and leased slots without graceful unbind
+    /// (used on `GatewayEngine::drop` to prevent orphaned tasks/sockets on abrupt teardown).
+    pub fn abort_all_sync(&self) {
+        for (_, pool) in self.pools.write().drain() {
+            for h in &pool.handles {
+                h.shutdown();
+            }
+            pool.cancel.cancel();
+            pool.notify.notify_waiters();
+            for task in pool.tasks {
+                task.abort();
+            }
+        }
+        for (_, slot) in self.slots.write().drain() {
+            slot.handle.shutdown();
+            slot.cancel.cancel();
+            slot.notify.notify_waiters();
+            for task in slot.tasks {
+                task.abort();
+            }
         }
     }
 }
@@ -312,10 +531,11 @@ async fn run_connector_egress_worker(
     rr_cursor: Arc<AtomicUsize>,
     notify: Arc<Notify>,
     cancel: CancellationToken,
-    message_log: Arc<StandaloneMessageLog>,
-    dlr_store: Arc<StandaloneDlrStore>,
-    ledger: Arc<StandaloneLedger>,
+    message_log: Arc<AnyMessageLog>,
+    dlr_store: Arc<AnyDlrStore>,
+    ledger: Arc<AnyLedger>,
     smpp_registry: Arc<SmppServerRegistry>,
+    cluster_esme_router: Option<Arc<ClusterEsmeRouter>>,
     engine_cfg: EngineConfig,
 ) {
     let total_window = ((cfg.max_window as usize).max(1)) * handles.len().max(1);
@@ -369,12 +589,21 @@ async fn run_connector_egress_worker(
                 let dlr_c = dlr_store.clone();
                 let ledger_c = ledger.clone();
                 let reg_c = smpp_registry.clone();
+                let router_c = cluster_esme_router.clone();
                 let eng_c = engine_cfg.clone();
 
                 tokio::spawn(async move {
                     let _permit = permit;
                     process_leased_part(
-                        leased, &cfg_c, &handles_c, &rr_c, &log_c, &dlr_c, &ledger_c, &reg_c,
+                        leased,
+                        &cfg_c,
+                        &handles_c,
+                        &rr_c,
+                        &log_c,
+                        &dlr_c,
+                        &ledger_c,
+                        &reg_c,
+                        router_c.as_ref(),
                         &eng_c,
                     )
                     .await;
@@ -398,10 +627,11 @@ async fn process_leased_part(
     cfg: &SmppClientConfig,
     handles: &[SmppClientHandle],
     rr_cursor: &AtomicUsize,
-    message_log: &Arc<StandaloneMessageLog>,
-    dlr_store: &Arc<StandaloneDlrStore>,
-    ledger: &Arc<StandaloneLedger>,
+    message_log: &Arc<AnyMessageLog>,
+    dlr_store: &Arc<AnyDlrStore>,
+    ledger: &Arc<AnyLedger>,
     smpp_registry: &Arc<SmppServerRegistry>,
+    cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     engine_cfg: &EngineConfig,
 ) {
     let now = Utc::now();
@@ -435,6 +665,7 @@ async fn process_leased_part(
                 false,
                 origin,
                 smpp_registry,
+                cluster_esme_router,
                 engine_cfg,
             )
             .await;
@@ -444,7 +675,15 @@ async fn process_leased_part(
 
     // 2. Pick a ready TX/TRX bind handle.
     let Some(handle) = pick_ready_handle(handles, rr_cursor) else {
-        handle_not_ready(&leased, cfg, message_log, smpp_registry, engine_cfg).await;
+        handle_not_ready(
+            &leased,
+            cfg,
+            message_log,
+            smpp_registry,
+            cluster_esme_router,
+            engine_cfg,
+        )
+        .await;
         return;
     };
 
@@ -476,6 +715,7 @@ async fn process_leased_part(
                     dlr_store,
                     ledger,
                     smpp_registry,
+                    cluster_esme_router,
                     engine_cfg,
                 )
                 .await;
@@ -486,6 +726,7 @@ async fn process_leased_part(
                     status,
                     message_log,
                     smpp_registry,
+                    cluster_esme_router,
                     engine_cfg,
                 )
                 .await;
@@ -498,6 +739,7 @@ async fn process_leased_part(
                 status,
                 message_log,
                 smpp_registry,
+                cluster_esme_router,
                 engine_cfg,
             )
             .await;
@@ -509,7 +751,15 @@ async fn process_leased_part(
                 error = %err,
                 "upstream submit_sm transport/window error; scheduling retry"
             );
-            handle_not_ready(&leased, cfg, message_log, smpp_registry, engine_cfg).await;
+            handle_not_ready(
+                &leased,
+                cfg,
+                message_log,
+                smpp_registry,
+                cluster_esme_router,
+                engine_cfg,
+            )
+            .await;
         }
     }
 }
@@ -577,10 +827,11 @@ async fn handle_submit_success(
     leased: &LeasedPart,
     cfg: &SmppClientConfig,
     raw_smsc_id: CompactString,
-    message_log: &Arc<StandaloneMessageLog>,
-    dlr_store: &Arc<StandaloneDlrStore>,
-    ledger: &Arc<StandaloneLedger>,
+    message_log: &Arc<AnyMessageLog>,
+    dlr_store: &Arc<AnyDlrStore>,
+    ledger: &Arc<AnyLedger>,
     smpp_registry: &Arc<SmppServerRegistry>,
+    cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     engine_cfg: &EngineConfig,
 ) {
     let part = &leased.part;
@@ -606,7 +857,14 @@ async fn handle_submit_success(
                         stat = %receipt.stat,
                         "replaying stashed early DLR receipt"
                     );
-                    dispatch_dlr_receipt(&reg, &receipt, smpp_registry, engine_cfg).await;
+                    dispatch_dlr_receipt(
+                        &reg,
+                        &receipt,
+                        smpp_registry,
+                        cluster_esme_router,
+                        engine_cfg,
+                    )
+                    .await;
                 }
             }
             Err(err) => {
@@ -624,6 +882,7 @@ async fn handle_submit_success(
             true,
             origin,
             smpp_registry,
+            cluster_esme_router,
             engine_cfg,
         )
         .await;
@@ -663,12 +922,14 @@ async fn handle_submit_success(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_submit_remote_error(
     leased: &LeasedPart,
     cfg: &SmppClientConfig,
     status: CommandStatus,
-    message_log: &Arc<StandaloneMessageLog>,
+    message_log: &Arc<AnyMessageLog>,
     smpp_registry: &Arc<SmppServerRegistry>,
+    cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     engine_cfg: &EngineConfig,
 ) {
     let part = &leased.part;
@@ -727,6 +988,7 @@ async fn handle_submit_remote_error(
             false,
             origin,
             smpp_registry,
+            cluster_esme_router,
             engine_cfg,
         )
         .await;
@@ -736,8 +998,9 @@ async fn handle_submit_remote_error(
 async fn handle_not_ready(
     leased: &LeasedPart,
     cfg: &SmppClientConfig,
-    message_log: &Arc<StandaloneMessageLog>,
+    message_log: &Arc<AnyMessageLog>,
     smpp_registry: &Arc<SmppServerRegistry>,
+    cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     engine_cfg: &EngineConfig,
 ) {
     let part = &leased.part;
@@ -772,6 +1035,7 @@ async fn handle_not_ready(
                 false,
                 origin,
                 smpp_registry,
+                cluster_esme_router,
                 engine_cfg,
             )
             .await;

@@ -1,0 +1,33 @@
+[package]
+name = "smsg-grpc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+compact_str.workspace = true
+futures-util.workspace = true
+prost.workspace = true
+smallvec.workspace = true
+smsg-core.workspace = true
+smsg-engine.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+protox.workspace = true
+tonic-prost-build.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+smsg-router.workspace = true
+smsg-store.workspace = true
+tempfile.workspace = true

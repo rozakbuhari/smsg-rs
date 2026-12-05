@@ -1,0 +1,8 @@
+[test-groups]
+# Each cluster HA/chaos test spawns isolated NATS JetStream + PostgreSQL Docker containers.
+# Limiting concurrent Docker cluster tests avoids overlayfs/CPU starvation during full-suite runs.
+docker-cluster = { max-threads = 2 }
+
+[[profile.default.overrides]]
+filter = 'binary(cluster_ha_and_chaos)'
+test-group = 'docker-cluster'

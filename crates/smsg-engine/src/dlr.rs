@@ -1,9 +1,12 @@
+use crate::cluster_ha::ClusterEsmeRouter;
 use crate::config::EngineConfig;
 use crate::throwers::{HttpDlrPayload, throw_http_dlr};
 use chrono::Utc;
 use compact_str::CompactString;
 use smsg_core::{Cid, DlrLevel, DlrMsgIdBase};
-use smsg_smpp::{DataSm, DeliverSm, InboundPdu, SmppServerRegistry, Tlv, find_tlv, tlv_tag};
+use smsg_smpp::{
+    DataSm, DeliverError, DeliverSm, InboundPdu, SmppServerRegistry, Tlv, find_tlv, tlv_tag,
+};
 use smsg_sms::{
     ESM_CLASS_DELIVERY_RECEIPT, OutboundReceiptParams, build_outbound_receipt, is_final_dlr_state,
     normalize_smsc_id, parse_dlr,
@@ -33,12 +36,14 @@ pub fn is_inbound_dlr(inbound: &InboundPdu) -> bool {
 /// Parses an inbound SMSC DLR from either `deliver_sm` or `data_sm`, normalizes the
 /// SMSC message ID using `dlr_msgid_base`, correlates via `DlrStore::on_receipt`,
 /// and dispatches the correlated receipt to its HTTP or SMPP origin.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_inbound_dlr<D: DlrStore>(
     cid: &Cid,
     dlr_msgid_base: DlrMsgIdBase,
     inbound: &InboundPdu,
     dlr_store: &Arc<D>,
     smpp_registry: &Arc<SmppServerRegistry>,
+    cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     config: &EngineConfig,
 ) {
     let parsed = match inbound {
@@ -74,7 +79,7 @@ pub async fn handle_inbound_dlr<D: DlrStore>(
                 stat = %receipt.stat,
                 "correlated inbound DLR receipt"
             );
-            dispatch_dlr_receipt(&reg, &receipt, smpp_registry, config).await;
+            dispatch_dlr_receipt(&reg, &receipt, smpp_registry, cluster_esme_router, config).await;
         }
         Ok(None) => {
             debug!(
@@ -112,6 +117,7 @@ fn parse_data_sm_dlr(pdu: &DataSm) -> Option<smsg_sms::ParsedDlr> {
 /// Dispatches a Level 1 (`submit_sm_resp`) DLR notification for HTTP Level 1/3 origins
 /// or an optional synthetic `ACCEPTD` SMPP receipt when
 /// `config.smpp_receipt_on_success_submit_sm_resp` is enabled.
+#[allow(clippy::too_many_arguments)]
 pub async fn dispatch_level1_dlr(
     parent_msg_id: Uuid,
     smsc_msg_id: &str,
@@ -119,6 +125,7 @@ pub async fn dispatch_level1_dlr(
     is_success: bool,
     origin: &DlrOrigin,
     smpp_registry: &Arc<SmppServerRegistry>,
+    cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     config: &EngineConfig,
 ) {
     match origin {
@@ -182,7 +189,8 @@ pub async fn dispatch_level1_dlr(
                     origin: origin.clone(),
                     expiry_secs: 0,
                 };
-                dispatch_dlr_receipt(&reg, &synthetic, smpp_registry, config).await;
+                dispatch_dlr_receipt(&reg, &synthetic, smpp_registry, cluster_esme_router, config)
+                    .await;
             }
         }
     }
@@ -193,6 +201,7 @@ pub async fn dispatch_dlr_receipt(
     reg: &DlrRegistration,
     receipt: &DlrReceiptRecord,
     smpp_registry: &Arc<SmppServerRegistry>,
+    cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     config: &EngineConfig,
 ) {
     match &reg.origin {
@@ -300,14 +309,26 @@ pub async fn dispatch_dlr_receipt(
             };
 
             let reg_clone = smpp_registry.clone();
+            let router_clone = cluster_esme_router.cloned();
             let sys_id = system_id.clone();
             tokio::spawn(async move {
                 match reg_clone
-                    .deliver_to_user(sys_id.as_str(), pdu, Duration::from_secs(30))
+                    .deliver_to_user(sys_id.as_str(), pdu.clone(), Duration::from_secs(30))
                     .await
                 {
                     Ok(status) => {
                         debug!(system_id = %sys_id, ?status, "delivered SMPP receipt to ESME");
+                    }
+                    Err(DeliverError::NoBoundReceiver(_)) if router_clone.is_some() => {
+                        let router = router_clone.expect("checked is_some");
+                        match router.publish_deliver_sm(sys_id.as_str(), &pdu).await {
+                            Ok(()) => {
+                                debug!(system_id = %sys_id, "forwarded SMPP receipt via ClusterEsmeRouter");
+                            }
+                            Err(err) => {
+                                warn!(system_id = %sys_id, error = %err, "failed to forward SMPP receipt via ClusterEsmeRouter");
+                            }
+                        }
                     }
                     Err(err) => {
                         warn!(system_id = %sys_id, error = %err, "failed to deliver SMPP receipt to ESME");

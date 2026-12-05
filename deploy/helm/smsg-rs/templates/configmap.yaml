@@ -1,0 +1,68 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "smsg-rs.fullname" . }}
+  labels:
+    {{- include "smsg-rs.labels" . | nindent 4 }}
+data:
+  smsg.toml: |
+    mode = {{ .Values.config.mode | quote }}
+    data_dir = {{ .Values.config.dataDir | quote }}
+
+    [http]
+    legacy_bind = "0.0.0.0:{{ .Values.ports.httpLegacy }}"
+    rest_bind = "0.0.0.0:{{ .Values.ports.httpRest }}"
+
+    [smpp_server]
+    bind = "0.0.0.0:{{ .Values.ports.smpp }}"
+    system_id = {{ .Values.config.smppServer.systemId | quote }}
+    bind_timeout_secs = {{ .Values.config.smppServer.bindTimeoutSecs }}
+    enquire_link_interval_secs = {{ .Values.config.smppServer.enquireLinkIntervalSecs }}
+    inactivity_timeout_secs = {{ .Values.config.smppServer.inactivityTimeoutSecs }}
+    response_timeout_secs = {{ .Values.config.smppServer.responseTimeoutSecs }}
+    pdu_read_timeout_secs = {{ .Values.config.smppServer.pduReadTimeoutSecs }}
+    max_unauthenticated_conns = {{ .Values.config.smppServer.maxUnauthenticatedConns }}
+
+    [grpc]
+    bind = "0.0.0.0:{{ .Values.ports.grpc }}"
+
+    [admin]
+    bind = "0.0.0.0:{{ .Values.ports.admin }}"
+    # Admin token is injected via SMSG_ADMIN_TOKEN from Secret.
+    insecure_dev_admin = false
+
+    [cluster]
+    # node_id is injected per pod via SMSG_NODE_ID (metadata.name).
+    # postgres_url is injected via SMSG_POSTGRES_URL from Secret.
+    node_id = ""
+    nats_urls = [
+    {{- range .Values.config.cluster.natsUrls }}
+        {{ . | quote }},
+    {{- end }}
+    ]
+    postgres_url = ""
+    stream_replicas = {{ .Values.config.cluster.streamReplicas }}
+    lease_ttl_secs = {{ .Values.config.cluster.leaseTtlSecs }}
+    credit_lease_chunk = {{ .Values.config.cluster.creditLeaseChunk }}
+
+    [security]
+    allow_private_webhooks = {{ .Values.config.security.allowPrivateWebhooks }}
+    allowed_webhook_cidrs = [
+    {{- range .Values.config.security.allowedWebhookCidrs }}
+        {{ . | quote }},
+    {{- end }}
+    ]
+
+    [compat]
+    jasmin_rest_quirks = {{ .Values.config.compat.jasminRestQuirks }}
+    long_content_max_parts = {{ .Values.config.compat.longContentMaxParts }}
+    long_content_split = {{ .Values.config.compat.longContentSplit | quote }}
+    dlr_pdu_mode = {{ .Values.config.compat.dlrPduMode | quote }}
+    smpp_receipt_on_success_submit_sm_resp = {{ .Values.config.compat.smppReceiptOnSuccessSubmitSmResp }}
+    billing_http = {{ .Values.config.compat.billingHttp }}
+    billing_smpps = {{ .Values.config.compat.billingSmpps }}
+
+    [logging]
+    level = {{ .Values.config.logging.level | quote }}
+    json = {{ .Values.config.logging.json }}
+    log_privacy = {{ .Values.config.logging.logPrivacy }}

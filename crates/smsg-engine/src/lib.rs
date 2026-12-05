@@ -2,6 +2,7 @@
 //! egress worker, DLR correlation & throwers, MO reassembly & throwers, webhook
 //! interceptors, SSRF protection, and SMPP server handler integration.
 
+pub mod cluster_ha;
 pub mod config;
 pub mod dlr;
 pub mod egress;
@@ -13,6 +14,7 @@ pub mod security;
 pub mod smpp_handler;
 pub mod throwers;
 
+pub use cluster_ha::{ClusterEsmeRouter, ConnectorLeaseController};
 pub use config::EngineConfig;
 pub use egress::{ConnectorManager, submit_error_retrial_policy};
 pub use ingress::{
@@ -30,6 +32,7 @@ pub use throwers::{
     throw_http_dlr, throw_http_mo,
 };
 
+use futures_util::StreamExt;
 use smsg_core::{AuthCache, GatewayError};
 use smsg_router::{
     CompiledTable, GatewaySnapshot, InterceptorRule, MoRoute, MtRoute, SnapshotStore,
@@ -37,9 +40,9 @@ use smsg_router::{
 use smsg_smpp::{SmppServerRegistry, SmppServerStats};
 use smsg_sms::MoReassembler;
 use smsg_store::{
-    ChargeSpec, ConfigStore, DlrConfig, DlrStore, InterceptorDirection, Ledger,
-    StandaloneConfigStore, StandaloneDlrStore, StandaloneLedger, StandaloneMessageLog, WalConfig,
-    open_sqlite_pool,
+    AnyConfigStore, AnyDlrStore, AnyLedger, AnyMessageLog, ChargeSpec, ConfigStore, DlrConfig,
+    DlrStore, InterceptorDirection, Ledger, StandaloneConfigStore, StandaloneDlrStore,
+    StandaloneLedger, StandaloneMessageLog, WalConfig, open_sqlite_pool,
 };
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -55,10 +58,10 @@ use tracing::{info, warn};
 pub struct GatewayEngine {
     pub config: EngineConfig,
     pub snapshots: Arc<SnapshotStore>,
-    pub message_log: Arc<StandaloneMessageLog>,
-    pub dlr_store: Arc<StandaloneDlrStore>,
-    pub ledger: Arc<StandaloneLedger>,
-    pub config_store: Arc<StandaloneConfigStore>,
+    pub message_log: Arc<AnyMessageLog>,
+    pub dlr_store: Arc<AnyDlrStore>,
+    pub ledger: Arc<AnyLedger>,
+    pub config_store: Arc<AnyConfigStore>,
     pub auth_cache: Arc<AuthCache>,
     pub connectors: Arc<ConnectorManager>,
     pub smpp_registry: Arc<SmppServerRegistry>,
@@ -66,6 +69,9 @@ pub struct GatewayEngine {
     pub http_stats: Arc<HttpApiStats>,
     pub interceptor_client: Arc<InterceptorClient>,
     pub mo_reassembler: Arc<MoReassembler>,
+    pub cluster_mode: bool,
+    pub lease_controller: Option<Arc<ConnectorLeaseController>>,
+    pub cluster_esme_router: Option<Arc<ClusterEsmeRouter>>,
     rate_limiters: Arc<UserRateLimiters>,
     cancel: CancellationToken,
 }
@@ -78,6 +84,23 @@ impl GatewayEngine {
         dlr_store: Arc<StandaloneDlrStore>,
         ledger: Arc<StandaloneLedger>,
         config_store: Arc<StandaloneConfigStore>,
+    ) -> Arc<Self> {
+        Self::new_with_backends(
+            config,
+            AnyMessageLog::standalone(message_log),
+            AnyDlrStore::standalone(dlr_store),
+            AnyLedger::standalone(ledger),
+            AnyConfigStore::standalone(config_store),
+        )
+    }
+
+    /// Constructs a [`GatewayEngine`] from polymorphic standalone or cluster store backends.
+    pub fn new_with_backends(
+        config: EngineConfig,
+        message_log: Arc<AnyMessageLog>,
+        dlr_store: Arc<AnyDlrStore>,
+        ledger: Arc<AnyLedger>,
+        config_store: Arc<AnyConfigStore>,
     ) -> Arc<Self> {
         let snapshots = Arc::new(SnapshotStore::default());
         {
@@ -121,6 +144,9 @@ impl GatewayEngine {
             http_stats,
             interceptor_client,
             mo_reassembler,
+            cluster_mode: false,
+            lease_controller: None,
+            cluster_esme_router: None,
             rate_limiters,
             cancel,
         });
@@ -142,7 +168,7 @@ impl GatewayEngine {
                         let _ = bg_dlr.evict_expired_hours().await;
                         let wal_seq = bg_log.last_wal_seq();
                         if wal_seq > bg_ledger.checkpoint_wal_seq()
-                            && let Ok(_) = bg_ledger.checkpoint_to_sqlite(wal_seq).await
+                            && bg_ledger.checkpoint(wal_seq).await.is_ok()
                         {
                             bg_log.advance_checkpoint(wal_seq);
                         }
@@ -233,6 +259,166 @@ impl GatewayEngine {
 
         let engine = Self::new(config, message_log, dlr_store, ledger, config_store);
         engine.reload_snapshot().await?;
+        Ok(engine)
+    }
+
+    /// Opens an active-active Cluster Mode [`GatewayEngine`] backed by NATS JetStream and
+    /// PostgreSQL, attaching [`ConnectorLeaseController`], [`ClusterEsmeRouter`], live NATS
+    /// config change broadcasts, and periodic PostgreSQL credit lease renewal/reaping.
+    pub async fn open_cluster(
+        cluster_cfg: smsg_store::ClusterStoreConfig,
+        config: EngineConfig,
+    ) -> Result<Arc<Self>, GatewayError> {
+        let stores = smsg_store::connect_cluster_stores(&cluster_cfg)
+            .await
+            .map_err(|e| {
+                GatewayError::Internal(format!("failed to connect cluster stores: {e}"))
+            })?;
+
+        let message_log = AnyMessageLog::cluster(stores.message_log);
+        let dlr_store = AnyDlrStore::cluster(stores.dlr_store);
+        let ledger = AnyLedger::cluster(stores.ledger.clone());
+        let config_store = AnyConfigStore::cluster(stores.config_store.clone());
+
+        let snapshots = Arc::new(SnapshotStore::default());
+        let auth_cache = Arc::new(AuthCache::default());
+        let smpp_registry = Arc::new(SmppServerRegistry::new());
+        let smpp_stats = Arc::new(SmppServerStats::new());
+        let http_stats = Arc::new(HttpApiStats::default());
+        let interceptor_client = Arc::new(InterceptorClient::new(
+            config.allow_private_webhooks,
+            config.allowed_webhook_cidrs.clone(),
+        ));
+        let mo_reassembler = Arc::new(MoReassembler::default());
+        let rate_limiters = Arc::new(UserRateLimiters::default());
+        let cancel = CancellationToken::new();
+
+        let connectors = Arc::new(ConnectorManager::new(
+            snapshots.clone(),
+            message_log.clone(),
+            dlr_store.clone(),
+            ledger.clone(),
+            smpp_registry.clone(),
+            interceptor_client.clone(),
+            mo_reassembler.clone(),
+            config.clone(),
+        ));
+
+        let esme_router = ClusterEsmeRouter::new(
+            stores.jetstream.clone(),
+            cluster_cfg.stream_replicas,
+            snapshots.clone(),
+            smpp_registry.clone(),
+            cancel.clone(),
+        )
+        .await?;
+
+        let lease_controller = ConnectorLeaseController::new(
+            stores.jetstream.clone(),
+            cluster_cfg.clone(),
+            snapshots.clone(),
+            connectors.clone(),
+            cancel.clone(),
+        )
+        .await?;
+
+        connectors.set_cluster_esme_router(esme_router.clone());
+        {
+            let lc_ref = lease_controller.clone();
+            connectors.set_cluster_bound_checker(Arc::new(move |cid| lc_ref.is_cid_held(cid)));
+        }
+
+        let engine = Arc::new(Self {
+            config,
+            snapshots,
+            message_log,
+            dlr_store,
+            ledger,
+            config_store,
+            auth_cache,
+            connectors,
+            smpp_registry,
+            smpp_stats,
+            http_stats,
+            interceptor_client,
+            mo_reassembler,
+            cluster_mode: true,
+            lease_controller: Some(lease_controller.clone()),
+            cluster_esme_router: Some(esme_router.clone()),
+            rate_limiters,
+            cancel,
+        });
+
+        // Load initial snapshot before starting connector lease acquisition.
+        engine.reload_snapshot().await?;
+
+        lease_controller.start();
+        esme_router.start();
+
+        // Spawn NATS config-change subscriber so remote mutations reload this node's snapshot.
+        let mut config_sub =
+            stores.config_store.subscribe_changes().await.map_err(|e| {
+                GatewayError::Internal(format!("subscribe config changes failed: {e}"))
+            })?;
+        let cfg_engine = Arc::downgrade(&engine);
+        let cfg_cancel = engine.cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cfg_cancel.cancelled() => break,
+                    maybe_msg = config_sub.next() => {
+                        let Some(_msg) = maybe_msg else {
+                            break;
+                        };
+                        let Some(engine) = cfg_engine.upgrade() else {
+                            break;
+                        };
+                        if let Err(err) = engine.reload_snapshot().await {
+                            warn!(error = %err, "failed to reload snapshot on cluster config change");
+                        }
+                    }
+                }
+            }
+        });
+
+        // Spawn periodic ClusterLedger credit lease renewal and expired lease reaper.
+        let ledger_bg = stores.ledger.clone();
+        let ledger_cancel = engine.cancel.clone();
+        let renew_secs = cluster_cfg.lease_renew_secs.max(1);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(renew_secs));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = ledger_cancel.cancelled() => break,
+                    _ = interval.tick() => {
+                        if let Err(err) = ledger_bg.flush_and_renew_leases().await {
+                            warn!(error = %err, "ClusterLedger::flush_and_renew_leases failed");
+                        }
+                        if let Err(err) = ledger_bg.reap_expired_leases().await {
+                            warn!(error = %err, "ClusterLedger::reap_expired_leases failed");
+                        }
+                    }
+                }
+            }
+        });
+
+        // Spawn lightweight MO reassembly TTL housekeeping.
+        let bg_cancel = engine.cancel.clone();
+        let bg_reassembler = engine.mo_reassembler.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = bg_cancel.cancelled() => break,
+                    _ = interval.tick() => {
+                        let _ = bg_reassembler.evict_expired();
+                    }
+                }
+            }
+        });
+
         Ok(engine)
     }
 
@@ -385,8 +571,12 @@ impl GatewayEngine {
             }
         }
 
-        // Reconcile upstream SMPP client connector pools.
-        self.connectors.reconcile(&next).await;
+        // Reconcile upstream SMPP client connector pools (or trigger cluster lease reconcile).
+        if let Some(ref lease_controller) = self.lease_controller {
+            lease_controller.trigger_reconcile();
+        } else {
+            self.connectors.reconcile(&next).await;
+        }
 
         Ok(next)
     }
@@ -426,13 +616,19 @@ impl GatewayEngine {
     /// Gracefully stops background workers, unbinds upstream SMPP connectors,
     /// checkpoints dirty ledger quotas to SQLite, and flushes/shuts down the WAL.
     pub async fn shutdown(&self) {
+        if let Some(ref lease_controller) = self.lease_controller {
+            lease_controller.release_all_leases().await;
+        }
         self.cancel.cancel();
         self.connectors.shutdown_all().await;
         let wal_seq = self.message_log.last_wal_seq();
-        if let Err(err) = self.ledger.checkpoint_to_sqlite(wal_seq).await {
+        if let Err(err) = self.ledger.checkpoint(wal_seq).await {
             warn!(error = %err, "failed to checkpoint ledger on shutdown");
         } else {
             self.message_log.advance_checkpoint(wal_seq);
+        }
+        if let Err(err) = self.ledger.release_all_leases().await {
+            warn!(error = %err, "failed to release cluster credit leases on shutdown");
         }
         if let Err(err) = self.message_log.shutdown().await {
             warn!(error = %err, "failed to cleanly shut down message log");
@@ -457,5 +653,6 @@ impl GatewayEngine {
 impl Drop for GatewayEngine {
     fn drop(&mut self) {
         self.cancel.cancel();
+        self.connectors.abort_all_sync();
     }
 }

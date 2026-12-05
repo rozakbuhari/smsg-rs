@@ -1,0 +1,90 @@
+syntax = "proto3";
+
+package smsg.v2;
+
+service SmsgGateway {
+  rpc Ping(PingRequest) returns (PingResponse);
+  rpc GetBalance(BalanceRequest) returns (BalanceResponse);
+  rpc CheckRate(RateRequest) returns (RateResponse);
+  rpc Submit(SubmitRequest) returns (SubmitResponse);
+  rpc SubmitBatch(SubmitBatchRequest) returns (SubmitBatchResponse);
+  rpc StreamSubmit(stream SubmitRequest) returns (stream SubmitAck);
+}
+
+message PingRequest {}
+
+message PingResponse {
+  string message = 1;
+}
+
+message BalanceRequest {}
+
+message BalanceResponse {
+  optional double balance = 1;
+  optional uint64 sms_count = 2;
+}
+
+message CustomTlvProto {
+  uint32 tag = 1;
+  string value_type = 2;
+  bytes value = 3;
+}
+
+message SubmitRequest {
+  string client_ref = 1;
+  string to = 2;
+  optional string from = 3;
+  optional string content = 4;
+  optional bytes raw_content = 5;
+  optional uint32 coding = 6;
+  optional uint32 priority = 7;
+  optional string sdt = 8;
+  optional uint32 validity_period_mins = 9;
+  optional bool dlr = 10;
+  optional string dlr_url = 11;
+  optional uint32 dlr_level = 12;
+  optional string dlr_method = 13;
+  repeated string tags = 14;
+  repeated CustomTlvProto custom_tlvs = 15;
+}
+
+message SubmitResponse {
+  string message_id = 1;
+  uint32 parts = 2;
+  double unit_rate = 3;
+}
+
+message SubmitAck {
+  string client_ref = 1;
+  bool ok = 2;
+  string message_id = 3;
+  uint32 parts = 4;
+  string error = 5;
+  uint32 smpp_status = 6;
+}
+
+message SubmitBatchRequest {
+  repeated SubmitRequest messages = 1;
+}
+
+message SubmitBatchResponse {
+  uint64 accepted = 1;
+  uint64 failed = 2;
+  repeated SubmitAck results = 3;
+}
+
+message RateRequest {
+  string to = 1;
+  optional string from = 2;
+  optional string content = 3;
+  optional bytes raw_content = 4;
+  optional uint32 coding = 5;
+  optional uint32 priority = 6;
+  optional uint32 validity_period_mins = 7;
+  repeated string tags = 8;
+}
+
+message RateResponse {
+  double unit_rate = 1;
+  uint32 submit_sm_count = 2;
+}

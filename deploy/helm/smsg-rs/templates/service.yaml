@@ -1,0 +1,36 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "smsg-rs.fullname" . }}
+  labels:
+    {{- include "smsg-rs.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "smsg-rs.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http-legacy
+      port: {{ .Values.ports.httpLegacy }}
+      targetPort: http-legacy
+      protocol: TCP
+    - name: http-rest
+      port: {{ .Values.ports.httpRest }}
+      targetPort: http-rest
+      protocol: TCP
+    - name: smpp
+      port: {{ .Values.ports.smpp }}
+      targetPort: smpp
+      protocol: TCP
+    - name: admin
+      port: {{ .Values.ports.admin }}
+      targetPort: admin
+      protocol: TCP
+    - name: grpc
+      port: {{ .Values.ports.grpc }}
+      targetPort: grpc
+      protocol: TCP
+      appProtocol: kubernetes.io/h2c

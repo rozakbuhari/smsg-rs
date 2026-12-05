@@ -1,0 +1,15 @@
+apiVersion: v2
+name: smsg-rs
+description: High-performance active-active Rust SMS Gateway (smsg-rs)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - sms
+  - smpp
+  - gateway
+  - rust
+  - nats
+home: https://github.com/rozakbuhari/smsg-rs
+sources:
+  - https://github.com/rozakbuhari/smsg-rs
