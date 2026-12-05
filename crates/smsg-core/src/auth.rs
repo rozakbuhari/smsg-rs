@@ -33,6 +33,7 @@ pub struct AuthCache {
     cache: Cache<(CompactString, [u8; 32]), CachedAuth>,
     argon_permits: Arc<Semaphore>,
     failure_limiter: DefaultKeyedRateLimiter<IpAddr>,
+    blocked_ips: Cache<IpAddr, ()>,
 }
 
 impl AuthCache {
@@ -49,6 +50,10 @@ impl AuthCache {
                 .build(),
             argon_permits: Arc::new(Semaphore::new(argon_concurrency.max(1))),
             failure_limiter: DefaultKeyedRateLimiter::keyed(quota),
+            blocked_ips: Cache::builder()
+                .max_capacity(max_entries)
+                .time_to_live(Duration::from_secs(1))
+                .build(),
         }
     }
 
@@ -92,7 +97,7 @@ impl AuthCache {
             return Some(hit);
         }
         if let Some(ip) = peer_ip
-            && self.failure_limiter.check_key(&ip).is_err()
+            && self.blocked_ips.contains_key(&ip)
         {
             return None;
         }
@@ -103,12 +108,21 @@ impl AuthCache {
             pw_hash.verify(&pw_owned)
         } else {
             let _permit = self.argon_permits.acquire().await.ok()?;
+            // Re-check cache after acquiring permit to collapse TTL-rollover stampedes.
+            if let Some(hit) = self.try_verify_cached(user, group_enabled, password) {
+                return Some(hit);
+            }
             tokio::task::spawn_blocking(move || pw_hash.verify(&pw_owned))
                 .await
                 .unwrap_or(false)
         };
 
         if !ok {
+            if let Some(ip) = peer_ip
+                && self.failure_limiter.check_key(&ip).is_err()
+            {
+                self.blocked_ips.insert(ip, ());
+            }
             return None;
         }
 

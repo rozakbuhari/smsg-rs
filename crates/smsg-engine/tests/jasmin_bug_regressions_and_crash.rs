@@ -406,9 +406,21 @@ async fn bug4_atomic_quota_wal_recovery() {
     }
 
     // Reopen from same data_dir and verify exact balance + sms_count with zero drift!
-    let reopened = GatewayEngine::open(dir.path(), crash_cfg)
-        .await
-        .expect("reopen engine");
+    // Under instrumented/slow runners, wait briefly if the dropped background task has not yet
+    // released the fjall file lock.
+    let reopen_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let reopened = loop {
+        match GatewayEngine::open(dir.path(), crash_cfg.clone()).await {
+            Ok(engine) => break engine,
+            Err(err)
+                if err.to_string().contains("Locked")
+                    && std::time::Instant::now() < reopen_deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => panic!("reopen engine: {err:?}"),
+        }
+    };
     let q = reopened.ledger.get_quotas(&uid).expect("recovered quotas");
     assert_eq!(q.balance, Some(Money::from_f64_rounded(13.0)));
     assert_eq!(q.submit_sm_count, Some(8));

@@ -34,8 +34,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
+      - name: Pre-pull Docker images for cluster chaos tests
+        run: |
+          docker pull nats:2.11-alpine
+          docker pull postgres:17-alpine
       - name: Run full workspace test suite (including Docker NATS+Postgres cluster chaos tests)
-        run: cargo nextest run --workspace
+        run: cargo nextest run --workspace --no-fail-fast --failure-output immediate-final
 
   coverage:
     name: SMPP Server Coverage Gate (>= 92%)
@@ -52,7 +56,7 @@ jobs:
           tool: cargo-llvm-cov,nextest
       - name: Measure coverage and enforce >= 92.0% on crates/smsg-smpp/src/session/server/
         run: |
-          cargo llvm-cov nextest -p smsg-smpp -p smsg-engine --summary-only --json > cov.json
+          cargo llvm-cov nextest -p smsg-smpp -p smsg-engine -E 'not binary(cluster_ha_and_chaos)' --summary-only --json > cov.json
           python3 - <<'PY'
           import json, sys
 

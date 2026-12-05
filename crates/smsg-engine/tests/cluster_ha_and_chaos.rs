@@ -96,7 +96,7 @@ impl DockerClusterInfra {
         infra.nats_url = format!("nats://127.0.0.1:{nats_port}");
         infra.postgres_url = format!("postgres://smsg:smsg@127.0.0.1:{pg_port}/smsg");
 
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(45);
 
         // Wait for NATS JetStream TCP + client readiness.
         loop {
