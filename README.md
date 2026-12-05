@@ -305,6 +305,7 @@ Existing Jasmin users with MD5 hashes log in seamlessly without password resets 
 - [API Reference](docs/api-reference.md) — Legacy HTTP, REST, HTTP `/v2`, gRPC v2, SMPP, and Admin APIs
 - [Migrating from Jasmin](docs/migrating-from-jasmin.md) — Safe pickle-free export, filter mapping, and rolling cutover
 - [Cluster & HA Operations Runbook](docs/cluster-ha-runbook.md) — NATS R3 + PostgreSQL sizing, rolling deploys, alerting, and DR
+- [Deploying on AWS EC2](docs/deploy-aws-ec2.md) — Step-by-step production deployment for both standalone EC2 and multi-AZ active-active clusters (NLB, 3-AZ NATS R3, RDS PostgreSQL, systemd)
 - [Benchmark Methodology & Results](bench/RESULTS.md) — Standalone, cluster, and chaos verification numbers
 - [Grafana Dashboard](deploy/grafana/smsg-overview.json) — Ready-to-import Prometheus dashboard JSON
 
