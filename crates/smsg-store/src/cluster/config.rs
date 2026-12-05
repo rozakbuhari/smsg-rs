@@ -5,7 +5,7 @@ use crate::traits::{
 };
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
-use smsg_core::{Cid, Fid, Gid, Group, HttpConnector, SmppClientConfig, Uid, User};
+use smsg_core::{Cid, Fid, Gid, Group, HttpConnector, PasswordHash, SmppClientConfig, Uid, User};
 use sqlx::{PgPool, Row};
 
 /// NATS core subject published on every cluster configuration mutation.
@@ -322,6 +322,36 @@ impl ConfigStore for ClusterConfigStore {
             self.bump_version_and_notify().await?;
         }
         Ok(deleted)
+    }
+
+    async fn upgrade_user_password_if_epoch(
+        &self,
+        uid: &Uid,
+        expected_epoch: u64,
+        new_hash: &PasswordHash,
+    ) -> StoreResult<bool> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query("SELECT payload_json FROM users WHERE uid = $1 FOR UPDATE")
+            .bind(uid.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(r) = row else {
+            return Ok(false);
+        };
+        let raw: String = r.try_get(0)?;
+        let mut user: User = from_json(&raw)?;
+        if !user.enabled || user.auth_epoch != expected_epoch || !user.password.is_legacy_md5() {
+            return Ok(false);
+        }
+        user.password = new_hash.clone();
+        let payload = to_json(&user)?;
+        sqlx::query("UPDATE users SET payload_json = $1 WHERE uid = $2")
+            .bind(payload)
+            .bind(uid.as_str())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn upsert_smpp_connector(&self, cfg: &SmppClientConfig) -> StoreResult<()> {

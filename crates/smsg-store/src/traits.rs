@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use smsg_core::{
     Cid, CustomTlv, DlrLevel, Fid, GatewayError, Gid, Group, HttpConnector, HttpMethod, Money,
-    MtQuotas, SmppClientConfig, Uid, User,
+    MtQuotas, PasswordHash, SmppClientConfig, Uid, User,
 };
 use std::future::Future;
 use std::sync::Arc;
@@ -458,6 +458,17 @@ pub trait ConfigStore: Send + Sync + 'static {
     ) -> impl Future<Output = StoreResult<Option<User>>> + Send;
     fn list_users(&self) -> impl Future<Output = StoreResult<Vec<User>>> + Send;
     fn delete_user(&self, uid: &Uid) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// Atomically upgrades a user's legacy MD5 password hash to `new_hash` inside a
+    /// row-locked transaction ONLY if the user is still enabled, still at `expected_epoch`,
+    /// and still stores a legacy MD5 hash. Eliminates TOCTOU races against concurrent
+    /// user revocation/disabling.
+    fn upgrade_user_password_if_epoch(
+        &self,
+        uid: &Uid,
+        expected_epoch: u64,
+        new_hash: &PasswordHash,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
 
     fn upsert_smpp_connector(
         &self,

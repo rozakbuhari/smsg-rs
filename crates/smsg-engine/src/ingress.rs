@@ -647,33 +647,23 @@ pub(crate) fn schedule_md5_upgrade(
             return;
         };
 
-        let mut latest = match config_store.get_user(&uid).await {
-            Ok(Some(u)) => u,
-            Ok(None) => return,
-            Err(err) => {
-                warn!(uid = %uid, error = %err, "failed to re-fetch user before MD5->Argon2id upgrade");
+        match config_store
+            .upgrade_user_password_if_epoch(&uid, original_epoch, &new_hash)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                debug!(
+                    uid = %uid,
+                    original_epoch,
+                    "skipping stale MD5->Argon2id password upgrade (CAS guard)"
+                );
                 return;
             }
-        };
-
-        if !latest.enabled
-            || latest.auth_epoch != original_epoch
-            || !latest.password.is_legacy_md5()
-        {
-            debug!(
-                uid = %uid,
-                enabled = latest.enabled,
-                current_epoch = latest.auth_epoch,
-                original_epoch,
-                "skipping stale MD5->Argon2id password upgrade"
-            );
-            return;
-        }
-
-        latest.password = new_hash.clone();
-        if let Err(err) = config_store.upsert_user(&latest).await {
-            warn!(uid = %uid, error = %err, "failed to persist upgraded Argon2id password");
-            return;
+            Err(err) => {
+                warn!(uid = %uid, error = %err, "failed to persist upgraded Argon2id password");
+                return;
+            }
         }
 
         // Atomically update the user's password inside the live snapshot via RCU only if

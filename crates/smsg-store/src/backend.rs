@@ -11,7 +11,8 @@ use crate::traits::{
 };
 use smallvec::SmallVec;
 use smsg_core::{
-    Cid, Fid, GatewayError, Gid, Group, HttpConnector, MtQuotas, SmppClientConfig, Uid, User,
+    Cid, Fid, GatewayError, Gid, Group, HttpConnector, MtQuotas, PasswordHash, SmppClientConfig,
+    Uid, User,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -397,6 +398,24 @@ impl ConfigStore for AnyConfigStore {
         match self {
             Self::Standalone(s) => s.delete_user(uid).await,
             Self::Cluster(c) => c.delete_user(uid).await,
+        }
+    }
+
+    async fn upgrade_user_password_if_epoch(
+        &self,
+        uid: &Uid,
+        expected_epoch: u64,
+        new_hash: &PasswordHash,
+    ) -> StoreResult<bool> {
+        match self {
+            Self::Standalone(s) => {
+                s.upgrade_user_password_if_epoch(uid, expected_epoch, new_hash)
+                    .await
+            }
+            Self::Cluster(c) => {
+                c.upgrade_user_password_if_epoch(uid, expected_epoch, new_hash)
+                    .await
+            }
         }
     }
 
