@@ -29,26 +29,32 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
+            asset_name: linux-amd64-static
             os: ubuntu-latest
             musl: true
             cc_env: CC_x86_64_unknown_linux_musl
           - target: aarch64-unknown-linux-musl
+            asset_name: linux-arm64-static
             os: ubuntu-24.04-arm
             musl: true
             cc_env: CC_aarch64_unknown_linux_musl
           - target: x86_64-unknown-linux-gnu
+            asset_name: linux-amd64
             os: ubuntu-latest
             musl: false
             cc_env: ""
           - target: aarch64-unknown-linux-gnu
+            asset_name: linux-arm64
             os: ubuntu-24.04-arm
             musl: false
             cc_env: ""
           - target: aarch64-apple-darwin
+            asset_name: darwin-arm64
             os: macos-15
             musl: false
             cc_env: ""
           - target: x86_64-apple-darwin
+            asset_name: darwin-amd64
             os: macos-15
             musl: false
             cc_env: ""
@@ -104,7 +110,7 @@ jobs:
         run: |
           TAG="${{ steps.tag.outputs.name }}"
           TARGET="${{ matrix.target }}"
-          PKG="smsg-${TAG}-${TARGET}"
+          PKG="smsg-${TAG}-${{ matrix.asset_name }}"
           mkdir -p "dist/${PKG}"
           cp "target/${TARGET}/release/smsg" "dist/${PKG}/smsg"
           chmod +x "dist/${PKG}/smsg"
@@ -125,7 +131,7 @@ jobs:
       - name: Upload release archive
         uses: actions/upload-artifact@v7
         with:
-          name: binary-${{ matrix.target }}
+          name: binary-${{ matrix.asset_name }}
           path: dist/smsg-*.tar.gz*
           if-no-files-found: error
 
