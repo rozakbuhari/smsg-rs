@@ -29,3 +29,98 @@ async fn serve_ui() -> impl IntoResponse {
         Html(ADMIN_HTML),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn ui_serves_full_crud_tabs_and_is_xss_and_cdn_safe() {
+        let app = router();
+
+        let redirect = app
+            .clone()
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(redirect.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(redirect.headers().get(header::LOCATION).unwrap(), "/ui");
+
+        let resp = app
+            .oneshot(Request::get("/ui").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert_eq!(
+            resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+
+        let bytes = to_bytes(resp.into_body(), 2 * 1024 * 1024).await.unwrap();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+
+        // Core shell & all 5 tabs / sections
+        for needle in [
+            "smsg Admin Console",
+            "id=\"tab-overview\"",
+            "id=\"tab-users\"",
+            "id=\"tab-routes\"",
+            "id=\"tab-logs\"",
+            "id=\"tab-dlq\"",
+            // Connectors CRUD + enriched stats
+            "id=\"smpp-modal\"",
+            "id=\"smpp-auto-ton-npi\"",
+            "id=\"http-modal\"",
+            "/admin/connectors/smpp",
+            "/admin/connectors/http",
+            "throttled_error_count",
+            "effective_window",
+            "last_activity_unix",
+            // Groups & Users CRUD + live SMPP stats
+            "id=\"group-quick-form\"",
+            "id=\"user-gid-filter\"",
+            "id=\"user-modal\"",
+            "/admin/groups",
+            "/admin/stats/users",
+            // Filters & MT/MO Routes CRUD + Weighted preview + Route Tester
+            "id=\"filter-modal\"",
+            "QuotaThreshold",
+            "id=\"route-modal\"",
+            "RandomRoundrobin",
+            "id=\"mt-routes-flush-btn\"",
+            "id=\"mo-routes-flush-btn\"",
+            "id=\"route-test-form\"",
+            // Logs & Analytics + graceful disabled banner
+            "/admin/logs",
+            "/admin/analytics/summary",
+            "CDR / Message Log store not enabled on this node",
+        ] {
+            assert!(
+                html.contains(needle),
+                "expected /ui HTML to contain {needle}"
+            );
+        }
+
+        // Zero external CDN dependencies & strict XSS-safe DOM (no raw innerHTML)
+        for forbidden in [
+            "https://cdn.",
+            "http://cdn.",
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+        ] {
+            assert!(
+                !html.contains(forbidden),
+                "unexpected forbidden pattern in /ui HTML: {forbidden}"
+            );
+        }
+    }
+}

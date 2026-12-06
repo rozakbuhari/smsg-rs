@@ -20,6 +20,7 @@
     --warn-bg: rgba(245, 158, 11, 0.14);
     --err: #ef4444;
     --err-bg: rgba(239, 68, 68, 0.14);
+    --info-bg: rgba(59, 130, 246, 0.16);
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
@@ -36,6 +37,7 @@
   .hidden { display: none !important; }
   .mono { font-family: var(--mono); font-size: 12.5px; }
   .muted { color: var(--muted); }
+  .subline { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
 
   /* Auth screen */
   .auth-wrap {
@@ -145,7 +147,7 @@
   }
 
   main.container {
-    max-width: 1320px;
+    max-width: 1360px;
     margin: 0 auto;
     padding: 20px 24px 48px;
   }
@@ -172,6 +174,17 @@
   .banner-kv { display: flex; flex-direction: column; gap: 2px; }
   .banner-kv .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
   .banner-kv .v { font-weight: 600; }
+
+  .notice-banner {
+    background: var(--warn-bg);
+    border: 1px solid rgba(245, 158, 11, 0.38);
+    color: #fde68a;
+    border-radius: 10px;
+    padding: 16px 20px;
+    margin-bottom: 18px;
+  }
+  .notice-banner h3 { margin: 0 0 4px; font-size: 15px; color: #fcd34d; }
+  .notice-banner p { margin: 0; font-size: 13px; color: #fef3c7; opacity: 0.9; }
 
   .kpi-grid {
     display: grid;
@@ -217,25 +230,69 @@
   }
   .panel-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
   .panel-body { padding: 18px; }
+  .panel-foot {
+    padding: 12px 18px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
 
   /* Controls & Inputs */
-  input[type="text"], input[type="password"], input[type="number"], select, textarea {
+  input[type="text"], input[type="password"], input[type="number"], input[type="url"], select, textarea {
     background: var(--bg);
     color: var(--text);
     border: 1px solid var(--border);
     border-radius: 7px;
-    padding: 8px 11px;
+    padding: 7px 11px;
     font: inherit;
+    font-size: 13px;
     outline: none;
     transition: border-color 0.15s;
+    min-width: 0;
   }
   input:focus, select:focus, textarea:focus { border-color: var(--accent); }
-  .field { display: flex; flex-direction: column; gap: 5px; }
+  input:disabled, select:disabled { opacity: 0.6; cursor: not-allowed; }
+  .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
   .field label { font-size: 12px; color: var(--muted); font-weight: 500; }
+  .check-field {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-top: 20px;
+    font-size: 13px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .check-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    cursor: pointer;
+    user-select: none;
+  }
   .form-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
     gap: 12px;
+  }
+  .form-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 12px;
+  }
+  .form-section-title {
+    margin: 16px 0 8px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
   }
   .toolbar {
     display: flex;
@@ -260,6 +317,7 @@
     font-weight: 600;
     cursor: pointer;
     transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+    white-space: nowrap;
   }
   .btn:hover:not(:disabled) { background: #232f50; }
   .btn:disabled { opacity: 0.5; cursor: not-allowed; }
@@ -288,6 +346,17 @@
   }
   .btn-danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.24); }
   .btn-sm { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
+  .btn-icon {
+    background: transparent;
+    border: none;
+    color: var(--muted);
+    font-size: 18px;
+    line-height: 1;
+    cursor: pointer;
+    padding: 4px 8px;
+    border-radius: 6px;
+  }
+  .btn-icon:hover { background: var(--surface-2); color: var(--text); }
 
   /* Badges */
   .badge {
@@ -298,11 +367,12 @@
     font-size: 11.5px;
     font-weight: 600;
     letter-spacing: 0.02em;
+    white-space: nowrap;
   }
   .badge-ok { background: var(--ok-bg); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.3); }
   .badge-warn { background: var(--warn-bg); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.3); }
   .badge-err { background: var(--err-bg); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.3); }
-  .badge-info { background: rgba(59, 130, 246, 0.16); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.35); }
+  .badge-info { background: var(--info-bg); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.35); }
 
   /* Tables */
   .table-wrap { overflow-x: auto; }
@@ -330,7 +400,7 @@
   .actions { display: flex; gap: 6px; flex-wrap: wrap; }
   .empty-row { text-align: center; padding: 28px; color: var(--muted); }
 
-  /* Route result box */
+  /* Chips & Dynamic rows */
   .result-box {
     margin-top: 16px;
     background: var(--bg);
@@ -346,6 +416,9 @@
   }
   .chip-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
   .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     background: var(--surface-2);
     border: 1px solid var(--border);
     border-radius: 6px;
@@ -353,13 +426,70 @@
     font-family: var(--mono);
     font-size: 12px;
   }
+  .chip-remove {
+    background: transparent;
+    border: none;
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 14px;
+    line-height: 1;
+    padding: 0 2px;
+  }
+  .chip-remove:hover { color: #fca5a5; }
+
+  .dynamic-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 6px;
+  }
+  .dynamic-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+  .dynamic-row input, .dynamic-row select { flex: 1 1 130px; }
+  .dynamic-row .weight-input { flex: 0 0 96px; }
+  .pct-pill {
+    min-width: 64px;
+    text-align: center;
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: var(--info-bg);
+    color: #93c5fd;
+    border: 1px solid rgba(59, 130, 246, 0.35);
+  }
+
+  /* Groups bar */
+  .groups-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 14px 18px;
+  }
+  .group-card {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 12px;
+  }
 
   /* Modal */
   .modal-backdrop {
     position: fixed;
     inset: 0;
     z-index: 40;
-    background: rgba(5, 8, 18, 0.72);
+    background: rgba(5, 8, 18, 0.74);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -367,16 +497,28 @@
   }
   .modal {
     width: 100%;
-    max-width: 420px;
+    max-width: 440px;
+    max-height: 90vh;
+    overflow-y: auto;
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 12px;
     padding: 22px;
     box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
   }
-  .modal h3 { margin: 0 0 6px; font-size: 16px; }
+  .modal-lg { max-width: 720px; }
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  .modal-head h3 { margin: 0; font-size: 16px; }
   .modal-footer {
     margin-top: 18px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
     display: flex;
     justify-content: flex-end;
     gap: 8px;
@@ -387,8 +529,8 @@
     position: fixed;
     bottom: 20px;
     right: 20px;
-    z-index: 50;
-    max-width: 420px;
+    z-index: 60;
+    max-width: 440px;
     padding: 11px 16px;
     border-radius: 8px;
     border: 1px solid var(--border);
@@ -444,8 +586,9 @@
 
   <nav class="tabs" role="tablist">
     <button type="button" class="tab-btn active" data-tab="overview" role="tab">Overview &amp; Connectors</button>
-    <button type="button" class="tab-btn" data-tab="users" role="tab">Users &amp; Quotas</button>
-    <button type="button" class="tab-btn" data-tab="routes" role="tab">Route Tester</button>
+    <button type="button" class="tab-btn" data-tab="users" role="tab">Groups &amp; Users</button>
+    <button type="button" class="tab-btn" data-tab="routes" role="tab">Routing &amp; Filters</button>
+    <button type="button" class="tab-btn" data-tab="logs" role="tab">Message Logs &amp; Analytics</button>
     <button type="button" class="tab-btn" data-tab="dlq" role="tab">Dead-Letter Queue</button>
   </nav>
 
@@ -478,7 +621,10 @@
       <div class="panel">
         <div class="panel-head">
           <h2>SMPP Upstream Connectors</h2>
-          <span id="connectors-count" class="muted"></span>
+          <div class="toolbar">
+            <span id="connectors-count" class="muted"></span>
+            <button id="smpp-create-btn" type="button" class="btn btn-sm btn-primary">+ New SMPP Connector</button>
+          </div>
         </div>
         <div class="table-wrap">
           <table>
@@ -490,7 +636,8 @@
                 <th>Config</th>
                 <th>Live State</th>
                 <th>Submit OK / Err</th>
-                <th>In-Flight</th>
+                <th>In-Flight / Window</th>
+                <th>Health / Activity</th>
                 <th>Actions</th>
               </tr>
             </thead>
@@ -498,15 +645,60 @@
           </table>
         </div>
       </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>HTTP Upstream / MO Connectors</h2>
+          <div class="toolbar">
+            <span id="http-connectors-count" class="muted"></span>
+            <button id="http-create-btn" type="button" class="btn btn-sm btn-primary">+ New HTTP Connector</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>CID</th>
+                <th>Method</th>
+                <th>Base URL</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="http-connectors-tbody"></tbody>
+          </table>
+        </div>
+      </div>
     </section>
 
-    <!-- Tab 2: Users & Quotas -->
+    <!-- Tab 2: Groups & Users -->
     <section id="tab-users" class="tab-pane hidden">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Groups</h2>
+          <div class="toolbar">
+            <span id="groups-count" class="muted"></span>
+            <form id="group-quick-form" class="toolbar">
+              <input id="group-new-gid" type="text" placeholder="New group GID..." required style="width: 170px;">
+              <label class="check-inline">
+                <input id="group-new-enabled" type="checkbox" checked>
+                Enabled
+              </label>
+              <button type="submit" class="btn btn-sm btn-primary">+ Create Group</button>
+            </form>
+          </div>
+        </div>
+        <div id="groups-list" class="groups-grid"></div>
+      </div>
+
       <div class="panel">
         <div class="panel-head">
           <h2>Users &amp; Quotas</h2>
           <div class="toolbar">
-            <input id="user-filter" type="text" placeholder="Filter by UID, username, or group...">
+            <select id="user-gid-filter" aria-label="Filter by group">
+              <option value="">All Groups</option>
+            </select>
+            <input id="user-filter" type="text" placeholder="Search UID or username...">
+            <button id="user-create-btn" type="button" class="btn btn-sm btn-primary">+ New User</button>
           </div>
         </div>
         <div class="table-wrap">
@@ -518,6 +710,7 @@
                 <th>Group</th>
                 <th>Balance</th>
                 <th>SMS Count</th>
+                <th>Live SMPP</th>
                 <th>Status</th>
                 <th>Actions</th>
               </tr>
@@ -528,8 +721,86 @@
       </div>
     </section>
 
-    <!-- Tab 3: Route Tester -->
+    <!-- Tab 3: Routing & Filters -->
     <section id="tab-routes" class="tab-pane hidden">
+      <!-- Filters Panel -->
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Filters</h2>
+          <div class="toolbar">
+            <span id="filters-count" class="muted"></span>
+            <button id="filter-create-btn" type="button" class="btn btn-sm btn-primary">+ New Filter</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>FID</th>
+                <th>Type</th>
+                <th>Definition</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="filters-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- MT Routes Panel -->
+      <div class="panel">
+        <div class="panel-head">
+          <h2>MT Routes (Outbound)</h2>
+          <div class="toolbar">
+            <span id="mt-routes-count" class="muted"></span>
+            <button id="mt-route-create-btn" type="button" class="btn btn-sm btn-primary">+ New MT Route</button>
+            <button id="mt-routes-flush-btn" type="button" class="btn btn-sm btn-danger">Flush MT</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Order</th>
+                <th>Kind</th>
+                <th>Connectors / Weights</th>
+                <th>Rate</th>
+                <th>Filters</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="mt-routes-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- MO Routes Panel -->
+      <div class="panel">
+        <div class="panel-head">
+          <h2>MO Routes (Inbound)</h2>
+          <div class="toolbar">
+            <span id="mo-routes-count" class="muted"></span>
+            <button id="mo-route-create-btn" type="button" class="btn btn-sm btn-primary">+ New MO Route</button>
+            <button id="mo-routes-flush-btn" type="button" class="btn btn-sm btn-danger">Flush MO</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Order</th>
+                <th>Kind</th>
+                <th>Connectors / Weights</th>
+                <th>Filters</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="mo-routes-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Dry-Run Route Tester -->
       <div class="panel">
         <div class="panel-head">
           <h2>Dry-Run Route Evaluator</h2>
@@ -581,6 +852,14 @@
                 <label for="rt-tags">Tags (comma-separated)</label>
                 <input id="rt-tags" type="text" placeholder="e.g. otp, vip">
               </div>
+              <div class="field">
+                <label for="rt-sms-count">Quota SMS Override (optional)</label>
+                <input id="rt-sms-count" type="number" step="1" min="0" placeholder="e.g. 50">
+              </div>
+              <div class="field">
+                <label for="rt-balance">Quota Balance Override (optional)</label>
+                <input id="rt-balance" type="number" step="0.000001" placeholder="e.g. 2.50">
+              </div>
             </div>
             <div class="field" style="margin-top: 12px;">
               <label for="rt-content">Message Content</label>
@@ -596,7 +875,102 @@
       </div>
     </section>
 
-    <!-- Tab 4: Dead-Letter Queue -->
+    <!-- Tab 4: Message Logs & Analytics -->
+    <section id="tab-logs" class="tab-pane hidden">
+      <div id="logs-unavailable-banner" class="notice-banner hidden">
+        <h3>CDR / Message Log store not enabled on this node</h3>
+        <p id="logs-unavailable-detail">Enable the CDR store in gateway configuration ([cdr] enabled = true, store_enabled = true) to inspect submit logs and delivery analytics.</p>
+      </div>
+
+      <div id="logs-content">
+        <div id="logs-kpi-grid" class="kpi-grid"></div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Message Logs (CDR)</h2>
+            <span id="logs-summary-meta" class="muted"></span>
+          </div>
+          <div class="panel-body" style="padding-bottom: 12px; border-bottom: 1px solid var(--border);">
+            <form id="logs-filter-form" class="form-grid">
+              <div class="field">
+                <label for="log-gid">Group (GID)</label>
+                <input id="log-gid" type="text" placeholder="e.g. g1">
+              </div>
+              <div class="field">
+                <label for="log-uid">User (UID)</label>
+                <input id="log-uid" type="text" placeholder="e.g. u1">
+              </div>
+              <div class="field">
+                <label for="log-cid">Connector (CID)</label>
+                <input id="log-cid" type="text" placeholder="e.g. smsc1">
+              </div>
+              <div class="field">
+                <label for="log-status">Status</label>
+                <input id="log-status" type="text" list="log-status-options" placeholder="e.g. DELIVRD">
+                <datalist id="log-status-options">
+                  <option value="SUBMITTED"></option>
+                  <option value="ESME_ROK"></option>
+                  <option value="DELIVRD"></option>
+                  <option value="UNDELIV"></option>
+                  <option value="DEAD_LETTER"></option>
+                </datalist>
+              </div>
+              <div class="field">
+                <label for="log-dst">Destination</label>
+                <input id="log-dst" type="text" placeholder="e.g. 628123456789">
+              </div>
+              <div class="field">
+                <label for="log-client-ref">Client Ref / Campaign</label>
+                <input id="log-client-ref" type="text" placeholder="e.g. cmp-2026-01">
+              </div>
+              <div class="field">
+                <label for="log-limit">Page Size</label>
+                <select id="log-limit">
+                  <option value="25">25</option>
+                  <option value="50" selected>50</option>
+                  <option value="100">100</option>
+                  <option value="200">200</option>
+                </select>
+              </div>
+              <div class="field" style="justify-content: flex-end;">
+                <label>&nbsp;</label>
+                <div class="toolbar">
+                  <button type="submit" class="btn btn-sm btn-primary">Search</button>
+                  <button id="logs-reset-btn" type="button" class="btn btn-sm">Reset</button>
+                </div>
+              </div>
+            </form>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Timestamp</th>
+                  <th>Msg ID / Ref</th>
+                  <th>User / Group</th>
+                  <th>Connector</th>
+                  <th>Source &rarr; Dest</th>
+                  <th>Parts</th>
+                  <th>Status</th>
+                  <th>Charge</th>
+                  <th>Trials</th>
+                </tr>
+              </thead>
+              <tbody id="logs-tbody"></tbody>
+            </table>
+          </div>
+          <div class="panel-foot">
+            <span id="logs-page-info" class="muted"></span>
+            <div class="toolbar">
+              <button id="logs-prev-btn" type="button" class="btn btn-sm" disabled>&larr; Prev</button>
+              <button id="logs-next-btn" type="button" class="btn btn-sm" disabled>Next &rarr;</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 5: Dead-Letter Queue -->
     <section id="tab-dlq" class="tab-pane hidden">
       <div class="panel">
         <div class="panel-head">
@@ -634,10 +1008,209 @@
   </main>
 </div>
 
-<!-- Top-Up Modal -->
+<!-- Modal: SMPP Connector Create / Edit -->
+<div id="smpp-modal" class="modal-backdrop hidden">
+  <form id="smpp-form" class="modal modal-lg">
+    <div class="modal-head">
+      <h3 id="smpp-modal-title">Create SMPP Connector</h3>
+      <button type="button" class="btn-icon modal-close" data-close="smpp-modal" aria-label="Close">&times;</button>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label for="smpp-cid">Connector ID (CID)</label>
+        <input id="smpp-cid" type="text" required placeholder="e.g. smsc1">
+      </div>
+      <div class="field">
+        <label for="smpp-host">Host</label>
+        <input id="smpp-host" type="text" required placeholder="e.g. smpp.carrier.net">
+      </div>
+      <div class="field">
+        <label for="smpp-port">Port</label>
+        <input id="smpp-port" type="number" min="1" max="65535" required value="2775">
+      </div>
+      <div class="field">
+        <label for="smpp-username">Username (system_id)</label>
+        <input id="smpp-username" type="text" required placeholder="smppclient">
+      </div>
+      <div class="field">
+        <label for="smpp-password">Password</label>
+        <input id="smpp-password" type="password" placeholder="password">
+      </div>
+      <div class="field">
+        <label for="smpp-bind-mode">Bind Mode</label>
+        <select id="smpp-bind-mode">
+          <option value="transceiver">Transceiver (TRX)</option>
+          <option value="transmitter">Transmitter (TX)</option>
+          <option value="receiver">Receiver (RX)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="smpp-binds">Binds</label>
+        <input id="smpp-binds" type="number" min="1" max="256" required value="1">
+      </div>
+      <div class="field">
+        <label for="smpp-max-window">Max Window</label>
+        <input id="smpp-max-window" type="number" min="1" max="65535" required value="256">
+      </div>
+      <div class="field">
+        <label for="smpp-throughput">Submit Throughput (MPS, 0 = unlimited)</label>
+        <input id="smpp-throughput" type="number" step="0.1" min="0" value="0">
+      </div>
+    </div>
+
+    <div class="form-section-title">Addressing &amp; TON / NPI</div>
+    <div class="form-grid">
+      <div class="field">
+        <label for="smpp-source-addr">Default Source Address (optional)</label>
+        <input id="smpp-source-addr" type="text" placeholder="Leave blank for caller default">
+      </div>
+      <div class="field">
+        <label for="smpp-src-ton">Source Addr TON</label>
+        <input id="smpp-src-ton" type="number" min="0" max="255" value="2">
+      </div>
+      <div class="field">
+        <label for="smpp-src-npi">Source Addr NPI</label>
+        <input id="smpp-src-npi" type="number" min="0" max="255" value="1">
+      </div>
+      <div class="field">
+        <label for="smpp-dst-ton">Dest Addr TON</label>
+        <input id="smpp-dst-ton" type="number" min="0" max="255" value="1">
+      </div>
+      <div class="field">
+        <label for="smpp-dst-npi">Dest Addr NPI</label>
+        <input id="smpp-dst-npi" type="number" min="0" max="255" value="1">
+      </div>
+      <label class="check-field">
+        <input id="smpp-auto-ton-npi" type="checkbox">
+        Auto-detect TON/NPI
+      </label>
+    </div>
+
+    <div class="form-section-title">Transport &amp; Lifecycle</div>
+    <div class="toolbar" style="gap: 20px;">
+      <label class="check-inline">
+        <input id="smpp-tls-enabled" type="checkbox">
+        Enable TLS (SMPP over TLS)
+      </label>
+      <label class="check-inline">
+        <input id="smpp-enabled" type="checkbox" checked>
+        Enabled (start connector immediately)
+      </label>
+    </div>
+
+    <div class="modal-footer">
+      <button type="button" class="btn modal-close" data-close="smpp-modal">Cancel</button>
+      <button type="submit" class="btn btn-primary">Save SMPP Connector</button>
+    </div>
+  </form>
+</div>
+
+<!-- Modal: HTTP Connector Create / Edit -->
+<div id="http-modal" class="modal-backdrop hidden">
+  <form id="http-form" class="modal">
+    <div class="modal-head">
+      <h3 id="http-modal-title">Create HTTP Connector</h3>
+      <button type="button" class="btn-icon modal-close" data-close="http-modal" aria-label="Close">&times;</button>
+    </div>
+    <div class="field">
+      <label for="http-cid">Connector ID (CID)</label>
+      <input id="http-cid" type="text" required placeholder="e.g. hook1">
+    </div>
+    <div class="field" style="margin-top: 12px;">
+      <label for="http-method">HTTP Method</label>
+      <select id="http-method">
+        <option value="POST">POST</option>
+        <option value="GET">GET</option>
+      </select>
+    </div>
+    <div class="field" style="margin-top: 12px;">
+      <label for="http-base-url">Base URL</label>
+      <input id="http-base-url" type="url" required placeholder="https://example.com/mo-webhook">
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn modal-close" data-close="http-modal">Cancel</button>
+      <button type="submit" class="btn btn-primary">Save HTTP Connector</button>
+    </div>
+  </form>
+</div>
+
+<!-- Modal: User Create / Edit -->
+<div id="user-modal" class="modal-backdrop hidden">
+  <form id="user-form" class="modal modal-lg">
+    <div class="modal-head">
+      <h3 id="user-modal-title">Create User</h3>
+      <button type="button" class="btn-icon modal-close" data-close="user-modal" aria-label="Close">&times;</button>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label for="usr-uid">User ID (UID)</label>
+        <input id="usr-uid" type="text" required placeholder="e.g. u1">
+      </div>
+      <div class="field">
+        <label for="usr-gid">Group ID (GID)</label>
+        <input id="usr-gid" type="text" list="groups-datalist" required placeholder="e.g. g1">
+        <datalist id="groups-datalist"></datalist>
+      </div>
+      <div class="field">
+        <label for="usr-username">Username</label>
+        <input id="usr-username" type="text" required placeholder="e.g. alice">
+      </div>
+      <div class="field">
+        <label id="usr-password-label" for="usr-password">Password</label>
+        <input id="usr-password" type="password" placeholder="Required for new user">
+      </div>
+      <label class="check-field">
+        <input id="usr-enabled" type="checkbox" checked>
+        Enabled
+      </label>
+    </div>
+
+    <div class="form-section-title">MT Defaults &amp; Value Filters (Regex)</div>
+    <div class="form-grid-2">
+      <div class="field">
+        <label for="usr-default-src">Default Source Address</label>
+        <input id="usr-default-src" type="text" placeholder="Optional default Sender ID">
+      </div>
+      <div class="field">
+        <label for="usr-vf-src">Source Address Filter (regex)</label>
+        <input id="usr-vf-src" type="text" value=".*" placeholder=".*">
+      </div>
+      <div class="field">
+        <label for="usr-vf-dst">Destination Address Filter (regex)</label>
+        <input id="usr-vf-dst" type="text" value=".*" placeholder=".*">
+      </div>
+      <div class="field">
+        <label for="usr-vf-content">Content Filter (regex)</label>
+        <input id="usr-vf-content" type="text" value=".*" placeholder=".*">
+      </div>
+    </div>
+
+    <div class="form-section-title">SMPP Server (SMPPS) Credentials</div>
+    <div class="form-grid">
+      <label class="check-field" style="padding-top: 8px;">
+        <input id="usr-smpps-bind" type="checkbox" checked>
+        Allow SMPP Server Bind
+      </label>
+      <div class="field">
+        <label for="usr-smpps-max-bindings">Max Bindings (blank = unlimited)</label>
+        <input id="usr-smpps-max-bindings" type="number" min="1" step="1" placeholder="Unlimited">
+      </div>
+    </div>
+
+    <div class="modal-footer">
+      <button type="button" class="btn modal-close" data-close="user-modal">Cancel</button>
+      <button type="submit" class="btn btn-primary">Save User</button>
+    </div>
+  </form>
+</div>
+
+<!-- Modal: Top-Up User Quotas -->
 <div id="topup-modal" class="modal-backdrop hidden">
   <form id="topup-form" class="modal">
-    <h3 id="topup-title">Top-Up User Quotas</h3>
+    <div class="modal-head">
+      <h3 id="topup-title">Top-Up User Quotas</h3>
+      <button type="button" class="btn-icon modal-close" data-close="topup-modal" aria-label="Close">&times;</button>
+    </div>
     <p class="muted" style="margin: 0 0 14px; font-size: 12.5px;">
       Enter a balance delta and/or SMS count delta to adjust live ledger quotas.
     </p>
@@ -650,8 +1223,97 @@
       <input id="topup-sms" type="number" step="1" placeholder="Leave blank to skip">
     </div>
     <div class="modal-footer">
-      <button id="topup-cancel" type="button" class="btn">Cancel</button>
+      <button id="topup-cancel" type="button" class="btn modal-close" data-close="topup-modal">Cancel</button>
       <button type="submit" class="btn btn-primary">Apply Adjustment</button>
+    </div>
+  </form>
+</div>
+
+<!-- Modal: Create Filter -->
+<div id="filter-modal" class="modal-backdrop hidden">
+  <form id="filter-form" class="modal modal-lg">
+    <div class="modal-head">
+      <h3>Create Filter</h3>
+      <button type="button" class="btn-icon modal-close" data-close="filter-modal" aria-label="Close">&times;</button>
+    </div>
+    <div class="form-grid-2">
+      <div class="field">
+        <label for="flt-fid">Filter ID (FID)</label>
+        <input id="flt-fid" type="text" required placeholder="e.g. f_id_prefix">
+      </div>
+      <div class="field">
+        <label for="flt-type">Filter Type</label>
+        <select id="flt-type">
+          <option value="DestinationAddr">DestinationAddr (regex)</option>
+          <option value="SourceAddr">SourceAddr (regex)</option>
+          <option value="ShortMessage">ShortMessage (regex)</option>
+          <option value="User">User (UID)</option>
+          <option value="Group">Group (GID)</option>
+          <option value="Connector">Connector (CID)</option>
+          <option value="Tag">Tag</option>
+          <option value="DateInterval">DateInterval (YYYY-MM-DD)</option>
+          <option value="TimeInterval">TimeInterval (HH:MM:SS)</option>
+          <option value="Transparent">Transparent (match all)</option>
+          <option value="PrefixList">PrefixList (native)</option>
+          <option value="Length">Length (native)</option>
+          <option value="DataCoding">DataCoding (native)</option>
+          <option value="Tlv">Tlv (native)</option>
+          <option value="QuotaThreshold">QuotaThreshold (native)</option>
+          <option value="Not">Not (negate filter)</option>
+          <option value="Any">Any (OR group)</option>
+        </select>
+      </div>
+    </div>
+    <div id="flt-params" style="margin-top: 14px;"></div>
+    <div class="modal-footer">
+      <button type="button" class="btn modal-close" data-close="filter-modal">Cancel</button>
+      <button type="submit" class="btn btn-primary">Save Filter</button>
+    </div>
+  </form>
+</div>
+
+<!-- Modal: Create MT / MO Route -->
+<div id="route-modal" class="modal-backdrop hidden">
+  <form id="route-form" class="modal modal-lg">
+    <div class="modal-head">
+      <h3 id="route-modal-title">Create MT Route</h3>
+      <button type="button" class="btn-icon modal-close" data-close="route-modal" aria-label="Close">&times;</button>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label for="rte-kind">Route Kind</label>
+        <select id="rte-kind">
+          <option value="Default">Default (order = 0)</option>
+          <option value="Static" selected>Static</option>
+          <option value="RandomRoundrobin">RandomRoundRobin</option>
+          <option value="Failover">Failover</option>
+          <option value="Weighted">Weighted</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="rte-order">Order (higher = higher priority)</label>
+        <input id="rte-order" type="number" min="0" step="1" required value="10">
+      </div>
+      <div id="rte-rate-wrap" class="field">
+        <label for="rte-rate">Unit Rate (currency per part)</label>
+        <input id="rte-rate" type="number" step="0.000001" min="0" value="0">
+      </div>
+    </div>
+
+    <div class="form-section-title" id="rte-conn-section-title">Connector Target(s)</div>
+    <div id="rte-connectors-area"></div>
+    <div id="rte-weight-summary" class="subline hidden" style="margin-top: 6px;"></div>
+
+    <div class="form-section-title">Route Filters (AND conjunction; empty matches all)</div>
+    <div class="toolbar">
+      <select id="rte-filter-select" style="flex: 1 1 240px;"></select>
+      <button id="rte-filter-add-btn" type="button" class="btn btn-sm">+ Attach Filter</button>
+    </div>
+    <div id="rte-attached-filters" class="chip-list" style="margin-top: 8px;"></div>
+
+    <div class="modal-footer">
+      <button type="button" class="btn modal-close" data-close="route-modal">Cancel</button>
+      <button type="submit" class="btn btn-primary">Save Route</button>
     </div>
   </form>
 </div>
@@ -664,11 +1326,34 @@
 
   const TOKEN_KEY = "smsg_admin_token";
   const AUTHED_KEY = "smsg_admin_authed";
+
   let activeTab = "overview";
   let refreshTimer = null;
-  let cachedUsers = [];
-  let topupUid = null;
   let toastTimer = null;
+
+  // Cached state
+  let cachedSmppConnectors = [];
+  let cachedHttpConnectors = [];
+  let cachedGroups = [];
+  let cachedUsers = [];
+  let cachedUserStats = {};
+  let cachedFilters = [];
+  let cachedMtRoutes = [];
+  let cachedMoRoutes = [];
+
+  // Modal state
+  let editingSmppCid = null;
+  let editingHttpCid = null;
+  let editingUserUid = null;
+  let topupUid = null;
+  let routeModalDir = "mt"; // "mt" | "mo"
+  let routeAttachedFilters = []; // [{ label, def }]
+  let routeConnectorRows = []; // [{ targetType, value, weight }]
+
+  // Logs pagination state
+  let logsOffset = 0;
+  let logsTotal = null;
+  let logsLastCount = 0;
 
   const $ = (id) => document.getElementById(id);
 
@@ -678,6 +1363,9 @@
       for (const [k, v] of Object.entries(attrs)) {
         if (k === "className") node.className = v;
         else if (k === "text") node.textContent = v;
+        else if (k === "value") node.value = v;
+        else if (k === "checked") node.checked = Boolean(v);
+        else if (k === "disabled") node.disabled = Boolean(v);
         else if (k.startsWith("on") && typeof v === "function") {
           node.addEventListener(k.slice(2).toLowerCase(), v);
         } else if (v !== null && v !== undefined) {
@@ -718,11 +1406,43 @@
     return (Number(micros) / 1_000_000).toFixed(4);
   }
 
+  function fmtRateMicros(micros) {
+    if (micros === null || micros === undefined) return "0.000000";
+    return (Number(micros) / 1_000_000).toFixed(6);
+  }
+
   function fmtTime(iso) {
     if (!iso) return "-";
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return String(iso);
     return d.toISOString().replace("T", " ").replace(/\.\d+Z$/, "Z");
+  }
+
+  function fmtUnix(secs) {
+    if (secs === null || secs === undefined || Number(secs) <= 0) return null;
+    const ms = Number(secs) > 1e12 ? Number(secs) : Number(secs) * 1000;
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return null;
+    return d.toISOString().replace("T", " ").replace(/\.\d+Z$/, "Z");
+  }
+
+  function anyModalOpen() {
+    return document.querySelector(".modal-backdrop:not(.hidden)") !== null;
+  }
+
+  function closeModal(id) {
+    const node = $(id);
+    if (node) node.classList.add("hidden");
+    if (id === "topup-modal") topupUid = null;
+    if (id === "smpp-modal") editingSmppCid = null;
+    if (id === "http-modal") editingHttpCid = null;
+    if (id === "user-modal") editingUserUid = null;
+  }
+
+  function closeAllModals() {
+    document.querySelectorAll(".modal-backdrop:not(.hidden)").forEach((m) => {
+      closeModal(m.id);
+    });
   }
 
   function getToken() {
@@ -738,6 +1458,7 @@
     sessionStorage.removeItem(TOKEN_KEY);
     sessionStorage.removeItem(AUTHED_KEY);
     stopAutoRefresh();
+    closeAllModals();
     $("app-view").classList.add("hidden");
     $("auth-view").classList.remove("hidden");
     $("token-input").value = "";
@@ -756,7 +1477,9 @@
     const resp = await fetch(path, opts);
     if (resp.status === 401) {
       clearSession();
-      throw new Error("Unauthorized — invalid or missing Admin Bearer token");
+      const err = new Error("Unauthorized — invalid or missing Admin Bearer token");
+      err.status = 401;
+      throw err;
     }
     let data = null;
     const text = await resp.text();
@@ -765,18 +1488,237 @@
     }
     if (!resp.ok) {
       const errMsg = (data && data.error) ? data.error : ("HTTP " + resp.status);
-      throw new Error(errMsg);
+      const err = new Error(errMsg);
+      err.status = resp.status;
+      err.data = data;
+      throw err;
     }
     return data;
   }
 
-  // ── Overview & Connectors ──────────────────────────────────────────────────
+  // ── Defaults for Rust backend structs ──────────────────────────────────────
+
+  function defaultSmppConfig(cid) {
+    return {
+      cid: cid,
+      host: "127.0.0.1",
+      port: 2775,
+      binds: 1,
+      max_window: 256,
+      tls: {
+        enabled: false,
+        ca_path: null,
+        cert_path: null,
+        key_path: null,
+        danger_accept_invalid_certs: false,
+      },
+      bind_mode: "transceiver",
+      username: "smppclient",
+      password: "password",
+      system_type: "",
+      addr_range: null,
+      bind_ton: 0,
+      bind_npi: 0,
+      source_addr: null,
+      source_addr_ton: 2,
+      source_addr_npi: 1,
+      dest_addr_ton: 1,
+      dest_addr_npi: 1,
+      auto_detect_ton_npi: false,
+      service_type: "",
+      esm_class: 3,
+      protocol_id: 0,
+      priority_flag: 0,
+      validity_period: null,
+      replace_if_present_flag: 0,
+      sm_default_msg_id: 0,
+      data_coding: 0,
+      bind_timeout_secs: 30,
+      enquire_link_interval_secs: 30,
+      inactivity_timeout_secs: 300,
+      response_timeout_secs: 120,
+      pdu_read_timeout_secs: 10,
+      reconnect_on_loss: true,
+      reconnect_on_loss_delay_secs: 10,
+      reconnect_on_failure: true,
+      reconnect_on_failure_delay_secs: 10,
+      submit_throughput: 0.0,
+      requeue_delay_secs: 120,
+      dlr_expiry_secs: 86400,
+      dlr_msgid_base: "Same",
+      custom_tlvs: [],
+      log_privacy: true,
+      enabled: true,
+    };
+  }
+
+  function defaultMtAuthorizations() {
+    return {
+      http_send: true,
+      http_bulk: false,
+      http_balance: true,
+      http_rate: true,
+      smpps_send: true,
+      http_long_content: true,
+      set_dlr_level: true,
+      http_set_dlr_method: true,
+      set_source_address: true,
+      set_priority: true,
+      set_validity_period: true,
+      set_hex_content: true,
+      set_schedule_delivery_time: true,
+    };
+  }
+
+  function defaultMtValueFilters() {
+    return {
+      destination_address: ".*",
+      source_address: ".*",
+      priority: "^[0-3]$",
+      validity_period: "^\\d+$",
+      content: ".*",
+    };
+  }
+
+  function defaultMtQuotas() {
+    return {
+      balance: null,
+      early_decrement_percent: null,
+      submit_sm_count: null,
+      http_throughput: null,
+      smpps_throughput: null,
+    };
+  }
+
+  function defaultSmppsCredential() {
+    return {
+      bind: true,
+      ip_allowlist: ["0.0.0.0/0", "::/0"],
+      max_bindings: null,
+    };
+  }
+
+  // ── Filter & Route Formatters ──────────────────────────────────────────────
+
+  function parseFilterRecord(rec) {
+    if (!rec) return null;
+    if (rec.filter !== undefined) return rec.filter;
+    if (typeof rec.payload_json === "string") {
+      try { return JSON.parse(rec.payload_json); } catch (_) { return null; }
+    }
+    return null;
+  }
+
+  function filterDefType(def) {
+    if (def === "Transparent") return "Transparent";
+    if (def && typeof def === "object") {
+      const keys = Object.keys(def);
+      if (keys.length > 0) return keys[0];
+    }
+    return "Unknown";
+  }
+
+  function formatFilterDef(def) {
+    if (def === null || def === undefined) return "(invalid)";
+    if (def === "Transparent") return "Transparent";
+    if (typeof def !== "object") return String(def);
+    if ("Connector" in def) return "Connector(" + def.Connector + ")";
+    if ("User" in def) return "User(" + def.User + ")";
+    if ("Group" in def) return "Group(" + def.Group + ")";
+    if ("SourceAddr" in def) return "SourceAddr(" + def.SourceAddr + ")";
+    if ("DestinationAddr" in def) return "DestinationAddr(" + def.DestinationAddr + ")";
+    if ("ShortMessage" in def) return "ShortMessage(" + def.ShortMessage + ")";
+    if ("DateInterval" in def) {
+      const d = def.DateInterval || {};
+      return "DateInterval(" + d.start + ".." + d.end + ")";
+    }
+    if ("TimeInterval" in def) {
+      const t = def.TimeInterval || {};
+      return "TimeInterval(" + t.start + ".." + t.end + ")";
+    }
+    if ("Tag" in def) return "Tag(" + def.Tag + ")";
+    if ("Not" in def) return "Not(" + formatFilterDef(def.Not) + ")";
+    if ("Any" in def) {
+      const list = Array.isArray(def.Any) ? def.Any : [];
+      return "Any(" + list.map(formatFilterDef).join(", ") + ")";
+    }
+    if ("PrefixList" in def) {
+      const list = Array.isArray(def.PrefixList) ? def.PrefixList : [];
+      return "PrefixList(" + list.join(", ") + ")";
+    }
+    if ("Length" in def) {
+      const l = def.Length || {};
+      return "Length(" + (l.min ?? "*") + ".." + (l.max ?? "*") + ")";
+    }
+    if ("DataCoding" in def) {
+      const list = Array.isArray(def.DataCoding) ? def.DataCoding : [];
+      return "DataCoding([" + list.join(", ") + "])";
+    }
+    if ("Tlv" in def) {
+      const t = def.Tlv || {};
+      const hexTag = "0x" + Number(t.tag || 0).toString(16).padStart(4, "0");
+      return t.value_hex ? ("Tlv(" + hexTag + "=" + t.value_hex + ")") : ("Tlv(" + hexTag + ")");
+    }
+    if ("QuotaThreshold" in def) {
+      const q = def.QuotaThreshold || {};
+      const parts = [];
+      if (q.submit_sm_count_lte !== null && q.submit_sm_count_lte !== undefined) {
+        parts.push("sms<=" + q.submit_sm_count_lte);
+      }
+      if (q.balance_micros_lte !== null && q.balance_micros_lte !== undefined) {
+        parts.push("bal<=" + fmtMoneyMicros(q.balance_micros_lte));
+      }
+      return "QuotaThreshold(" + (parts.join(", ") || "-") + ")";
+    }
+    return JSON.stringify(def);
+  }
+
+  function formatMoRef(ref) {
+    if (!ref) return "-";
+    if (typeof ref === "string") return ref;
+    if ("Http" in ref) return "http:" + ref.Http;
+    if ("Smpps" in ref) return "smpps:" + ref.Smpps;
+    return JSON.stringify(ref);
+  }
+
+  function parseRouteKindInfo(kind, isMo) {
+    const fmt = isMo ? formatMoRef : (c) => String(c);
+    if (!kind || typeof kind !== "object") {
+      return { name: String(kind || "-"), chips: [] };
+    }
+    if ("Default" in kind) return { name: "Default", chips: [fmt(kind.Default)] };
+    if ("Static" in kind) return { name: "Static", chips: [fmt(kind.Static)] };
+    if ("RandomRoundrobin" in kind) {
+      const arr = Array.isArray(kind.RandomRoundrobin) ? kind.RandomRoundrobin : [];
+      return { name: "RandomRoundRobin", chips: arr.map(fmt) };
+    }
+    if ("Failover" in kind) {
+      const arr = Array.isArray(kind.Failover) ? kind.Failover : [];
+      return { name: "Failover", chips: arr.map((c, idx) => "#" + (idx + 1) + " " + fmt(c)) };
+    }
+    if ("Weighted" in kind) {
+      const arr = Array.isArray(kind.Weighted) ? kind.Weighted : [];
+      const total = arr.reduce((acc, t) => acc + (Number(t.weight) || 0), 0);
+      return {
+        name: "Weighted",
+        chips: arr.map((t) => {
+          const w = Number(t.weight) || 0;
+          const pct = total > 0 ? ((w * 100) / total).toFixed(1) : "0.0";
+          return fmt(t.connector ?? t.cid) + " (" + pct + "%, w=" + w + ")";
+        }),
+      };
+    }
+    return { name: Object.keys(kind)[0] || "Unknown", chips: [] };
+  }
+
+  // ── Tab 1: Overview & Connectors ───────────────────────────────────────────
 
   async function loadOverview() {
-    const [cluster, stats, connectors] = await Promise.all([
+    const [cluster, stats, connectors, httpConns] = await Promise.all([
       api("GET", "/admin/cluster"),
       api("GET", "/admin/stats"),
       api("GET", "/admin/connectors/smpp"),
+      api("GET", "/admin/connectors/http").catch(() => []),
     ]);
 
     const modeEl = $("cluster-mode");
@@ -843,58 +1785,111 @@
       );
     }
 
-    // Connectors table
+    // SMPP Connectors table
     const liveMap = stats.smpp_connectors || {};
     const list = Array.isArray(connectors) ? connectors : [];
     list.sort((a, b) => String(a.cid).localeCompare(String(b.cid)));
+    cachedSmppConnectors = list;
     $("connectors-count").textContent = list.length + " configured";
 
     const tbody = $("connectors-tbody");
     clearNode(tbody);
     if (list.length === 0) {
-      tbody.appendChild(el("tr", null, el("td", { colspan: 8, className: "empty-row", text: "No SMPP connectors configured." })));
-      return;
+      tbody.appendChild(el("tr", null, el("td", { colspan: 9, className: "empty-row", text: "No SMPP connectors configured." })));
+    } else {
+      for (const c of list) {
+        const live = liveMap[c.cid] || {};
+        const isBound = Boolean(live.is_bound);
+        const isEnabled = Boolean(c.enabled);
+
+        const endpointCell = el("td", null,
+          el("div", { className: "mono", text: String(c.host) + ":" + String(c.port) }),
+          el("div", {
+            className: "subline",
+            text: (c.tls && c.tls.enabled ? "TLS" : "TCP")
+              + (c.auto_detect_ton_npi ? " | Auto TON/NPI" : "")
+              + (Number(c.submit_throughput) > 0 ? (" | " + c.submit_throughput + " MPS") : ""),
+          }),
+        );
+
+        const winVal = live.effective_window !== undefined && live.effective_window !== null
+          ? live.effective_window
+          : c.max_window;
+        const inflightCell = el("td", {
+          className: "mono",
+          text: fmtNum(live.in_flight || 0) + " / " + fmtNum(winVal || 0),
+        });
+
+        const healthParts = [];
+        if (live.throttled_error_count !== undefined && live.throttled_error_count !== null) {
+          healthParts.push("Thr: " + fmtNum(live.throttled_error_count));
+        }
+        if (live.timeout_count !== undefined && live.timeout_count !== null) {
+          healthParts.push("TO: " + fmtNum(live.timeout_count));
+        }
+        if (live.elink_count !== undefined && live.elink_count !== null) {
+          healthParts.push("EL: " + fmtNum(live.elink_count));
+        }
+        const lastAct = fmtUnix(live.last_activity_unix);
+        const healthCell = el("td", null,
+          el("div", { className: "mono", text: healthParts.length > 0 ? healthParts.join(" | ") : "-" }),
+          lastAct ? el("div", { className: "subline mono", text: "Act: " + lastAct }) : null,
+        );
+
+        const toggleBtn = isEnabled
+          ? el("button", { type: "button", className: "btn btn-sm btn-warn", text: "Stop", onClick: () => toggleConnector(c.cid, false) })
+          : el("button", { type: "button", className: "btn btn-sm btn-ok", text: "Start", onClick: () => toggleConnector(c.cid, true) });
+        const editBtn = el("button", { type: "button", className: "btn btn-sm", text: "Edit", onClick: () => openSmppModal(c) });
+        const delBtn = el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Delete", onClick: () => deleteSmppConnector(c.cid) });
+
+        tbody.appendChild(
+          el("tr", null,
+            el("td", { className: "mono", text: c.cid }),
+            endpointCell,
+            el("td", { text: String(c.bind_mode || "transceiver") + " (" + String(c.binds || 1) + ")" }),
+            el("td", null, el("span", {
+              className: "badge " + (isEnabled ? "badge-ok" : "badge-warn"),
+              text: isEnabled ? "Enabled" : "Stopped",
+            })),
+            el("td", null, el("span", {
+              className: "badge " + (isBound ? "badge-ok" : "badge-err"),
+              text: isBound ? "Bound" : "Unbound",
+            })),
+            el("td", {
+              className: "mono",
+              text: fmtNum(live.submit_sm_count || 0) + " / " + fmtNum(live.submit_sm_error_count || 0),
+            }),
+            inflightCell,
+            healthCell,
+            el("td", null, el("div", { className: "actions" }, toggleBtn, editBtn, delBtn)),
+          )
+        );
+      }
     }
 
-    for (const c of list) {
-      const live = liveMap[c.cid] || {};
-      const isBound = Boolean(live.is_bound);
-      const isEnabled = Boolean(c.enabled);
-      const actionBtn = isEnabled
-        ? el("button", {
-            type: "button",
-            className: "btn btn-sm btn-warn",
-            text: "Stop",
-            onClick: () => toggleConnector(c.cid, false),
-          })
-        : el("button", {
-            type: "button",
-            className: "btn btn-sm btn-ok",
-            text: "Start",
-            onClick: () => toggleConnector(c.cid, true),
-          });
+    // HTTP Connectors table
+    const httpList = Array.isArray(httpConns) ? httpConns : [];
+    httpList.sort((a, b) => String(a.cid).localeCompare(String(b.cid)));
+    cachedHttpConnectors = httpList;
+    $("http-connectors-count").textContent = httpList.length + " configured";
 
-      tbody.appendChild(
-        el("tr", null,
-          el("td", { className: "mono", text: c.cid }),
-          el("td", { className: "mono", text: String(c.host) + ":" + String(c.port) }),
-          el("td", { text: String(c.bind_mode || "transceiver") + " (" + String(c.binds || 1) + ")" }),
-          el("td", null, el("span", {
-            className: "badge " + (isEnabled ? "badge-ok" : "badge-warn"),
-            text: isEnabled ? "Enabled" : "Stopped",
-          })),
-          el("td", null, el("span", {
-            className: "badge " + (isBound ? "badge-ok" : "badge-err"),
-            text: isBound ? "Bound" : "Unbound",
-          })),
-          el("td", {
-            className: "mono",
-            text: fmtNum(live.submit_sm_count || 0) + " / " + fmtNum(live.submit_sm_error_count || 0),
-          }),
-          el("td", { className: "mono", text: fmtNum(live.in_flight || 0) }),
-          el("td", null, el("div", { className: "actions" }, actionBtn)),
-        )
-      );
+    const httpTbody = $("http-connectors-tbody");
+    clearNode(httpTbody);
+    if (httpList.length === 0) {
+      httpTbody.appendChild(el("tr", null, el("td", { colspan: 4, className: "empty-row", text: "No HTTP connectors configured." })));
+    } else {
+      for (const h of httpList) {
+        const editBtn = el("button", { type: "button", className: "btn btn-sm", text: "Edit", onClick: () => openHttpModal(h) });
+        const delBtn = el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Delete", onClick: () => deleteHttpConnector(h.cid) });
+        httpTbody.appendChild(
+          el("tr", null,
+            el("td", { className: "mono", text: h.cid }),
+            el("td", null, el("span", { className: "badge badge-info", text: String(h.method || "POST").toUpperCase() })),
+            el("td", { className: "mono", text: h.base_url }),
+            el("td", null, el("div", { className: "actions" }, editBtn, delBtn)),
+          )
+        );
+      }
     }
   }
 
@@ -908,18 +1903,277 @@
     }
   }
 
-  // ── Users & Quotas ─────────────────────────────────────────────────────────
+  function openSmppModal(existing) {
+    editingSmppCid = existing ? existing.cid : null;
+    $("smpp-modal-title").textContent = existing ? ("Edit SMPP Connector — " + existing.cid) : "Create SMPP Connector";
+    const cfg = existing || defaultSmppConfig("");
+    $("smpp-cid").value = existing ? existing.cid : "";
+    $("smpp-cid").disabled = Boolean(existing);
+    $("smpp-host").value = cfg.host || "127.0.0.1";
+    $("smpp-port").value = cfg.port ?? 2775;
+    $("smpp-username").value = cfg.username || "";
+    $("smpp-password").value = cfg.password || "";
+    $("smpp-bind-mode").value = cfg.bind_mode || "transceiver";
+    $("smpp-binds").value = cfg.binds ?? 1;
+    $("smpp-max-window").value = cfg.max_window ?? 256;
+    $("smpp-throughput").value = cfg.submit_throughput ?? 0;
+    $("smpp-source-addr").value = cfg.source_addr || "";
+    $("smpp-src-ton").value = cfg.source_addr_ton ?? 2;
+    $("smpp-src-npi").value = cfg.source_addr_npi ?? 1;
+    $("smpp-dst-ton").value = cfg.dest_addr_ton ?? 1;
+    $("smpp-dst-npi").value = cfg.dest_addr_npi ?? 1;
+    $("smpp-auto-ton-npi").checked = Boolean(cfg.auto_detect_ton_npi);
+    $("smpp-tls-enabled").checked = Boolean(cfg.tls && cfg.tls.enabled);
+    $("smpp-enabled").checked = existing ? Boolean(cfg.enabled) : true;
+    $("smpp-modal").classList.remove("hidden");
+    (existing ? $("smpp-host") : $("smpp-cid")).focus();
+  }
+
+  async function saveSmppConnector(ev) {
+    ev.preventDefault();
+    const cid = $("smpp-cid").value.trim();
+    if (!cid) {
+      showToast("Connector CID is required", "err");
+      return;
+    }
+    const existing = editingSmppCid ? cachedSmppConnectors.find((c) => c.cid === editingSmppCid) : null;
+    const base = existing ? Object.assign(defaultSmppConfig(cid), existing) : defaultSmppConfig(cid);
+    const existingTls = (existing && existing.tls) ? Object.assign({}, existing.tls) : base.tls;
+
+    const payload = Object.assign({}, base, {
+      cid,
+      host: $("smpp-host").value.trim(),
+      port: Number.parseInt($("smpp-port").value, 10) || 2775,
+      username: $("smpp-username").value,
+      password: $("smpp-password").value,
+      bind_mode: $("smpp-bind-mode").value,
+      binds: Number.parseInt($("smpp-binds").value, 10) || 1,
+      max_window: Number.parseInt($("smpp-max-window").value, 10) || 256,
+      submit_throughput: Number($("smpp-throughput").value) || 0.0,
+      source_addr: $("smpp-source-addr").value.trim() || null,
+      source_addr_ton: Number.parseInt($("smpp-src-ton").value, 10) || 0,
+      source_addr_npi: Number.parseInt($("smpp-src-npi").value, 10) || 0,
+      dest_addr_ton: Number.parseInt($("smpp-dst-ton").value, 10) || 0,
+      dest_addr_npi: Number.parseInt($("smpp-dst-npi").value, 10) || 0,
+      auto_detect_ton_npi: $("smpp-auto-ton-npi").checked,
+      tls: Object.assign({}, existingTls, { enabled: $("smpp-tls-enabled").checked }),
+      enabled: $("smpp-enabled").checked,
+    });
+
+    try {
+      await api("POST", "/admin/connectors/smpp", payload);
+      closeModal("smpp-modal");
+      showToast((existing ? "Updated" : "Created") + " SMPP connector " + cid, "ok");
+      await loadOverview();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  async function deleteSmppConnector(cid) {
+    if (!confirm("Delete SMPP connector '" + cid + "'? Active binds will be closed.")) return;
+    try {
+      await api("DELETE", "/admin/connectors/smpp/" + encodeURIComponent(cid));
+      showToast("Deleted SMPP connector " + cid, "ok");
+      await loadOverview();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  function openHttpModal(existing) {
+    editingHttpCid = existing ? existing.cid : null;
+    $("http-modal-title").textContent = existing ? ("Edit HTTP Connector — " + existing.cid) : "Create HTTP Connector";
+    $("http-cid").value = existing ? existing.cid : "";
+    $("http-cid").disabled = Boolean(existing);
+    $("http-method").value = existing ? String(existing.method || "POST").toUpperCase() : "POST";
+    $("http-base-url").value = existing ? (existing.base_url || "") : "";
+    $("http-modal").classList.remove("hidden");
+    (existing ? $("http-base-url") : $("http-cid")).focus();
+  }
+
+  async function saveHttpConnector(ev) {
+    ev.preventDefault();
+    const cid = $("http-cid").value.trim();
+    const base_url = $("http-base-url").value.trim();
+    const method = $("http-method").value;
+    if (!cid || !base_url) {
+      showToast("CID and Base URL are required", "err");
+      return;
+    }
+    try {
+      await api("POST", "/admin/connectors/http", { cid, base_url, method });
+      closeModal("http-modal");
+      showToast((editingHttpCid ? "Updated" : "Created") + " HTTP connector " + cid, "ok");
+      await loadOverview();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  async function deleteHttpConnector(cid) {
+    if (!confirm("Delete HTTP connector '" + cid + "'?")) return;
+    try {
+      await api("DELETE", "/admin/connectors/http/" + encodeURIComponent(cid));
+      showToast("Deleted HTTP connector " + cid, "ok");
+      await loadOverview();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  // ── Tab 2: Groups & Users ──────────────────────────────────────────────────
+
+  function indexUserStats(raw) {
+    const map = {};
+    if (!raw) return map;
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (!item) continue;
+        const smpp = item.smpp || item.smpps || item.stats || item;
+        if (item.uid) map[item.uid] = smpp;
+        if (item.username) map["u:" + item.username] = smpp;
+        if (item.system_id) map["u:" + item.system_id] = smpp;
+      }
+    } else if (typeof raw === "object") {
+      const inner = raw.users || raw;
+      if (Array.isArray(inner)) return indexUserStats(inner);
+      for (const [k, v] of Object.entries(inner)) {
+        if (v && typeof v === "object") {
+          const smpp = v.smpp || v.smpps || v;
+          map[k] = smpp;
+          if (v.uid) map[v.uid] = smpp;
+          if (v.username) map["u:" + v.username] = smpp;
+        }
+      }
+    }
+    return map;
+  }
 
   async function loadUsers() {
-    const users = await api("GET", "/admin/users");
+    const [groups, users, userStatsRaw] = await Promise.all([
+      api("GET", "/admin/groups"),
+      api("GET", "/admin/users"),
+      api("GET", "/admin/stats/users").catch(() => null),
+    ]);
+
+    cachedGroups = Array.isArray(groups) ? groups : [];
+    cachedGroups.sort((a, b) => String(a.gid).localeCompare(String(b.gid)));
+
     cachedUsers = Array.isArray(users) ? users : [];
     cachedUsers.sort((a, b) => String(a.uid).localeCompare(String(b.uid)));
+
+    cachedUserStats = indexUserStats(userStatsRaw);
+
+    renderGroups();
+    syncGroupSelectors();
     renderUsers();
+  }
+
+  function renderGroups() {
+    $("groups-count").textContent = cachedGroups.length + " configured";
+    const container = $("groups-list");
+    clearNode(container);
+
+    const userCountByGid = {};
+    for (const u of cachedUsers) {
+      userCountByGid[u.gid] = (userCountByGid[u.gid] || 0) + 1;
+    }
+
+    if (cachedGroups.length === 0) {
+      container.appendChild(el("div", { className: "muted", text: "No groups configured yet. Create a group to assign users." }));
+      return;
+    }
+
+    for (const g of cachedGroups) {
+      const enabled = Boolean(g.enabled);
+      const count = userCountByGid[g.gid] || 0;
+      const toggleBtn = enabled
+        ? el("button", { type: "button", className: "btn btn-sm btn-warn", text: "Disable", onClick: () => toggleGroup(g.gid, false) })
+        : el("button", { type: "button", className: "btn btn-sm btn-ok", text: "Enable", onClick: () => toggleGroup(g.gid, true) });
+      const delBtn = el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Delete", onClick: () => deleteGroup(g.gid) });
+
+      container.appendChild(
+        el("div", { className: "group-card" },
+          el("div", null,
+            el("div", { className: "mono", style: "font-weight: 700;", text: g.gid }),
+            el("div", { className: "subline", text: count + (count === 1 ? " user" : " users") }),
+          ),
+          el("span", {
+            className: "badge " + (enabled ? "badge-ok" : "badge-err"),
+            text: enabled ? "Enabled" : "Disabled",
+          }),
+          toggleBtn,
+          delBtn,
+        )
+      );
+    }
+  }
+
+  function syncGroupSelectors() {
+    const gids = new Set();
+    for (const g of cachedGroups) gids.add(g.gid);
+    for (const u of cachedUsers) if (u.gid) gids.add(u.gid);
+    const sorted = Array.from(gids).sort();
+
+    const filterSel = $("user-gid-filter");
+    const prev = filterSel.value;
+    clearNode(filterSel);
+    filterSel.appendChild(el("option", { value: "", text: "All Groups" }));
+    for (const gid of sorted) {
+      filterSel.appendChild(el("option", { value: gid, text: gid }));
+    }
+    filterSel.value = sorted.includes(prev) ? prev : "";
+
+    const dl = $("groups-datalist");
+    clearNode(dl);
+    for (const gid of sorted) {
+      dl.appendChild(el("option", { value: gid }));
+    }
+  }
+
+  async function createGroup(ev) {
+    ev.preventDefault();
+    const gid = $("group-new-gid").value.trim();
+    const enabled = $("group-new-enabled").checked;
+    if (!gid) return;
+    try {
+      await api("POST", "/admin/groups", { gid, enabled });
+      $("group-new-gid").value = "";
+      $("group-new-enabled").checked = true;
+      showToast("Created group " + gid, "ok");
+      await loadUsers();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  async function toggleGroup(gid, enable) {
+    try {
+      await api("POST", "/admin/groups/" + encodeURIComponent(gid) + (enable ? "/enable" : "/disable"));
+      showToast("Group " + gid + (enable ? " enabled" : " disabled"), "ok");
+      await loadUsers();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  async function deleteGroup(gid) {
+    if (!confirm("Delete group '" + gid + "'?")) return;
+    try {
+      await api("DELETE", "/admin/groups/" + encodeURIComponent(gid));
+      showToast("Deleted group " + gid, "ok");
+      await loadUsers();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
   }
 
   function renderUsers() {
     const q = ($("user-filter").value || "").trim().toLowerCase();
+    const gidFilter = $("user-gid-filter").value;
     const rows = cachedUsers.filter((u) => {
+      if (gidFilter && u.gid !== gidFilter) return false;
       if (!q) return true;
       return String(u.uid || "").toLowerCase().includes(q)
         || String(u.username || "").toLowerCase().includes(q)
@@ -929,17 +2183,33 @@
     const tbody = $("users-tbody");
     clearNode(tbody);
     if (rows.length === 0) {
-      tbody.appendChild(el("tr", null, el("td", { colspan: 7, className: "empty-row", text: "No matching users." })));
+      tbody.appendChild(el("tr", null, el("td", { colspan: 8, className: "empty-row", text: "No matching users." })));
       return;
     }
 
     for (const u of rows) {
       const quotas = (u.mt && u.mt.quotas) || {};
       const enabled = Boolean(u.enabled);
+      const st = cachedUserStats[u.uid] || cachedUserStats["u:" + u.username] || null;
+
+      let smppCell;
+      if (st && (st.bound_tx !== undefined || st.bound_rx !== undefined || st.bound_trx !== undefined || st.submit_sm_count !== undefined)) {
+        const tx = fmtNum(st.bound_tx || 0);
+        const rx = fmtNum(st.bound_rx || 0);
+        const trx = fmtNum(st.bound_trx || 0);
+        smppCell = el("td", null,
+          el("div", { className: "mono", text: "TX:" + tx + " RX:" + rx + " TRX:" + trx }),
+          el("div", { className: "subline mono", text: "Submits: " + fmtNum(st.submit_sm_count || 0) }),
+        );
+      } else {
+        smppCell = el("td", { className: "muted mono", text: "-" });
+      }
+
+      const editBtn = el("button", { type: "button", className: "btn btn-sm", text: "Edit", onClick: () => openUserModal(u) });
+      const topupBtn = el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Top-Up", onClick: () => openTopupModal(u) });
       const toggleBtn = enabled
         ? el("button", { type: "button", className: "btn btn-sm btn-warn", text: "Disable", onClick: () => userAction(u.uid, "disable") })
         : el("button", { type: "button", className: "btn btn-sm btn-ok", text: "Enable", onClick: () => userAction(u.uid, "enable") });
-
       const unbindBtn = el("button", { type: "button", className: "btn btn-sm", text: "Unbind", onClick: () => userAction(u.uid, "unbind") });
       const banBtn = el("button", {
         type: "button",
@@ -951,7 +2221,7 @@
           }
         },
       });
-      const topupBtn = el("button", { type: "button", className: "btn btn-sm btn-primary", text: "Top-Up", onClick: () => openTopupModal(u) });
+      const delBtn = el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Delete", onClick: () => deleteUser(u.uid) });
 
       tbody.appendChild(
         el("tr", null,
@@ -960,13 +2230,166 @@
           el("td", { className: "mono", text: u.gid }),
           el("td", { className: "mono", text: fmtMoneyMicros(quotas.balance) }),
           el("td", { className: "mono", text: quotas.submit_sm_count === null || quotas.submit_sm_count === undefined ? "Unlimited" : fmtNum(quotas.submit_sm_count) }),
+          smppCell,
           el("td", null, el("span", {
             className: "badge " + (enabled ? "badge-ok" : "badge-err"),
             text: enabled ? "Enabled" : "Disabled",
           })),
-          el("td", null, el("div", { className: "actions" }, toggleBtn, unbindBtn, banBtn, topupBtn)),
+          el("td", null, el("div", { className: "actions" }, editBtn, topupBtn, toggleBtn, unbindBtn, banBtn, delBtn)),
         )
       );
+    }
+  }
+
+  function openUserModal(existing) {
+    editingUserUid = existing ? existing.uid : null;
+    $("user-modal-title").textContent = existing ? ("Edit User — " + existing.uid) : "Create User";
+    $("usr-uid").value = existing ? existing.uid : "";
+    $("usr-uid").disabled = Boolean(existing);
+    $("usr-gid").value = existing ? (existing.gid || "") : (cachedGroups[0] ? cachedGroups[0].gid : "");
+    $("usr-username").value = existing ? (existing.username || "") : "";
+    $("usr-password").value = "";
+    $("usr-password").required = !existing;
+    $("usr-password").placeholder = existing ? "Leave blank to keep current password" : "Required for new user";
+    $("usr-password-label").textContent = existing ? "Password (optional — leave blank to keep)" : "Password";
+    $("usr-enabled").checked = existing ? Boolean(existing.enabled) : true;
+
+    const mt = (existing && existing.mt) || {};
+    const defaults = mt.defaults || {};
+    const vf = mt.value_filters || defaultMtValueFilters();
+    const smpps = (existing && existing.smpps) || defaultSmppsCredential();
+
+    $("usr-default-src").value = defaults.source_address || "";
+    $("usr-vf-src").value = vf.source_address || ".*";
+    $("usr-vf-dst").value = vf.destination_address || ".*";
+    $("usr-vf-content").value = vf.content || ".*";
+    $("usr-smpps-bind").checked = smpps.bind !== undefined ? Boolean(smpps.bind) : true;
+    $("usr-smpps-max-bindings").value = (smpps.max_bindings !== null && smpps.max_bindings !== undefined) ? String(smpps.max_bindings) : "";
+
+    $("user-modal").classList.remove("hidden");
+    (existing ? $("usr-username") : $("usr-uid")).focus();
+  }
+
+  async function saveUser(ev) {
+    ev.preventDefault();
+    const uid = $("usr-uid").value.trim();
+    const gid = $("usr-gid").value.trim();
+    const username = $("usr-username").value.trim();
+    const password = $("usr-password").value;
+    const enabled = $("usr-enabled").checked;
+    const defaultSrc = $("usr-default-src").value.trim() || null;
+    const vfSrc = $("usr-vf-src").value.trim() || ".*";
+    const vfDst = $("usr-vf-dst").value.trim() || ".*";
+    const vfContent = $("usr-vf-content").value.trim() || ".*";
+    const smppsBind = $("usr-smpps-bind").checked;
+    const maxBindStr = $("usr-smpps-max-bindings").value.trim();
+    const maxBindings = maxBindStr === "" ? null : Number.parseInt(maxBindStr, 10);
+
+    if (!uid || !gid || !username) {
+      showToast("UID, GID, and username are required", "err");
+      return;
+    }
+    if (maxBindStr !== "" && (!Number.isFinite(maxBindings) || maxBindings < 1)) {
+      showToast("Max bindings must be a positive integer", "err");
+      return;
+    }
+
+    const existing = editingUserUid ? cachedUsers.find((u) => u.uid === editingUserUid) : null;
+    const existingMt = (existing && existing.mt) || {};
+    const existingVf = Object.assign(defaultMtValueFilters(), existingMt.value_filters || {});
+    const existingAuth = Object.assign(defaultMtAuthorizations(), existingMt.authorizations || {});
+    const existingQuotas = Object.assign(defaultMtQuotas(), existingMt.quotas || {});
+    const existingSmpps = Object.assign(defaultSmppsCredential(), (existing && existing.smpps) || {});
+
+    const nextVf = Object.assign({}, existingVf, {
+      source_address: vfSrc,
+      destination_address: vfDst,
+      content: vfContent,
+    });
+    const nextDefaults = { source_address: defaultSrc };
+    const nextSmpps = Object.assign({}, existingSmpps, {
+      bind: smppsBind,
+      max_bindings: maxBindings,
+    });
+
+    try {
+      if (existing) {
+        const patchBody = {
+          gid,
+          username,
+          enabled,
+          mt: {
+            defaults: nextDefaults,
+            value_filters: nextVf,
+          },
+          smpps: nextSmpps,
+        };
+        if (password) patchBody.password = password;
+
+        try {
+          await api("PATCH", "/admin/users/" + encodeURIComponent(uid), patchBody);
+        } catch (patchErr) {
+          if (patchErr.status === 404 || patchErr.status === 405) {
+            const pwdVal = password || existing.password;
+            if (!pwdVal) {
+              throw new Error("Server does not support PATCH /admin/users/{uid}; please supply a password to save changes");
+            }
+            await api("POST", "/admin/users", {
+              uid,
+              gid,
+              username,
+              password: pwdVal,
+              enabled,
+              mt: {
+                authorizations: existingAuth,
+                value_filters: nextVf,
+                defaults: nextDefaults,
+                quotas: existingQuotas,
+              },
+              smpps: nextSmpps,
+            });
+          } else {
+            throw patchErr;
+          }
+        }
+        closeModal("user-modal");
+        showToast("Updated user " + uid, "ok");
+      } else {
+        if (!password) {
+          showToast("Password is required when creating a user", "err");
+          return;
+        }
+        await api("POST", "/admin/users", {
+          uid,
+          gid,
+          username,
+          password,
+          enabled,
+          mt: {
+            authorizations: existingAuth,
+            value_filters: nextVf,
+            defaults: nextDefaults,
+            quotas: existingQuotas,
+          },
+          smpps: nextSmpps,
+        });
+        closeModal("user-modal");
+        showToast("Created user " + uid, "ok");
+      }
+      await loadUsers();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  async function deleteUser(uid) {
+    if (!confirm("Permanently delete user '" + uid + "'?")) return;
+    try {
+      await api("DELETE", "/admin/users/" + encodeURIComponent(uid));
+      showToast("Deleted user " + uid, "ok");
+      await loadUsers();
+    } catch (e) {
+      showToast(e.message, "err");
     }
   }
 
@@ -995,13 +2418,667 @@
     $("topup-balance").focus();
   }
 
-  function closeTopupModal() {
-    topupUid = null;
-    $("topup-modal").classList.add("hidden");
+  // ── Tab 3: Routing & Filters ───────────────────────────────────────────────
+
+  async function loadRouting() {
+    const [filters, mtRoutes, moRoutes, smppConns, httpConns, users] = await Promise.all([
+      api("GET", "/admin/filters"),
+      api("GET", "/admin/routes/mt"),
+      api("GET", "/admin/routes/mo"),
+      api("GET", "/admin/connectors/smpp").catch(() => cachedSmppConnectors),
+      api("GET", "/admin/connectors/http").catch(() => cachedHttpConnectors),
+      api("GET", "/admin/users").catch(() => cachedUsers),
+    ]);
+
+    cachedFilters = Array.isArray(filters) ? filters : [];
+    cachedFilters.sort((a, b) => String(a.fid).localeCompare(String(b.fid)));
+
+    cachedMtRoutes = Array.isArray(mtRoutes) ? mtRoutes : [];
+    cachedMtRoutes.sort((a, b) => Number(b.order || 0) - Number(a.order || 0));
+
+    cachedMoRoutes = Array.isArray(moRoutes) ? moRoutes : [];
+    cachedMoRoutes.sort((a, b) => Number(b.order || 0) - Number(a.order || 0));
+
+    if (Array.isArray(smppConns)) cachedSmppConnectors = smppConns;
+    if (Array.isArray(httpConns)) cachedHttpConnectors = httpConns;
+    if (Array.isArray(users)) cachedUsers = users;
+
+    renderFilters();
+    renderMtRoutes();
+    renderMoRoutes();
   }
 
-  // ── Route Tester ───────────────────────────────────────────────────────────
+  function renderFilters() {
+    $("filters-count").textContent = cachedFilters.length + " configured";
+    const tbody = $("filters-tbody");
+    clearNode(tbody);
+    if (cachedFilters.length === 0) {
+      tbody.appendChild(el("tr", null, el("td", { colspan: 4, className: "empty-row", text: "No filters configured." })));
+      return;
+    }
+    for (const rec of cachedFilters) {
+      const def = parseFilterRecord(rec);
+      const typeName = filterDefType(def);
+      const delBtn = el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Delete", onClick: () => deleteFilter(rec.fid) });
+      tbody.appendChild(
+        el("tr", null,
+          el("td", { className: "mono", text: rec.fid }),
+          el("td", null, el("span", { className: "badge badge-info", text: typeName })),
+          el("td", { className: "mono", text: formatFilterDef(def) }),
+          el("td", null, el("div", { className: "actions" }, delBtn)),
+        )
+      );
+    }
+  }
 
+  function renderMtRoutes() {
+    $("mt-routes-count").textContent = cachedMtRoutes.length + " configured";
+    const tbody = $("mt-routes-tbody");
+    clearNode(tbody);
+    if (cachedMtRoutes.length === 0) {
+      tbody.appendChild(el("tr", null, el("td", { colspan: 6, className: "empty-row", text: "No MT routes configured." })));
+      return;
+    }
+    for (const r of cachedMtRoutes) {
+      const info = parseRouteKindInfo(r.kind, false);
+      const connChips = el("div", { className: "chip-list" });
+      for (const c of info.chips) connChips.appendChild(el("span", { className: "chip", text: c }));
+
+      const filters = Array.isArray(r.filters) ? r.filters : [];
+      const fltChips = el("div", { className: "chip-list" });
+      if (filters.length === 0) {
+        fltChips.appendChild(el("span", { className: "muted", text: "(match all)" }));
+      } else {
+        for (const f of filters) fltChips.appendChild(el("span", { className: "chip", text: formatFilterDef(f) }));
+      }
+
+      const delBtn = el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Delete", onClick: () => deleteRoute("mt", r.order) });
+      tbody.appendChild(
+        el("tr", null,
+          el("td", { className: "mono", text: String(r.order) }),
+          el("td", null, el("span", { className: "badge " + (r.order === 0 ? "badge-ok" : "badge-info"), text: info.name })),
+          el("td", null, connChips),
+          el("td", { className: "mono", text: fmtRateMicros(r.rate) }),
+          el("td", null, fltChips),
+          el("td", null, el("div", { className: "actions" }, delBtn)),
+        )
+      );
+    }
+  }
+
+  function renderMoRoutes() {
+    $("mo-routes-count").textContent = cachedMoRoutes.length + " configured";
+    const tbody = $("mo-routes-tbody");
+    clearNode(tbody);
+    if (cachedMoRoutes.length === 0) {
+      tbody.appendChild(el("tr", null, el("td", { colspan: 5, className: "empty-row", text: "No MO routes configured." })));
+      return;
+    }
+    for (const r of cachedMoRoutes) {
+      const info = parseRouteKindInfo(r.kind, true);
+      const connChips = el("div", { className: "chip-list" });
+      for (const c of info.chips) connChips.appendChild(el("span", { className: "chip", text: c }));
+
+      const filters = Array.isArray(r.filters) ? r.filters : [];
+      const fltChips = el("div", { className: "chip-list" });
+      if (filters.length === 0) {
+        fltChips.appendChild(el("span", { className: "muted", text: "(match all)" }));
+      } else {
+        for (const f of filters) fltChips.appendChild(el("span", { className: "chip", text: formatFilterDef(f) }));
+      }
+
+      const delBtn = el("button", { type: "button", className: "btn btn-sm btn-danger", text: "Delete", onClick: () => deleteRoute("mo", r.order) });
+      tbody.appendChild(
+        el("tr", null,
+          el("td", { className: "mono", text: String(r.order) }),
+          el("td", null, el("span", { className: "badge " + (r.order === 0 ? "badge-ok" : "badge-info"), text: info.name })),
+          el("td", null, connChips),
+          el("td", null, fltChips),
+          el("td", null, el("div", { className: "actions" }, delBtn)),
+        )
+      );
+    }
+  }
+
+  // Filter create modal
+  function openFilterModal() {
+    $("flt-fid").value = "";
+    $("flt-type").value = "DestinationAddr";
+    renderFilterParams();
+    $("filter-modal").classList.remove("hidden");
+    $("flt-fid").focus();
+  }
+
+  function renderFilterParams() {
+    const type = $("flt-type").value;
+    const box = $("flt-params");
+    clearNode(box);
+
+    const makeText = (id, label, placeholder, value) =>
+      el("div", { className: "field" },
+        el("label", { for: id, text: label }),
+        el("input", { id, type: "text", placeholder: placeholder || "", value: value || "" }),
+      );
+
+    if (type === "Transparent") {
+      box.appendChild(el("p", { className: "muted", style: "margin:0;", text: "Matches every message unconditionally (no parameters required)." }));
+    } else if (type === "DestinationAddr" || type === "SourceAddr" || type === "ShortMessage") {
+      box.appendChild(makeText("flt-p-val", "Regex Pattern (prefix-anchored)", type === "DestinationAddr" ? "^62811" : "^ACME"));
+    } else if (type === "User") {
+      box.appendChild(makeText("flt-p-val", "User ID (UID)", "e.g. u1"));
+    } else if (type === "Group") {
+      box.appendChild(makeText("flt-p-val", "Group ID (GID)", "e.g. g1"));
+    } else if (type === "Connector") {
+      box.appendChild(makeText("flt-p-val", "Connector ID (CID)", "e.g. smsc1"));
+    } else if (type === "Tag") {
+      box.appendChild(makeText("flt-p-val", "Tag Name", "e.g. otp"));
+    } else if (type === "DateInterval") {
+      box.appendChild(el("div", { className: "form-grid-2" },
+        makeText("flt-p-start", "Start Date (YYYY-MM-DD)", "2026-01-01"),
+        makeText("flt-p-end", "End Date (YYYY-MM-DD)", "2026-12-31"),
+      ));
+    } else if (type === "TimeInterval") {
+      box.appendChild(el("div", { className: "form-grid-2" },
+        makeText("flt-p-start", "Start Time (HH:MM:SS)", "08:00:00"),
+        makeText("flt-p-end", "End Time (HH:MM:SS)", "18:00:00"),
+      ));
+    } else if (type === "PrefixList") {
+      box.appendChild(makeText("flt-p-val", "Destination Prefixes (comma-separated)", "62811, 62812, 62813"));
+    } else if (type === "Length") {
+      box.appendChild(el("div", { className: "form-grid-2" },
+        el("div", { className: "field" },
+          el("label", { for: "flt-p-min", text: "Min Byte Length (optional)" }),
+          el("input", { id: "flt-p-min", type: "number", min: "0", step: "1", placeholder: "e.g. 10" }),
+        ),
+        el("div", { className: "field" },
+          el("label", { for: "flt-p-max", text: "Max Byte Length (optional)" }),
+          el("input", { id: "flt-p-max", type: "number", min: "0", step: "1", placeholder: "e.g. 160" }),
+        ),
+      ));
+    } else if (type === "DataCoding") {
+      box.appendChild(makeText("flt-p-val", "Data Coding Values (comma-separated u8, e.g. 0, 8)", "0, 8"));
+    } else if (type === "Tlv") {
+      box.appendChild(el("div", { className: "form-grid-2" },
+        makeText("flt-p-tag", "TLV Tag (hex 0x1401 or decimal)", "0x1401"),
+        makeText("flt-p-hex", "Value Hex (optional, matches presence if blank)", "e.g. 0102"),
+      ));
+    } else if (type === "QuotaThreshold") {
+      box.appendChild(el("div", { className: "form-grid-2" },
+        el("div", { className: "field" },
+          el("label", { for: "flt-p-sms-lte", text: "Submit SM Count <= (optional)" }),
+          el("input", { id: "flt-p-sms-lte", type: "number", min: "0", step: "1", placeholder: "e.g. 100" }),
+        ),
+        el("div", { className: "field" },
+          el("label", { for: "flt-p-bal-lte", text: "Balance <= (currency, optional)" }),
+          el("input", { id: "flt-p-bal-lte", type: "number", step: "0.000001", placeholder: "e.g. 5.00" }),
+        ),
+      ));
+      box.appendChild(el("div", { className: "subline", text: "Specify at least one threshold. Matches when the user's live quota is at or below the threshold." }));
+    } else if (type === "Not") {
+      const sel = el("select", { id: "flt-p-sub" });
+      if (cachedFilters.length === 0) {
+        sel.appendChild(el("option", { value: "", text: "No saved filters available — create a base filter first" }));
+      } else {
+        for (const r of cachedFilters) {
+          sel.appendChild(el("option", { value: r.fid, text: r.fid + " — " + formatFilterDef(parseFilterRecord(r)) }));
+        }
+      }
+      box.appendChild(el("div", { className: "field" },
+        el("label", { for: "flt-p-sub", text: "Filter to Negate" }),
+        sel,
+      ));
+    } else if (type === "Any") {
+      const wrap = el("div", { className: "field" },
+        el("label", { text: "Select Filters to Combine with OR (Any)" }),
+      );
+      if (cachedFilters.length === 0) {
+        wrap.appendChild(el("div", { className: "muted", text: "No saved filters available — create base filters first." }));
+      } else {
+        const list = el("div", { className: "dynamic-rows" });
+        for (const r of cachedFilters) {
+          list.appendChild(
+            el("label", { className: "check-inline" },
+              el("input", { type: "checkbox", name: "flt-any-item", value: r.fid }),
+              el("span", { className: "mono", text: r.fid + " (" + formatFilterDef(parseFilterRecord(r)) + ")" }),
+            )
+          );
+        }
+        wrap.appendChild(list);
+      }
+      box.appendChild(wrap);
+    }
+  }
+
+  function buildFilterDefFromForm() {
+    const type = $("flt-type").value;
+    if (type === "Transparent") return "Transparent";
+    if (type === "DestinationAddr" || type === "SourceAddr" || type === "ShortMessage" || type === "User" || type === "Group" || type === "Connector" || type === "Tag") {
+      const val = ($("flt-p-val").value || "").trim();
+      if (!val) throw new Error(type + " value is required");
+      return { [type]: val };
+    }
+    if (type === "DateInterval" || type === "TimeInterval") {
+      const start = ($("flt-p-start").value || "").trim();
+      const end = ($("flt-p-end").value || "").trim();
+      if (!start || !end) throw new Error("Start and end are required");
+      return { [type]: { start, end } };
+    }
+    if (type === "PrefixList") {
+      const items = ($("flt-p-val").value || "").split(",").map((s) => s.trim()).filter(Boolean);
+      if (items.length === 0) throw new Error("At least one prefix is required");
+      return { PrefixList: items };
+    }
+    if (type === "Length") {
+      const minStr = ($("flt-p-min").value || "").trim();
+      const maxStr = ($("flt-p-max").value || "").trim();
+      const min = minStr === "" ? null : Number.parseInt(minStr, 10);
+      const max = maxStr === "" ? null : Number.parseInt(maxStr, 10);
+      if (min === null && max === null) throw new Error("Specify min and/or max length");
+      return { Length: { min, max } };
+    }
+    if (type === "DataCoding") {
+      const parts = ($("flt-p-val").value || "").split(",").map((s) => s.trim()).filter(Boolean);
+      const nums = parts.map((p) => Number.parseInt(p, 10));
+      if (nums.length === 0 || nums.some((n) => !Number.isFinite(n) || n < 0 || n > 255)) {
+        throw new Error("Enter comma-separated integers between 0 and 255");
+      }
+      return { DataCoding: nums };
+    }
+    if (type === "Tlv") {
+      const rawTag = ($("flt-p-tag").value || "").trim();
+      const tag = rawTag.startsWith("0x") || rawTag.startsWith("0X")
+        ? Number.parseInt(rawTag.slice(2), 16)
+        : Number.parseInt(rawTag, 10);
+      if (!Number.isFinite(tag) || tag < 0 || tag > 65535) {
+        throw new Error("TLV tag must be a valid 16-bit integer (e.g. 0x1401)");
+      }
+      const value_hex = ($("flt-p-hex").value || "").trim() || null;
+      return { Tlv: { tag, value_hex } };
+    }
+    if (type === "QuotaThreshold") {
+      const smsStr = ($("flt-p-sms-lte").value || "").trim();
+      const balStr = ($("flt-p-bal-lte").value || "").trim();
+      const submit_sm_count_lte = smsStr === "" ? null : Number.parseInt(smsStr, 10);
+      const balance_micros_lte = balStr === "" ? null : Math.round(Number(balStr) * 1_000_000);
+      if (submit_sm_count_lte === null && balance_micros_lte === null) {
+        throw new Error("Specify submit_sm_count_lte and/or balance threshold");
+      }
+      if (submit_sm_count_lte !== null && (!Number.isFinite(submit_sm_count_lte) || submit_sm_count_lte < 0)) {
+        throw new Error("Invalid submit_sm_count_lte");
+      }
+      if (balance_micros_lte !== null && !Number.isFinite(balance_micros_lte)) {
+        throw new Error("Invalid balance threshold");
+      }
+      return { QuotaThreshold: { submit_sm_count_lte, balance_micros_lte } };
+    }
+    if (type === "Not") {
+      const fid = $("flt-p-sub").value;
+      const rec = cachedFilters.find((r) => r.fid === fid);
+      if (!rec) throw new Error("Select a saved filter to negate");
+      return { Not: parseFilterRecord(rec) };
+    }
+    if (type === "Any") {
+      const checked = Array.from(document.querySelectorAll("input[name='flt-any-item']:checked"));
+      const defs = checked.map((cb) => {
+        const rec = cachedFilters.find((r) => r.fid === cb.value);
+        return rec ? parseFilterRecord(rec) : null;
+      }).filter(Boolean);
+      if (defs.length === 0) throw new Error("Select at least one filter for Any");
+      return { Any: defs };
+    }
+    throw new Error("Unsupported filter type: " + type);
+  }
+
+  async function saveFilter(ev) {
+    ev.preventDefault();
+    const fid = $("flt-fid").value.trim();
+    if (!fid) {
+      showToast("Filter ID (FID) is required", "err");
+      return;
+    }
+    try {
+      const filter = buildFilterDefFromForm();
+      await api("POST", "/admin/filters", { fid, filter });
+      closeModal("filter-modal");
+      showToast("Saved filter " + fid, "ok");
+      await loadRouting();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  async function deleteFilter(fid) {
+    if (!confirm("Delete filter '" + fid + "'?")) return;
+    try {
+      await api("DELETE", "/admin/filters/" + encodeURIComponent(fid));
+      showToast("Deleted filter " + fid, "ok");
+      await loadRouting();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  // Create MT / MO Route modal
+  function openRouteModal(dir) {
+    routeModalDir = dir;
+    routeAttachedFilters = [];
+    $("route-modal-title").textContent = dir === "mt" ? "Create MT Route" : "Create MO Route";
+    $("rte-rate-wrap").classList.toggle("hidden", dir !== "mt");
+    $("rte-kind").value = "Static";
+    $("rte-order").value = "10";
+    $("rte-order").disabled = false;
+    $("rte-rate").value = "0";
+
+    const defaultVal = dir === "mt"
+      ? (cachedSmppConnectors[0] ? cachedSmppConnectors[0].cid : "")
+      : (cachedHttpConnectors[0] ? cachedHttpConnectors[0].cid : "");
+    routeConnectorRows = [{ targetType: "Http", value: defaultVal, weight: 100 }];
+
+    // Populate filter selector
+    const sel = $("rte-filter-select");
+    clearNode(sel);
+    if (cachedFilters.length === 0) {
+      sel.appendChild(el("option", { value: "", text: "(No saved filters — create one above first)" }));
+    } else {
+      for (const r of cachedFilters) {
+        sel.appendChild(el("option", { value: r.fid, text: r.fid + " — " + formatFilterDef(parseFilterRecord(r)) }));
+      }
+    }
+
+    renderRouteConnectorsArea();
+    renderAttachedRouteFilters();
+    $("route-modal").classList.remove("hidden");
+  }
+
+  function onRouteKindChange() {
+    const kind = $("rte-kind").value;
+    if (kind === "Default") {
+      $("rte-order").value = "0";
+      $("rte-order").disabled = true;
+      if (routeConnectorRows.length > 1) routeConnectorRows = [routeConnectorRows[0]];
+    } else {
+      $("rte-order").disabled = false;
+      if (Number($("rte-order").value) === 0) $("rte-order").value = "10";
+      if (kind === "Static" && routeConnectorRows.length > 1) {
+        routeConnectorRows = [routeConnectorRows[0]];
+      } else if ((kind === "Weighted" || kind === "Failover" || kind === "RandomRoundrobin") && routeConnectorRows.length < 2) {
+        const secondDefault = routeModalDir === "mt"
+          ? (cachedSmppConnectors[1] ? cachedSmppConnectors[1].cid : "")
+          : (cachedHttpConnectors[1] ? cachedHttpConnectors[1].cid : "");
+        routeConnectorRows.push({ targetType: "Http", value: secondDefault, weight: 50 });
+        if (routeConnectorRows[0].weight === 100) routeConnectorRows[0].weight = 50;
+      }
+    }
+    renderRouteConnectorsArea();
+  }
+
+  function updateWeightedPercentages() {
+    const kind = $("rte-kind").value;
+    const summaryEl = $("rte-weight-summary");
+    if (kind !== "Weighted") {
+      summaryEl.classList.add("hidden");
+      return;
+    }
+    const total = routeConnectorRows.reduce((acc, r) => acc + Math.max(0, Number(r.weight) || 0), 0);
+    const pills = $("rte-connectors-area").querySelectorAll(".pct-pill");
+    routeConnectorRows.forEach((r, idx) => {
+      const w = Math.max(0, Number(r.weight) || 0);
+      const pct = total > 0 ? ((w * 100) / total).toFixed(1) + "%" : "0.0%";
+      if (pills[idx]) pills[idx].textContent = pct;
+    });
+    summaryEl.classList.remove("hidden");
+    summaryEl.textContent = "Total weight: " + total + (total === 0 ? " (must be > 0)" : " — normalized to 100.0%");
+  }
+
+  function renderRouteConnectorsArea() {
+    const kind = $("rte-kind").value;
+    const isMulti = kind === "RandomRoundrobin" || kind === "Failover" || kind === "Weighted";
+    const isWeighted = kind === "Weighted";
+    const area = $("rte-connectors-area");
+    clearNode(area);
+
+    const listEl = el("div", { className: "dynamic-rows" });
+
+    // Build datalist options once per render
+    const smppListId = "rte-smpp-dl";
+    const httpListId = "rte-http-dl";
+    const userListId = "rte-user-dl";
+    const smppDl = el("datalist", { id: smppListId });
+    for (const c of cachedSmppConnectors) smppDl.appendChild(el("option", { value: c.cid }));
+    const httpDl = el("datalist", { id: httpListId });
+    for (const h of cachedHttpConnectors) httpDl.appendChild(el("option", { value: h.cid }));
+    const userDl = el("datalist", { id: userListId });
+    for (const u of cachedUsers) userDl.appendChild(el("option", { value: u.username }));
+    area.appendChild(smppDl);
+    area.appendChild(httpDl);
+    area.appendChild(userDl);
+
+    routeConnectorRows.forEach((row, idx) => {
+      const rowEl = el("div", { className: "dynamic-row" });
+
+      if (routeModalDir === "mo") {
+        const typeSel = el("select", {
+          style: "flex: 0 0 110px;",
+          onChange: (e) => {
+            row.targetType = e.target.value;
+            renderRouteConnectorsArea();
+          },
+        },
+          el("option", { value: "Http", text: "HTTP" }),
+          el("option", { value: "Smpps", text: "SMPPS" }),
+        );
+        typeSel.value = row.targetType || "Http";
+        rowEl.appendChild(typeSel);
+      }
+
+      const listAttr = routeModalDir === "mt"
+        ? smppListId
+        : (row.targetType === "Smpps" ? userListId : httpListId);
+      const placeholder = routeModalDir === "mt"
+        ? "SMPP Connector CID (e.g. smsc1)"
+        : (row.targetType === "Smpps" ? "SMPP Username (system_id)" : "HTTP Connector CID (e.g. hook1)");
+
+      const inputEl = el("input", {
+        type: "text",
+        list: listAttr,
+        placeholder,
+        value: row.value || "",
+        onInput: (e) => { row.value = e.target.value; },
+      });
+      rowEl.appendChild(inputEl);
+
+      if (isWeighted) {
+        const weightInput = el("input", {
+          type: "number",
+          className: "weight-input",
+          min: "0",
+          step: "1",
+          placeholder: "Weight",
+          value: String(row.weight ?? 100),
+          onInput: (e) => {
+            row.weight = Number.parseInt(e.target.value, 10) || 0;
+            updateWeightedPercentages();
+          },
+        });
+        rowEl.appendChild(weightInput);
+        rowEl.appendChild(el("span", { className: "pct-pill", text: "0.0%" }));
+      }
+
+      if (isMulti && routeConnectorRows.length > 1) {
+        rowEl.appendChild(el("button", {
+          type: "button",
+          className: "btn btn-sm btn-danger",
+          text: "Remove",
+          onClick: () => {
+            routeConnectorRows.splice(idx, 1);
+            renderRouteConnectorsArea();
+          },
+        }));
+      }
+
+      listEl.appendChild(rowEl);
+    });
+
+    area.appendChild(listEl);
+
+    if (isMulti) {
+      area.appendChild(el("div", { style: "margin-top: 8px;" },
+        el("button", {
+          type: "button",
+          className: "btn btn-sm",
+          text: "+ Add Connector",
+          onClick: () => {
+            routeConnectorRows.push({ targetType: "Http", value: "", weight: 50 });
+            renderRouteConnectorsArea();
+          },
+        }),
+      ));
+    }
+
+    updateWeightedPercentages();
+  }
+
+  function renderAttachedRouteFilters() {
+    const box = $("rte-attached-filters");
+    clearNode(box);
+    if (routeAttachedFilters.length === 0) {
+      box.appendChild(el("span", { className: "muted", text: "No filters attached (route matches all messages)." }));
+      return;
+    }
+    routeAttachedFilters.forEach((item, idx) => {
+      box.appendChild(
+        el("span", { className: "chip" },
+          item.label,
+          el("button", {
+            type: "button",
+            className: "chip-remove",
+            text: "\u00d7",
+            onClick: () => {
+              routeAttachedFilters.splice(idx, 1);
+              renderAttachedRouteFilters();
+            },
+          }),
+        )
+      );
+    });
+  }
+
+  function attachSelectedRouteFilter() {
+    const fid = $("rte-filter-select").value;
+    if (!fid) return;
+    const rec = cachedFilters.find((r) => r.fid === fid);
+    if (!rec) return;
+    const def = parseFilterRecord(rec);
+    if (!def) return;
+    routeAttachedFilters.push({ label: fid + ": " + formatFilterDef(def), def });
+    renderAttachedRouteFilters();
+  }
+
+  function makeConnectorTarget(row) {
+    const val = (row.value || "").trim();
+    if (!val) throw new Error("All connector fields must be non-empty");
+    if (routeModalDir === "mt") return val;
+    return row.targetType === "Smpps" ? { Smpps: val } : { Http: val };
+  }
+
+  async function saveRoute(ev) {
+    ev.preventDefault();
+    const kindName = $("rte-kind").value;
+    const order = kindName === "Default" ? 0 : Number.parseInt($("rte-order").value, 10);
+    if (!Number.isFinite(order) || order < 0) {
+      showToast("Route order must be a non-negative integer", "err");
+      return;
+    }
+    if (kindName !== "Default" && order === 0) {
+      showToast("Order 0 is strictly reserved for Default routes", "err");
+      return;
+    }
+
+    try {
+      let kindObj;
+      if (kindName === "Default" || kindName === "Static") {
+        kindObj = { [kindName]: makeConnectorTarget(routeConnectorRows[0]) };
+      } else if (kindName === "RandomRoundrobin" || kindName === "Failover") {
+        const targets = routeConnectorRows.map(makeConnectorTarget);
+        kindObj = { [kindName]: targets };
+      } else if (kindName === "Weighted") {
+        const targets = routeConnectorRows.map((row) => ({
+          connector: makeConnectorTarget(row),
+          weight: Math.max(0, Number.parseInt(row.weight, 10) || 0),
+        }));
+        const total = targets.reduce((acc, t) => acc + t.weight, 0);
+        if (total <= 0) throw new Error("Total weight must be greater than zero");
+        kindObj = { Weighted: targets };
+      } else {
+        throw new Error("Unsupported route kind: " + kindName);
+      }
+
+      const filters = routeAttachedFilters.map((f) => f.def);
+      if (routeModalDir === "mt") {
+        const rateFloat = Number($("rte-rate").value || 0);
+        if (!Number.isFinite(rateFloat) || rateFloat < 0) throw new Error("Invalid rate");
+        const payload = {
+          order,
+          filters,
+          kind: kindObj,
+          rate: Math.round(rateFloat * 1_000_000),
+        };
+        await api("POST", "/admin/routes/mt", payload);
+      } else {
+        const payload = {
+          order,
+          filters,
+          kind: kindObj,
+        };
+        await api("POST", "/admin/routes/mo", payload);
+      }
+
+      closeModal("route-modal");
+      showToast("Saved " + routeModalDir.toUpperCase() + " route #" + order, "ok");
+      await loadRouting();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  async function deleteRoute(dir, order) {
+    if (!confirm("Delete " + dir.toUpperCase() + " route with order " + order + "?")) return;
+    try {
+      await api("DELETE", "/admin/routes/" + dir + "/" + encodeURIComponent(order));
+      showToast("Deleted " + dir.toUpperCase() + " route #" + order, "ok");
+      await loadRouting();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  async function flushRoutes(dir) {
+    const label = dir.toUpperCase();
+    if (!confirm("Flush ALL " + label + " routes? This removes every configured " + label + " routing rule.")) return;
+    try {
+      let flushed = 0;
+      try {
+        const res = await api("DELETE", "/admin/routes/" + dir);
+        flushed = (res && res.flushed !== undefined) ? res.flushed : 0;
+      } catch (e) {
+        if (e.status === 404 || e.status === 405) {
+          const list = dir === "mt" ? cachedMtRoutes : cachedMoRoutes;
+          for (const r of list) {
+            await api("DELETE", "/admin/routes/" + dir + "/" + encodeURIComponent(r.order));
+            flushed++;
+          }
+        } else {
+          throw e;
+        }
+      }
+      showToast("Flushed " + fmtNum(flushed) + " " + label + " route(s)", "ok");
+      await loadRouting();
+    } catch (e) {
+      showToast(e.message, "err");
+    }
+  }
+
+  // Dry-Run Route Tester
   async function runRouteTest(ev) {
     ev.preventDefault();
     const tagsRaw = ($("rt-tags").value || "").trim();
@@ -1018,6 +3095,10 @@
       data_coding: Number($("rt-dcs").value) || 0,
       tags,
     };
+    const smsOverride = $("rt-sms-count").value.trim();
+    const balOverride = $("rt-balance").value.trim();
+    if (smsOverride !== "") payload.user_submit_sm_count = Number.parseInt(smsOverride, 10);
+    if (balOverride !== "") payload.user_balance_micros = Math.round(Number(balOverride) * 1_000_000);
 
     try {
       const res = await api("POST", "/admin/routes/test", payload);
@@ -1079,7 +3160,7 @@
         const stateLabel = w.available ? "up" : "down";
         connChips.appendChild(el("span", {
           className: "chip",
-          text: `${w.connector} — w=${w.weight} (${cfgPct}% cfg, ${effPct}% live, ${stateLabel})`,
+          text: w.connector + " — w=" + w.weight + " (" + cfgPct + "% cfg, " + effPct + "% live, " + stateLabel + ")",
         }));
       }
     } else {
@@ -1102,7 +3183,175 @@
     ));
   }
 
-  // ── Dead-Letter Queue ──────────────────────────────────────────────────────
+  // ── Tab 4: Message Logs & Analytics ────────────────────────────────────────
+
+  function showLogsUnavailable(detail) {
+    $("logs-unavailable-banner").classList.remove("hidden");
+    $("logs-content").classList.add("hidden");
+    if (detail) $("logs-unavailable-detail").textContent = detail;
+  }
+
+  function showLogsAvailable() {
+    $("logs-unavailable-banner").classList.add("hidden");
+    $("logs-content").classList.remove("hidden");
+  }
+
+  function statusBadgeClass(status) {
+    const s = String(status || "").toUpperCase();
+    if (s === "DELIVRD" || s === "DELIVERED" || s === "ESME_ROK") return "badge-ok";
+    if (s === "SUBMITTED" || s === "SENT" || s === "ENROUTE" || s === "ACCEPTD") return "badge-info";
+    if (s === "UNDELIV" || s === "REJECTD" || s === "EXPIRED" || s === "DEAD_LETTER" || s === "FAILED") return "badge-err";
+    return "badge-warn";
+  }
+
+  async function loadLogs() {
+    const gid = ($("log-gid").value || "").trim();
+    const uid = ($("log-uid").value || "").trim();
+    const cid = ($("log-cid").value || "").trim();
+    const status = ($("log-status").value || "").trim();
+    const dst = ($("log-dst").value || "").trim();
+    const clientRef = ($("log-client-ref").value || "").trim();
+    const limit = Number.parseInt($("log-limit").value || "50", 10) || 50;
+
+    const logParams = new URLSearchParams({ limit: String(limit), offset: String(logsOffset) });
+    if (gid) logParams.set("gid", gid);
+    if (uid) logParams.set("uid", uid);
+    if (cid) logParams.set("cid", cid);
+    if (status) logParams.set("status", status);
+    if (dst) logParams.set("destination_addr", dst);
+    if (clientRef) logParams.set("client_ref", clientRef);
+
+    const summaryParams = new URLSearchParams();
+    if (gid) summaryParams.set("gid", gid);
+    if (uid) summaryParams.set("uid", uid);
+    if (clientRef) summaryParams.set("client_ref", clientRef);
+    const summaryUrl = "/admin/analytics/summary" + (summaryParams.toString() ? ("?" + summaryParams.toString()) : "");
+
+    let logsData;
+    try {
+      logsData = await api("GET", "/admin/logs?" + logParams.toString());
+    } catch (e) {
+      if (e.status === 404 || e.status === 501 || (e.data && e.data.store_enabled === false)) {
+        showLogsUnavailable("CDR / Message Log store is not enabled on this node (HTTP " + e.status + ").");
+        return;
+      }
+      throw e;
+    }
+
+    if (logsData && logsData.store_enabled === false) {
+      showLogsUnavailable("CDR / Message Log store is disabled in gateway configuration (store_enabled = false).");
+      return;
+    }
+
+    showLogsAvailable();
+
+    let summary = null;
+    try {
+      summary = await api("GET", summaryUrl);
+    } catch (_) {
+      summary = null;
+    }
+
+    // Render KPI cards
+    const kpiGrid = $("logs-kpi-grid");
+    clearNode(kpiGrid);
+    if (summary && summary.store_enabled !== false) {
+      const total = summary.total_messages ?? summary.total ?? 0;
+      const delivered = summary.delivered ?? 0;
+      const sent = summary.sent ?? summary.acked ?? 0;
+      const failed = summary.failed ?? summary.undelivered ?? 0;
+      const spendMicros = summary.total_charge_micros ?? summary.total_spend_micros ?? 0;
+      const deliveryPct = Number(total) > 0 ? ((Number(delivered) * 100) / Number(total)).toFixed(1) + "% rate" : "0.0% rate";
+
+      const cards = [
+        { label: "Total Messages", val: fmtNum(total), sub: "Matching scope" },
+        { label: "Delivered", val: fmtNum(delivered), sub: deliveryPct },
+        { label: "Sent / Acked", val: fmtNum(sent), sub: "In-flight or acked" },
+        { label: "Failed", val: fmtNum(failed), sub: "Undelivered / DLQ" },
+        { label: "Total Spend", val: fmtMoneyMicros(spendMicros), sub: fmtNum(spendMicros) + " micros" },
+      ];
+      for (const k of cards) {
+        kpiGrid.appendChild(
+          el("div", { className: "kpi" },
+            el("div", { className: "label", text: k.label }),
+            el("div", { className: "val", text: k.val }),
+            el("div", { className: "sub", text: k.sub }),
+          )
+        );
+      }
+    }
+
+    // Render log rows
+    const items = Array.isArray(logsData)
+      ? logsData
+      : (logsData.items || logsData.logs || logsData.entries || []);
+    logsTotal = (logsData && typeof logsData.total === "number") ? logsData.total : null;
+    logsLastCount = items.length;
+
+    $("logs-summary-meta").textContent = logsTotal !== null
+      ? (fmtNum(logsTotal) + " total record(s)")
+      : (fmtNum(items.length) + " record(s) on page");
+
+    const tbody = $("logs-tbody");
+    clearNode(tbody);
+    if (items.length === 0) {
+      tbody.appendChild(el("tr", null, el("td", { colspan: 9, className: "empty-row", text: "No message logs found for the current filters." })));
+    } else {
+      for (const row of items) {
+        const ts = row.ts || row.created_at || row.submitted_at || row.updated_at;
+        const msgId = row.msg_id || row.id || "-";
+        const clientRefVal = row.client_ref || "";
+        const serverMsgId = row.server_msgid || "";
+        const cidVal = row.routed_cid || row.cid || "-";
+        const charge = row.total_charge_micros ?? row.charge_micros ?? 0;
+
+        const idCell = el("td", null,
+          el("div", { className: "mono", text: msgId }),
+          clientRefVal ? el("div", { className: "subline mono", text: "ref: " + clientRefVal }) : null,
+          serverMsgId ? el("div", { className: "subline mono", text: "smsc: " + serverMsgId }) : null,
+        );
+
+        const userCell = el("td", null,
+          el("div", { className: "mono", text: row.uid || "-" }),
+          row.gid ? el("div", { className: "subline mono", text: "gid: " + row.gid }) : null,
+        );
+
+        const statusCell = el("td", null,
+          el("span", {
+            className: "badge " + statusBadgeClass(row.status),
+            text: String(row.status || "UNKNOWN"),
+          }),
+          row.status_code ? el("div", { className: "subline mono", text: String(row.status_code) }) : null,
+        );
+
+        tbody.appendChild(
+          el("tr", null,
+            el("td", { className: "mono", text: fmtTime(ts) }),
+            idCell,
+            userCell,
+            el("td", { className: "mono", text: cidVal }),
+            el("td", { className: "mono", text: String(row.source_addr || "") + " -> " + String(row.destination_addr || "") }),
+            el("td", { className: "mono", text: fmtNum(row.parts ?? 1) }),
+            statusCell,
+            el("td", { className: "mono", text: fmtRateMicros(charge) }),
+            el("td", { className: "mono", text: fmtNum(row.trials ?? 1) }),
+          )
+        );
+      }
+    }
+
+    const startIdx = items.length === 0 ? 0 : (logsOffset + 1);
+    const endIdx = logsOffset + items.length;
+    $("logs-page-info").textContent = logsTotal !== null
+      ? ("Showing " + startIdx + "\u2013" + endIdx + " of " + fmtNum(logsTotal))
+      : ("Showing " + startIdx + "\u2013" + endIdx);
+    $("logs-prev-btn").disabled = logsOffset <= 0;
+    $("logs-next-btn").disabled = logsTotal !== null
+      ? (logsOffset + items.length >= logsTotal)
+      : (items.length < limit);
+  }
+
+  // ── Tab 5: Dead-Letter Queue ───────────────────────────────────────────────
 
   async function loadDlq() {
     const cid = ($("dlq-cid-filter").value || "").trim();
@@ -1171,6 +3420,8 @@
     try {
       if (activeTab === "overview") await loadOverview();
       else if (activeTab === "users") await loadUsers();
+      else if (activeTab === "routes") await loadRouting();
+      else if (activeTab === "logs") await loadLogs();
       else if (activeTab === "dlq") await loadDlq();
       $("last-updated").textContent = "Updated " + new Date().toLocaleTimeString();
     } catch (e) {
@@ -1186,15 +3437,14 @@
     document.querySelectorAll(".tab-pane").forEach((p) => {
       p.classList.toggle("hidden", p.id !== "tab-" + tab);
     });
-    if (tab !== "routes") {
-      refreshActiveTab();
-    }
+    refreshActiveTab();
   }
 
   function startAutoRefresh() {
     stopAutoRefresh();
     if (!$("auto-refresh").checked) return;
     refreshTimer = setInterval(() => {
+      if (anyModalOpen()) return;
       if (activeTab === "overview" || activeTab === "users" || activeTab === "dlq") {
         refreshActiveTab();
       }
@@ -1245,15 +3495,32 @@
     b.addEventListener("click", () => switchTab(b.dataset.tab));
   });
 
-  $("user-filter").addEventListener("input", renderUsers);
-  $("route-test-form").addEventListener("submit", runRouteTest);
-  $("dlq-load-btn").addEventListener("click", () => loadDlq().catch((e) => showToast(e.message, "err")));
-  $("dlq-purge-btn").addEventListener("click", purgeDlq);
-
-  $("topup-cancel").addEventListener("click", closeTopupModal);
-  $("topup-modal").addEventListener("click", (ev) => {
-    if (ev.target === $("topup-modal")) closeTopupModal();
+  // Modal close handlers
+  document.querySelectorAll(".modal-close").forEach((btn) => {
+    btn.addEventListener("click", () => closeModal(btn.dataset.close));
   });
+  document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
+    backdrop.addEventListener("click", (ev) => {
+      if (ev.target === backdrop) closeModal(backdrop.id);
+    });
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && anyModalOpen()) closeAllModals();
+  });
+
+  // Overview & Connectors bindings
+  $("smpp-create-btn").addEventListener("click", () => openSmppModal(null));
+  $("smpp-form").addEventListener("submit", saveSmppConnector);
+  $("http-create-btn").addEventListener("click", () => openHttpModal(null));
+  $("http-form").addEventListener("submit", saveHttpConnector);
+
+  // Groups & Users bindings
+  $("group-quick-form").addEventListener("submit", createGroup);
+  $("user-gid-filter").addEventListener("change", renderUsers);
+  $("user-filter").addEventListener("input", renderUsers);
+  $("user-create-btn").addEventListener("click", () => openUserModal(null));
+  $("user-form").addEventListener("submit", saveUser);
+
   $("topup-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     if (!topupUid) return;
@@ -1283,13 +3550,62 @@
     try {
       const uid = topupUid;
       await api("POST", "/admin/users/" + encodeURIComponent(uid) + "/quotas", ops);
-      closeTopupModal();
+      closeModal("topup-modal");
       showToast("Updated quotas for " + uid, "ok");
       await loadUsers();
     } catch (e) {
       showToast(e.message, "err");
     }
   });
+
+  // Routing & Filters bindings
+  $("filter-create-btn").addEventListener("click", openFilterModal);
+  $("flt-type").addEventListener("change", renderFilterParams);
+  $("filter-form").addEventListener("submit", saveFilter);
+
+  $("mt-route-create-btn").addEventListener("click", () => openRouteModal("mt"));
+  $("mo-route-create-btn").addEventListener("click", () => openRouteModal("mo"));
+  $("mt-routes-flush-btn").addEventListener("click", () => flushRoutes("mt"));
+  $("mo-routes-flush-btn").addEventListener("click", () => flushRoutes("mo"));
+  $("rte-kind").addEventListener("change", onRouteKindChange);
+  $("rte-filter-add-btn").addEventListener("click", attachSelectedRouteFilter);
+  $("route-form").addEventListener("submit", saveRoute);
+
+  $("route-test-form").addEventListener("submit", runRouteTest);
+
+  // Logs & Analytics bindings
+  $("logs-filter-form").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    logsOffset = 0;
+    loadLogs().catch((e) => showToast(e.message, "err"));
+  });
+  $("logs-reset-btn").addEventListener("click", () => {
+    $("log-gid").value = "";
+    $("log-uid").value = "";
+    $("log-cid").value = "";
+    $("log-status").value = "";
+    $("log-dst").value = "";
+    $("log-client-ref").value = "";
+    $("log-limit").value = "50";
+    logsOffset = 0;
+    loadLogs().catch((e) => showToast(e.message, "err"));
+  });
+  $("logs-prev-btn").addEventListener("click", () => {
+    const limit = Number.parseInt($("log-limit").value || "50", 10) || 50;
+    logsOffset = Math.max(0, logsOffset - limit);
+    loadLogs().catch((e) => showToast(e.message, "err"));
+  });
+  $("logs-next-btn").addEventListener("click", () => {
+    const limit = Number.parseInt($("log-limit").value || "50", 10) || 50;
+    if (logsLastCount > 0) {
+      logsOffset += limit;
+      loadLogs().catch((e) => showToast(e.message, "err"));
+    }
+  });
+
+  // DLQ bindings
+  $("dlq-load-btn").addEventListener("click", () => loadDlq().catch((e) => showToast(e.message, "err")));
+  $("dlq-purge-btn").addEventListener("click", purgeDlq);
 
   // Restore session on reload if previously authenticated in this tab.
   if (sessionStorage.getItem(AUTHED_KEY) === "1") {
