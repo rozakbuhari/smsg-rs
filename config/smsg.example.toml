@@ -94,6 +94,8 @@ log_privacy = true
 # username = "smppclient"
 # password = "password"
 # submit_throughput = 0.0
+# # Opt-in automatic TON/NPI inference for HTTP/REST/gRPC ingress (false = static connector defaults).
+# auto_detect_ton_npi = false
 #
 # [[bootstrap.mt_routes]]
 # order = 0

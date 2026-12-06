@@ -451,6 +451,8 @@ pub struct BootstrapSmppConnector {
     pub submit_throughput: f64,
     #[serde(default)]
     pub dlr_msgid_base: u8,
+    #[serde(default)]
+    pub auto_detect_ton_npi: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -775,6 +777,7 @@ impl AppConfig {
                 cfg.submit_throughput = c.submit_throughput;
                 cfg.dlr_msgid_base =
                     DlrMsgIdBase::from_u8(c.dlr_msgid_base).unwrap_or(DlrMsgIdBase::Same);
+                cfg.auto_detect_ton_npi = c.auto_detect_ton_npi;
                 cfg.enabled = c.enabled;
                 engine.config_store.upsert_smpp_connector(&cfg).await?;
                 seeded += 1;

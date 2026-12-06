@@ -224,6 +224,117 @@ mod tests {
     }
 
     #[test]
+    fn quota_threshold_filter_matching_compilation_and_spillover() {
+        let mt = sample_mt();
+        let c_primary = Cid::new("smpp_01").unwrap();
+        let c_spillover = Cid::new("smpp_02").unwrap();
+
+        // Empty QuotaThreshold rejected at compile time.
+        let invalid_route = MtRoute {
+            order: 100,
+            filters: vec![FilterDef::QuotaThreshold {
+                submit_sm_count_lte: None,
+                balance_micros_lte: None,
+            }],
+            kind: MtRouteKind::Static(c_spillover.clone()),
+            rate: Money::ZERO,
+        };
+        assert!(matches!(
+            CompiledTable::compile(vec![invalid_route]),
+            Err(RouterError::EmptyQuotaThreshold)
+        ));
+
+        // Spillover route (order 100) triggers when submit_sm_count <= 5; default (order 0) otherwise.
+        let routes = vec![
+            MtRoute {
+                order: 100,
+                filters: vec![
+                    FilterDef::User(Uid::new("u1").unwrap()),
+                    FilterDef::QuotaThreshold {
+                        submit_sm_count_lte: Some(5),
+                        balance_micros_lte: None,
+                    },
+                ],
+                kind: MtRouteKind::Static(c_spillover.clone()),
+                rate: Money::from_micros(20_000),
+            },
+            MtRoute {
+                order: 50,
+                filters: vec![FilterDef::QuotaThreshold {
+                    submit_sm_count_lte: None,
+                    balance_micros_lte: Some(1_000_000),
+                }],
+                kind: MtRouteKind::Static(c_spillover.clone()),
+                rate: Money::from_micros(15_000),
+            },
+            MtRoute {
+                order: 0,
+                filters: vec![],
+                kind: MtRouteKind::Default(c_primary.clone()),
+                rate: Money::from_micros(10_000),
+            },
+        ];
+        let table = CompiledTable::compile(routes).unwrap();
+
+        // Unlimited quotas (None) never match QuotaThreshold -> routes to default primary.
+        let ctx_unlimited = FilterContext::from_mt(&mt);
+        assert_eq!(table.resolve(&ctx_unlimited).unwrap().order, 0);
+
+        // High quotas above thresholds -> routes to default primary.
+        let q_high = MtQuotas {
+            balance: Some(Money::from_micros(5_000_000)),
+            submit_sm_count: Some(50),
+            ..Default::default()
+        };
+        let ctx_high = FilterContext::from_mt(&mt).with_quotas(&q_high);
+        assert_eq!(table.resolve(&ctx_high).unwrap().order, 0);
+
+        // submit_sm_count == 5 (inclusive <=) -> hits spillover route order 100.
+        let q_sms_low = MtQuotas {
+            balance: Some(Money::from_micros(5_000_000)),
+            submit_sm_count: Some(5),
+            ..Default::default()
+        };
+        let ctx_sms_low = FilterContext::from_mt(&mt).with_quotas(&q_sms_low);
+        assert_eq!(table.resolve(&ctx_sms_low).unwrap().order, 100);
+
+        // balance <= 1_000_000 while sms_count is high -> hits balance threshold route order 50.
+        let q_bal_low = MtQuotas {
+            balance: Some(Money::from_micros(1_000_000)),
+            submit_sm_count: Some(50),
+            ..Default::default()
+        };
+        let ctx_bal_low = FilterContext::from_mt(&mt).with_quotas(&q_bal_low);
+        assert_eq!(table.resolve(&ctx_bal_low).unwrap().order, 50);
+
+        // Combined threshold requires BOTH bounds to hold.
+        let both_filter = FilterDef::QuotaThreshold {
+            submit_sm_count_lte: Some(10),
+            balance_micros_lte: Some(2_000_000),
+        };
+        assert!(!eval_filter(&both_filter, &ctx_sms_low));
+        assert!(!eval_filter(&both_filter, &ctx_bal_low));
+        let q_both_low = MtQuotas {
+            balance: Some(Money::from_micros(1_500_000)),
+            submit_sm_count: Some(3),
+            ..Default::default()
+        };
+        let ctx_both_low = FilterContext::from_mt(&mt).with_quotas(&q_both_low);
+        assert!(eval_filter(&both_filter, &ctx_both_low));
+
+        // JSON deserialization with omitted optional fields works via #[serde(default)].
+        let parsed: FilterDef =
+            serde_json::from_str(r#"{"QuotaThreshold":{"submit_sm_count_lte":10}}"#).unwrap();
+        assert_eq!(
+            parsed,
+            FilterDef::QuotaThreshold {
+                submit_sm_count_lte: Some(10),
+                balance_micros_lte: None,
+            }
+        );
+    }
+
+    #[test]
     fn binary_ucs2_short_message_never_panics() {
         let mut mt = sample_mt();
         // Invalid UTF-8 bytes (e.g. raw UCS-2 / binary UDH)
@@ -832,6 +943,28 @@ mod tests {
                 ]
             )
                 .prop_map(|(tag, value_hex)| FilterDef::Tlv { tag, value_hex }),
+            prop_oneof![
+                prop_oneof![Just(0u64), Just(5u64), Just(100u64)].prop_map(|n| {
+                    FilterDef::QuotaThreshold {
+                        submit_sm_count_lte: Some(n),
+                        balance_micros_lte: None,
+                    }
+                }),
+                prop_oneof![Just(0i64), Just(1_000_000i64), Just(10_000_000i64)].prop_map(|b| {
+                    FilterDef::QuotaThreshold {
+                        submit_sm_count_lte: None,
+                        balance_micros_lte: Some(b),
+                    }
+                }),
+                (
+                    prop_oneof![Just(5u64), Just(50u64)],
+                    prop_oneof![Just(1_000_000i64), Just(5_000_000i64)],
+                )
+                    .prop_map(|(n, b)| FilterDef::QuotaThreshold {
+                        submit_sm_count_lte: Some(n),
+                        balance_micros_lte: Some(b),
+                    }),
+            ],
         ]
     }
 
@@ -974,9 +1107,26 @@ mod tests {
         fn compiled_mt_table_matches_naive_jasmin_evaluator(
             routes in arb_mt_routes(),
             mt in arb_mt_message(),
+            user_balance_micros in prop::option::of(prop_oneof![
+                Just(-100_000i64),
+                Just(0i64),
+                Just(500_000i64),
+                Just(1_000_000i64),
+                Just(5_000_000i64),
+                Just(20_000_000i64),
+            ]),
+            user_submit_sm_count in prop::option::of(prop_oneof![
+                Just(0u64),
+                Just(5u64),
+                Just(25u64),
+                Just(100u64),
+                Just(500u64),
+            ]),
         ) {
             let table = CompiledTable::compile(routes.clone()).expect("valid generated routes");
-            let ctx = FilterContext::from_mt(&mt);
+            let mut ctx = FilterContext::from_mt(&mt);
+            ctx.user_balance_micros = user_balance_micros;
+            ctx.user_submit_sm_count = user_submit_sm_count;
 
             let actual = table.resolve(&ctx);
             let expected = resolve_naive(&routes, &ctx);

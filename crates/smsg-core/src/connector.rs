@@ -110,6 +110,8 @@ pub struct SmppClientConfig {
     pub dlr_msgid_base: DlrMsgIdBase,
     pub custom_tlvs: Vec<TlvRule>,
     pub log_privacy: bool,
+    #[serde(default)]
+    pub auto_detect_ton_npi: bool,
     pub enabled: bool,
 }
 
@@ -157,9 +159,44 @@ impl SmppClientConfig {
             dlr_msgid_base: DlrMsgIdBase::Same,
             custom_tlvs: Vec::new(),
             log_privacy: true,
+            auto_detect_ton_npi: false,
             enabled: true,
         }
     }
+}
+
+/// Auto-detects SMPP 3.4 `(ton, npi)` for an address string when
+/// [`SmppClientConfig::auto_detect_ton_npi`] is enabled.
+///
+/// Rules:
+/// - Empty string -> `(0, 0)` (Unknown / Unknown).
+/// - Leading `'+'` followed by 1+ ASCII digits (e.g. `"+628123456789"`) -> `(1, 1)`
+///   (International / ISDN).
+/// - Pure ASCII digits:
+///   - Length `>= 7` and not starting with `'0'` (international E.164 format, e.g.
+///     `"628123456789"`, `"14155551234"`) -> `(1, 1)` (International / ISDN).
+///   - Length `<= 6` (short code, e.g. `"12345"`, `"9988"`) or leading `'0'` (national
+///     format, e.g. `"08123456789"`) -> `(2, 1)` (National / ISDN).
+/// - Any other non-empty string (alphanumeric Sender ID like `"ACME"`, `"Bank123"`,
+///   `"ACME-OTP"`) -> `(5, 0)` (Alphanumeric / Unknown).
+#[inline]
+pub fn detect_ton_npi(addr: &str) -> (u8, u8) {
+    if addr.is_empty() {
+        return (0, 0);
+    }
+    if let Some(rest) = addr.strip_prefix('+')
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return (1, 1);
+    }
+    if addr.bytes().all(|b| b.is_ascii_digit()) {
+        if addr.len() >= 7 && !addr.starts_with('0') {
+            return (1, 1);
+        }
+        return (2, 1);
+    }
+    (5, 0)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

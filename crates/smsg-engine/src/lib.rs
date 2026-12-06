@@ -25,6 +25,7 @@ pub use ingress::{
 };
 pub use interceptor::{
     InterceptOutcome, InterceptorClient, InterceptorMode, InterceptorPayload, InterceptorResponse,
+    InterceptorUserQuotas,
 };
 pub use privacy::redact_content;
 pub use security::{

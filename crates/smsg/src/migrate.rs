@@ -251,6 +251,7 @@ impl ConfigSnapshot {
                 bind_mode: c.bind_mode,
                 submit_throughput: c.submit_throughput,
                 dlr_msgid_base: c.dlr_msgid_base as u8,
+                auto_detect_ton_npi: c.auto_detect_ton_npi,
                 enabled: c.enabled,
             })
             .collect();

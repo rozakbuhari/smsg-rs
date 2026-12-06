@@ -11,7 +11,7 @@ pub mod user;
 pub use auth::{AuthCache, AuthSuccess};
 pub use connector::{
     BindMode, CustomTlv, DlrMsgIdBase, HttpConnector, HttpMethod, MoConnectorRef, SmppClientConfig,
-    SmppTlsConfig, TlvRule, TlvValueType,
+    SmppTlsConfig, TlvRule, TlvValueType, detect_ton_npi,
 };
 pub use error::{GatewayError, smpp_status};
 pub use group::Group;
@@ -95,5 +95,35 @@ mod tests {
         // Auth epoch bump invalidates immediately
         user.auth_epoch += 1;
         assert!(cache.try_verify_cached(&user, true, "secret").is_none());
+    }
+
+    #[test]
+    fn detect_ton_npi_rules_cover_alphanumeric_international_and_national() {
+        assert_eq!(detect_ton_npi(""), (0, 0));
+        // Alphanumeric Sender IDs -> (5, 0) Alphanumeric / Unknown
+        assert_eq!(detect_ton_npi("ACME"), (5, 0));
+        assert_eq!(detect_ton_npi("Bank123"), (5, 0));
+        assert_eq!(detect_ton_npi("ACME-OTP"), (5, 0));
+        assert_eq!(detect_ton_npi("+ACME"), (5, 0));
+        assert_eq!(detect_ton_npi("+"), (5, 0));
+        // Leading '+' with digits -> (1, 1) International / ISDN
+        assert_eq!(detect_ton_npi("+628123456789"), (1, 1));
+        assert_eq!(detect_ton_npi("+14155551234"), (1, 1));
+        assert_eq!(detect_ton_npi("+12345"), (1, 1));
+        // Pure digits >= 7 without leading '0' -> (1, 1) International / ISDN
+        assert_eq!(detect_ton_npi("628123456789"), (1, 1));
+        assert_eq!(detect_ton_npi("14155551234"), (1, 1));
+        assert_eq!(detect_ton_npi("6281234"), (1, 1));
+        // Short codes <= 6 digits and national 0-prefixed -> (2, 1) National / ISDN
+        assert_eq!(detect_ton_npi("12345"), (2, 1));
+        assert_eq!(detect_ton_npi("9988"), (2, 1));
+        assert_eq!(detect_ton_npi("123456"), (2, 1));
+        assert_eq!(detect_ton_npi("08123456789"), (2, 1));
+    }
+
+    #[test]
+    fn smpp_client_config_auto_detect_ton_npi_defaults_false() {
+        let cfg = SmppClientConfig::new(Cid::new("smpp_01").unwrap(), "127.0.0.1", 2775);
+        assert!(!cfg.auto_detect_ton_npi);
     }
 }

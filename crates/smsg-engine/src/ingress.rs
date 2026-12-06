@@ -1,6 +1,8 @@
 use crate::config::EngineConfig;
 use crate::egress::ConnectorManager;
-use crate::interceptor::{InterceptOutcome, InterceptorClient, InterceptorMode};
+use crate::interceptor::{
+    InterceptOutcome, InterceptorClient, InterceptorMode, InterceptorUserQuotas,
+};
 use bytes::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use compact_str::CompactString;
@@ -288,14 +290,16 @@ async fn execute_submit_mt_inner(
 
     if let Some(rule) = snapshot
         .mt_interceptors
-        .resolve(&FilterContext::from_mt(&routable))
+        .resolve(&FilterContext::from_mt(&routable).with_quotas(&quotas))
     {
         match ctx
             .interceptor_client
-            .intercept_mt_with_traceparent(
+            .intercept_mt_with_context(
                 rule,
                 InterceptorMode::Send,
                 &mut routable,
+                Some(InterceptorUserQuotas::from_mt_quotas(&quotas)),
+                Some(segments.len()),
                 Some(traceparent.as_str()),
             )
             .await?
@@ -331,7 +335,7 @@ async fn execute_submit_mt_inner(
     // ── Step 7: Route resolution + apply connector defaults & request overrides skipping locked_params ──
     let route = snapshot
         .mt_routes
-        .resolve(&FilterContext::from_mt(&routable))
+        .resolve(&FilterContext::from_mt(&routable).with_quotas(&quotas))
         .ok_or(GatewayError::RouteNotFound)?;
     let cid = select_mt_connector(route, |c| ctx.connectors.is_bound(c))
         .ok_or(GatewayError::ConnectorNotFound)?;
@@ -506,13 +510,25 @@ pub(crate) async fn execute_check_rate(
         datetime: Utc::now(),
     };
 
+    let quotas = ctx
+        .ledger
+        .get_quotas(&user.uid)
+        .unwrap_or_else(|| user.mt.quotas.clone());
+
     if let Some(rule) = snapshot
         .mt_interceptors
-        .resolve(&FilterContext::from_mt(&routable))
+        .resolve(&FilterContext::from_mt(&routable).with_quotas(&quotas))
     {
         match ctx
             .interceptor_client
-            .intercept_mt(rule, InterceptorMode::RateCheck, &mut routable)
+            .intercept_mt_with_context(
+                rule,
+                InterceptorMode::RateCheck,
+                &mut routable,
+                Some(InterceptorUserQuotas::from_mt_quotas(&quotas)),
+                Some(segments.len()),
+                req.traceparent.as_deref(),
+            )
             .await?
         {
             InterceptOutcome::ShortCircuitOk { .. } => {
@@ -541,7 +557,7 @@ pub(crate) async fn execute_check_rate(
 
     let route = snapshot
         .mt_routes
-        .resolve(&FilterContext::from_mt(&routable))
+        .resolve(&FilterContext::from_mt(&routable).with_quotas(&quotas))
         .ok_or(GatewayError::RouteNotFound)?;
 
     Ok(RateCheckResult {
@@ -976,17 +992,30 @@ fn apply_connector_defaults_and_overrides(
             .replace_if_present_flag
             .unwrap_or(conn.replace_if_present_flag);
     }
+    let (default_src_ton, default_src_npi) =
+        if conn.auto_detect_ton_npi && !routable.source_addr.is_empty() {
+            smsg_core::detect_ton_npi(&routable.source_addr)
+        } else {
+            (conn.source_addr_ton, conn.source_addr_npi)
+        };
+    let (default_dst_ton, default_dst_npi) =
+        if conn.auto_detect_ton_npi && !routable.destination_addr.is_empty() {
+            smsg_core::detect_ton_npi(&routable.destination_addr)
+        } else {
+            (conn.dest_addr_ton, conn.dest_addr_npi)
+        };
+
     if !locks.contains(PduParamLocks::DEST_ADDR_TON) {
-        routable.dest_addr_ton = req.dest_addr_ton.unwrap_or(conn.dest_addr_ton);
+        routable.dest_addr_ton = req.dest_addr_ton.unwrap_or(default_dst_ton);
     }
     if !locks.contains(PduParamLocks::DEST_ADDR_NPI) {
-        routable.dest_addr_npi = req.dest_addr_npi.unwrap_or(conn.dest_addr_npi);
+        routable.dest_addr_npi = req.dest_addr_npi.unwrap_or(default_dst_npi);
     }
     if !locks.contains(PduParamLocks::SOURCE_ADDR_TON) {
-        routable.source_addr_ton = req.source_addr_ton.unwrap_or(conn.source_addr_ton);
+        routable.source_addr_ton = req.source_addr_ton.unwrap_or(default_src_ton);
     }
     if !locks.contains(PduParamLocks::SOURCE_ADDR_NPI) {
-        routable.source_addr_npi = req.source_addr_npi.unwrap_or(conn.source_addr_npi);
+        routable.source_addr_npi = req.source_addr_npi.unwrap_or(default_src_npi);
     }
     if !locks.contains(PduParamLocks::SERVICE_TYPE) {
         routable.service_type = req

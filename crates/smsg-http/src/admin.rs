@@ -1839,6 +1839,10 @@ struct RouteTestInput {
     data_coding: u8,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default)]
+    user_submit_sm_count: Option<u64>,
+    #[serde(default)]
+    user_balance_micros: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -1933,6 +1937,19 @@ fn format_filter_def(f: &FilterDef) -> String {
             Some(hex) => format!("Tlv(0x{tag:04x}={hex})"),
             None => format!("Tlv(0x{tag:04x})"),
         },
+        FilterDef::QuotaThreshold {
+            submit_sm_count_lte,
+            balance_micros_lte,
+        } => {
+            let mut parts = Vec::new();
+            if let Some(c) = submit_sm_count_lte {
+                parts.push(format!("submit_sm_count<={c}"));
+            }
+            if let Some(b) = balance_micros_lte {
+                parts.push(format!("balance_micros<={b}"));
+            }
+            format!("QuotaThreshold({})", parts.join(", "))
+        }
     }
 }
 
@@ -2012,6 +2029,23 @@ async fn test_route(
         None => None,
     };
 
+    let live_quotas = uid.as_ref().and_then(|u| {
+        state.engine.ledger.get_quotas(u).or_else(|| {
+            snapshot
+                .users_by_uid
+                .get(u)
+                .map(|usr| usr.mt.quotas.clone())
+        })
+    });
+    let user_balance_micros = input.user_balance_micros.or_else(|| {
+        live_quotas
+            .as_ref()
+            .and_then(|q| q.balance.map(|m| m.micros()))
+    });
+    let user_submit_sm_count = input
+        .user_submit_sm_count
+        .or_else(|| live_quotas.as_ref().and_then(|q| q.submit_sm_count));
+
     let tags: Vec<CompactString> = input.tags.into_iter().map(CompactString::from).collect();
     let ctx = FilterContext {
         uid: uid.as_ref(),
@@ -2024,6 +2058,8 @@ async fn test_route(
         tags: tags.as_slice(),
         custom_tlvs: &[],
         datetime: Utc::now(),
+        user_balance_micros,
+        user_submit_sm_count,
     };
 
     if direction == "mt" {

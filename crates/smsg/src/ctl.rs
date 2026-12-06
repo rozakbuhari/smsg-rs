@@ -1597,6 +1597,19 @@ fn format_single_filter(f: &FilterDef) -> String {
         FilterDef::Length { min, max } => format!("Len({min:?}..{max:?})"),
         FilterDef::DataCoding(dcs) => format!("DCS({dcs:?})"),
         FilterDef::Tlv { tag, .. } => format!("TLV(0x{tag:04x})"),
+        FilterDef::QuotaThreshold {
+            submit_sm_count_lte,
+            balance_micros_lte,
+        } => {
+            let mut parts = Vec::new();
+            if let Some(c) = submit_sm_count_lte {
+                parts.push(format!("sms<={c}"));
+            }
+            if let Some(b) = balance_micros_lte {
+                parts.push(format!("bal<={}", Money::from_micros(*b)));
+            }
+            format!("Quota({})", parts.join(","))
+        }
     }
 }
 
@@ -1801,8 +1814,29 @@ fn parse_cli_filter(raw: &str) -> Result<FilterDef> {
             }
             Ok(FilterDef::PrefixList(prefixes))
         }
+        "quota_sms_lte" => {
+            let n: u64 = val.parse().with_context(|| {
+                format!("invalid quota_sms_lte value '{val}' (expected unsigned integer)")
+            })?;
+            Ok(FilterDef::QuotaThreshold {
+                submit_sm_count_lte: Some(n),
+                balance_micros_lte: None,
+            })
+        }
+        "quota_balance_lte" => {
+            let amount: f64 = val.parse().with_context(|| {
+                format!("invalid quota_balance_lte value '{val}' (expected decimal amount)")
+            })?;
+            if !amount.is_finite() {
+                bail!("invalid quota_balance_lte value '{val}' (must be finite)");
+            }
+            Ok(FilterDef::QuotaThreshold {
+                submit_sm_count_lte: None,
+                balance_micros_lte: Some(Money::from_f64_rounded(amount).micros()),
+            })
+        }
         other => bail!(
-            "unknown filter kind '{other}' (supported: dst, src, msg, user, group, cid, tag, prefix, transparent, or JSON)"
+            "unknown filter kind '{other}' (supported: dst, src, msg, user, group, cid, tag, prefix, quota_sms_lte, quota_balance_lte, transparent, or JSON)"
         ),
     }
 }
@@ -3402,6 +3436,22 @@ exit
 
         // Invalid filter or missing weighted target returns descriptive error before HTTP call.
         assert!(parse_cli_filter("unknown:abc").is_err());
+        assert_eq!(
+            parse_cli_filter("quota_sms_lte:25").unwrap(),
+            FilterDef::QuotaThreshold {
+                submit_sm_count_lte: Some(25),
+                balance_micros_lte: None,
+            }
+        );
+        assert_eq!(
+            parse_cli_filter("quota_balance_lte:12.5").unwrap(),
+            FilterDef::QuotaThreshold {
+                submit_sm_count_lte: None,
+                balance_micros_lte: Some(12_500_000),
+            }
+        );
+        assert!(parse_cli_filter("quota_sms_lte:notanumber").is_err());
+        assert!(parse_cli_filter("quota_balance_lte:NaN").is_err());
         assert!(
             build_cli_mt_route(
                 20,

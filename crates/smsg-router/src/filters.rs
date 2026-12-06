@@ -2,7 +2,7 @@ use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use compact_str::CompactString;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use smsg_core::{Cid, CustomTlv, Gid, RoutableMo, RoutableMt, Uid};
+use smsg_core::{Cid, CustomTlv, Gid, MtQuotas, RoutableMo, RoutableMt, Uid};
 use thiserror::Error;
 
 /// Errors produced when validating or compiling filters and routing tables.
@@ -32,9 +32,14 @@ pub enum RouterError {
 
     #[error("invalid hex string in TLV filter: '{value}'")]
     InvalidHex { value: String },
+
+    #[error(
+        "quota threshold filter must specify at least one of submit_sm_count_lte or balance_micros_lte"
+    )]
+    EmptyQuotaThreshold,
 }
 
-/// Declarative filter definition supporting all 10 Jasmin filters and 6 modern native filters.
+/// Declarative filter definition supporting all 10 Jasmin filters and 7 modern native filters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FilterDef {
     // --- 10 Jasmin filters ---
@@ -55,7 +60,7 @@ pub enum FilterDef {
     },
     Tag(CompactString),
 
-    // --- 6 modern native filters ---
+    // --- 7 modern native filters ---
     Not(Box<FilterDef>),
     Any(Vec<FilterDef>),
     PrefixList(Vec<CompactString>),
@@ -67,6 +72,15 @@ pub enum FilterDef {
     Tlv {
         tag: u16,
         value_hex: Option<String>,
+    },
+    /// Matches when the user's live quota satisfies all specified upper-bound thresholds
+    /// (`submit_sm_count <= submit_sm_count_lte` and/or `balance_micros <= balance_micros_lte`).
+    /// At least one threshold must be specified; unlimited (`None`) user quotas do not match.
+    QuotaThreshold {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submit_sm_count_lte: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        balance_micros_lte: Option<i64>,
     },
 }
 
@@ -83,6 +97,8 @@ pub struct FilterContext<'a> {
     pub tags: &'a [CompactString],
     pub custom_tlvs: &'a [CustomTlv],
     pub datetime: DateTime<Utc>,
+    pub user_balance_micros: Option<i64>,
+    pub user_submit_sm_count: Option<u64>,
 }
 
 impl<'a> FilterContext<'a> {
@@ -99,7 +115,16 @@ impl<'a> FilterContext<'a> {
             tags: mt.tags.as_slice(),
             custom_tlvs: mt.custom_tlvs.as_slice(),
             datetime: mt.datetime,
+            user_balance_micros: None,
+            user_submit_sm_count: None,
         }
+    }
+
+    #[inline]
+    pub fn with_quotas(mut self, quotas: &MtQuotas) -> Self {
+        self.user_balance_micros = quotas.balance.map(|m| m.micros());
+        self.user_submit_sm_count = quotas.submit_sm_count;
+        self
     }
 
     #[inline]
@@ -115,6 +140,8 @@ impl<'a> FilterContext<'a> {
             tags: mo.tags.as_slice(),
             custom_tlvs: mo.custom_tlvs.as_slice(),
             datetime: mo.datetime,
+            user_balance_micros: None,
+            user_submit_sm_count: None,
         }
     }
 }
@@ -210,6 +237,10 @@ pub(crate) enum CompiledFilter {
         tag: u16,
         value: Option<Vec<u8>>,
     },
+    QuotaThreshold {
+        submit_sm_count_lte: Option<u64>,
+        balance_micros_lte: Option<i64>,
+    },
 }
 
 impl CompiledFilter {
@@ -251,6 +282,18 @@ impl CompiledFilter {
                     None => None,
                 };
                 Self::Tlv { tag: *tag, value }
+            }
+            FilterDef::QuotaThreshold {
+                submit_sm_count_lte,
+                balance_micros_lte,
+            } => {
+                if submit_sm_count_lte.is_none() && balance_micros_lte.is_none() {
+                    return Err(RouterError::EmptyQuotaThreshold);
+                }
+                Self::QuotaThreshold {
+                    submit_sm_count_lte: *submit_sm_count_lte,
+                    balance_micros_lte: *balance_micros_lte,
+                }
             }
         })
     }
@@ -294,8 +337,28 @@ impl CompiledFilter {
                         None => true,
                     }
             }),
+            Self::QuotaThreshold {
+                submit_sm_count_lte,
+                balance_micros_lte,
+            } => matches_quota_threshold(*submit_sm_count_lte, *balance_micros_lte, ctx),
         }
     }
+}
+
+#[inline]
+fn matches_quota_threshold(
+    submit_sm_count_lte: Option<u64>,
+    balance_micros_lte: Option<i64>,
+    ctx: &FilterContext<'_>,
+) -> bool {
+    if submit_sm_count_lte.is_none() && balance_micros_lte.is_none() {
+        return false;
+    }
+    let sms_ok = submit_sm_count_lte
+        .is_none_or(|limit| ctx.user_submit_sm_count.is_some_and(|c| c <= limit));
+    let bal_ok =
+        balance_micros_lte.is_none_or(|limit| ctx.user_balance_micros.is_some_and(|b| b <= limit));
+    sms_ok && bal_ok
 }
 
 /// Naive reference evaluator for a single `FilterDef` against a `FilterContext`.
@@ -356,6 +419,10 @@ pub fn eval_filter(filter: &FilterDef, ctx: &FilterContext<'_>) -> bool {
                     }
             })
         }
+        FilterDef::QuotaThreshold {
+            submit_sm_count_lte,
+            balance_micros_lte,
+        } => matches_quota_threshold(*submit_sm_count_lte, *balance_micros_lte, ctx),
     }
 }
 

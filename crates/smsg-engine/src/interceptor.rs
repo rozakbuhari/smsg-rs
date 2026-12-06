@@ -7,7 +7,9 @@ use chrono::Utc;
 use compact_str::CompactString;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use smsg_core::{CustomTlv, GatewayError, PduParamLocks, RoutableMo, RoutableMt, smpp_status};
+use smsg_core::{
+    CustomTlv, GatewayError, MtQuotas, PduParamLocks, RoutableMo, RoutableMt, smpp_status,
+};
 use smsg_router::InterceptorRule;
 use std::time::Duration;
 use tracing::warn;
@@ -20,6 +22,25 @@ pub enum InterceptorMode {
     Send,
     RateCheck,
     Mo,
+}
+
+/// Live user quota snapshot included in MT webhook interceptor payloads (`Send` and `RateCheck`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterceptorUserQuotas {
+    #[serde(default)]
+    pub balance_micros: Option<i64>,
+    #[serde(default)]
+    pub submit_sm_count: Option<u64>,
+}
+
+impl InterceptorUserQuotas {
+    #[inline]
+    pub fn from_mt_quotas(quotas: &MtQuotas) -> Self {
+        Self {
+            balance_micros: quotas.balance.map(|m| m.micros()),
+            submit_sm_count: quotas.submit_sm_count,
+        }
+    }
 }
 
 /// JSON request payload POSTed to a matched [`InterceptorRule::url`].
@@ -55,10 +76,23 @@ pub struct InterceptorPayload {
     pub dest_addr_npi: u8,
     pub tags: Vec<CompactString>,
     pub custom_tlvs: Vec<CustomTlv>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_quotas: Option<InterceptorUserQuotas>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts_count: Option<usize>,
 }
 
 impl InterceptorPayload {
     pub fn from_mt(mode: InterceptorMode, mt: &RoutableMt) -> Self {
+        Self::from_mt_with_quotas(mode, mt, None, None)
+    }
+
+    pub fn from_mt_with_quotas(
+        mode: InterceptorMode,
+        mt: &RoutableMt,
+        user_quotas: Option<InterceptorUserQuotas>,
+        parts_count: Option<usize>,
+    ) -> Self {
         Self {
             mode,
             uid: Some(CompactString::new(mt.uid.as_str())),
@@ -84,6 +118,8 @@ impl InterceptorPayload {
             dest_addr_npi: mt.dest_addr_npi,
             tags: mt.tags.iter().cloned().collect(),
             custom_tlvs: mt.custom_tlvs.iter().cloned().collect(),
+            user_quotas,
+            parts_count,
         }
     }
 
@@ -113,6 +149,8 @@ impl InterceptorPayload {
             dest_addr_npi: mo.dest_addr_npi,
             tags: mo.tags.iter().cloned().collect(),
             custom_tlvs: mo.custom_tlvs.iter().cloned().collect(),
+            user_quotas: None,
+            parts_count: None,
         }
     }
 }
@@ -292,7 +330,23 @@ impl InterceptorClient {
         routable: &mut RoutableMt,
         traceparent: Option<&str>,
     ) -> Result<InterceptOutcome, GatewayError> {
-        let payload = InterceptorPayload::from_mt(mode, routable);
+        self.intercept_mt_with_context(rule, mode, routable, None, None, traceparent)
+            .await
+    }
+
+    /// Executes an MT webhook interceptor rule against `routable`, attaching live user quotas,
+    /// initial segment `parts_count`, and an optional W3C `traceparent` header.
+    pub async fn intercept_mt_with_context(
+        &self,
+        rule: &InterceptorRule,
+        mode: InterceptorMode,
+        routable: &mut RoutableMt,
+        user_quotas: Option<InterceptorUserQuotas>,
+        parts_count: Option<usize>,
+        traceparent: Option<&str>,
+    ) -> Result<InterceptOutcome, GatewayError> {
+        let payload =
+            InterceptorPayload::from_mt_with_quotas(mode, routable, user_quotas, parts_count);
         let Some(resp) = self.invoke(rule, &payload, traceparent).await? else {
             return Ok(InterceptOutcome::Continue {
                 mutated_body_or_coding: false,
@@ -441,4 +495,90 @@ fn evaluate_action(
     Ok(InterceptOutcome::Continue {
         mutated_body_or_coding,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smallvec::SmallVec;
+    use smsg_core::{Cid, Gid, Money, Uid};
+
+    fn sample_mt() -> RoutableMt {
+        RoutableMt {
+            uid: Uid::new_unchecked("u1"),
+            gid: Gid::new_unchecked("g1"),
+            username: CompactString::const_new("alice"),
+            source_addr: CompactString::const_new("ACME"),
+            destination_addr: CompactString::const_new("628123456789"),
+            short_message: Bytes::from_static(b"hello"),
+            data_coding: 0,
+            esm_class: 0,
+            priority_flag: 0,
+            registered_delivery: 0,
+            validity_period: None,
+            schedule_delivery_time: None,
+            protocol_id: 0,
+            replace_if_present_flag: 0,
+            sm_default_msg_id: 0,
+            service_type: CompactString::default(),
+            source_addr_ton: 5,
+            source_addr_npi: 0,
+            dest_addr_ton: 1,
+            dest_addr_npi: 1,
+            tags: SmallVec::new(),
+            custom_tlvs: SmallVec::new(),
+            locks: PduParamLocks::empty(),
+            datetime: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn mt_payload_includes_quotas_and_parts_and_stays_backwards_compatible() {
+        let mt = sample_mt();
+        let quotas = MtQuotas {
+            balance: Some(Money::from_micros(2_500_000)),
+            submit_sm_count: Some(42),
+            ..Default::default()
+        };
+        let payload = InterceptorPayload::from_mt_with_quotas(
+            InterceptorMode::Send,
+            &mt,
+            Some(InterceptorUserQuotas::from_mt_quotas(&quotas)),
+            Some(3),
+        );
+        let val = serde_json::to_value(&payload).unwrap();
+        assert_eq!(val["user_quotas"]["balance_micros"], 2_500_000);
+        assert_eq!(val["user_quotas"]["submit_sm_count"], 42);
+        assert_eq!(val["parts_count"], 3);
+
+        // Legacy JSON without user_quotas / parts_count deserializes cleanly.
+        let mut legacy_val = val.clone();
+        legacy_val.as_object_mut().unwrap().remove("user_quotas");
+        legacy_val.as_object_mut().unwrap().remove("parts_count");
+        let decoded: InterceptorPayload = serde_json::from_value(legacy_val).unwrap();
+        assert_eq!(decoded.user_quotas, None);
+        assert_eq!(decoded.parts_count, None);
+
+        // MO payloads omit user_quotas and parts_count.
+        let mo = RoutableMo {
+            cid: Cid::new_unchecked("smpp_01"),
+            source_addr: CompactString::const_new("628123456789"),
+            destination_addr: CompactString::const_new("9988"),
+            short_message: Bytes::from_static(b"STOP"),
+            data_coding: 0,
+            esm_class: 0,
+            priority_flag: 0,
+            validity_period: None,
+            source_addr_ton: 1,
+            source_addr_npi: 1,
+            dest_addr_ton: 2,
+            dest_addr_npi: 1,
+            tags: SmallVec::new(),
+            custom_tlvs: SmallVec::new(),
+            datetime: Utc::now(),
+        };
+        let mo_val = serde_json::to_value(InterceptorPayload::from_mo(&mo)).unwrap();
+        assert!(mo_val.get("user_quotas").is_none());
+        assert!(mo_val.get("parts_count").is_none());
+    }
 }
