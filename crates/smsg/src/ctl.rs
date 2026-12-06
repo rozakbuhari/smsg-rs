@@ -6,7 +6,9 @@ use serde_json::Value;
 use smsg_core::{
     Group, HttpConnector, MoConnectorRef, Money, MtCredential, MtQuotas, SmppClientConfig, User,
 };
-use smsg_router::{FilterDef, MoRoute, MoRouteKind, MtRoute, MtRouteKind};
+use smsg_router::{
+    FilterDef, MoRoute, MoRouteKind, MtRoute, MtRouteKind, WeightedTarget, weight_share_percent,
+};
 use smsg_store::QuotaOp;
 use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
@@ -394,6 +396,15 @@ struct RouteTestRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct RouteTestWeightDto {
+    connector: String,
+    weight: u32,
+    configured_percent: f64,
+    available: bool,
+    effective_percent: f64,
+}
+
+#[derive(Debug, Deserialize)]
 struct RouteTestResponse {
     direction: String,
     matched: bool,
@@ -405,6 +416,8 @@ struct RouteTestResponse {
     connector: Option<String>,
     #[serde(default)]
     connectors: Vec<String>,
+    #[serde(default)]
+    weights: Vec<RouteTestWeightDto>,
     #[serde(default)]
     rate_micros: Option<i64>,
     #[serde(default)]
@@ -1060,6 +1073,10 @@ async fn execute_routes(client: &AdminClient, cmd: &RoutesCommand, json: bool) -
                         "Failover",
                         cs.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "),
                     ),
+                    MtRouteKind::Weighted(targets) => (
+                        "Weighted",
+                        format_weighted_targets(targets, |c| c.to_string()),
+                    ),
                 };
                 table.add_row([
                     r.order.to_string(),
@@ -1096,6 +1113,10 @@ async fn execute_routes(client: &AdminClient, cmd: &RoutesCommand, json: bool) -
                             .map(format_mo_connector)
                             .collect::<Vec<_>>()
                             .join(", "),
+                    ),
+                    MoRouteKind::Weighted(targets) => (
+                        "Weighted",
+                        format_weighted_targets(targets, format_mo_connector),
                     ),
                 };
                 table.add_row([
@@ -1641,6 +1662,25 @@ fn format_user_detail(u: &User) -> String {
     table.render()
 }
 
+fn format_weighted_targets<T>(
+    targets: &[WeightedTarget<T>],
+    format_connector: impl Fn(&T) -> String,
+) -> String {
+    let total: u64 = targets.iter().map(|t| u64::from(t.weight)).sum();
+    targets
+        .iter()
+        .map(|t| {
+            let pct = weight_share_percent(t.weight, total);
+            format!(
+                "{}:{} ({pct:.1}%)",
+                format_connector(&t.connector),
+                t.weight
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn format_route_test(resp: &RouteTestResponse) -> String {
     let mut table = AsciiTable::new(["FIELD", "VALUE"]);
     table.add_row(["direction", resp.direction.as_str()]);
@@ -1657,6 +1697,21 @@ fn format_route_test(resp: &RouteTestResponse) -> String {
         }
         if !resp.connectors.is_empty() {
             table.add_row(["connectors", &resp.connectors.join(", ")]);
+        }
+        if !resp.weights.is_empty() {
+            let formatted = resp
+                .weights
+                .iter()
+                .map(|w| {
+                    let state = if w.available { "up" } else { "down" };
+                    format!(
+                        "{}: w={} ({:.1}% cfg, {:.1}% live, {state})",
+                        w.connector, w.weight, w.configured_percent, w.effective_percent
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            table.add_row(["weights", &formatted]);
         }
         if let Some(rate) = resp.rate {
             let micros = resp
@@ -2885,5 +2940,47 @@ exit
         let arr: Vec<Value> = serde_json::from_str(&json_out).expect("valid json array");
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["event"], "user.ban");
+    }
+
+    #[test]
+    fn weighted_route_table_and_test_formatting() {
+        let targets = vec![
+            WeightedTarget::new(smsg_core::Cid::new("carrier_a").unwrap(), 2),
+            WeightedTarget::new(smsg_core::Cid::new("carrier_b").unwrap(), 1),
+        ];
+        let rendered = format_weighted_targets(&targets, |c| c.to_string());
+        assert_eq!(rendered, "carrier_a:2 (66.7%), carrier_b:1 (33.3%)");
+
+        let resp = RouteTestResponse {
+            direction: "mt".to_owned(),
+            matched: true,
+            order: Some(20),
+            kind: Some("Weighted".to_owned()),
+            connector: Some("carrier_a".to_owned()),
+            connectors: vec!["carrier_a".to_owned(), "carrier_b".to_owned()],
+            weights: vec![
+                RouteTestWeightDto {
+                    connector: "carrier_a".to_owned(),
+                    weight: 70,
+                    configured_percent: 70.0,
+                    available: true,
+                    effective_percent: 100.0,
+                },
+                RouteTestWeightDto {
+                    connector: "carrier_b".to_owned(),
+                    weight: 30,
+                    configured_percent: 30.0,
+                    available: false,
+                    effective_percent: 0.0,
+                },
+            ],
+            rate_micros: Some(10_000),
+            rate: Some(0.01),
+            filters: vec![],
+        };
+        let out = format_route_test(&resp);
+        assert!(out.contains("Weighted"));
+        assert!(out.contains("carrier_a: w=70 (70.0% cfg, 100.0% live, up)"));
+        assert!(out.contains("carrier_b: w=30 (30.0% cfg, 0.0% live, down)"));
     }
 }

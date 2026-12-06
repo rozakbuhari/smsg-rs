@@ -17,6 +17,12 @@ pub enum RouterError {
     #[error("route connector list cannot be empty")]
     EmptyConnectorList,
 
+    #[error("invalid route weights: {reason}")]
+    InvalidWeights { reason: &'static str },
+
+    #[error("duplicate connector '{connector}' in weighted route")]
+    DuplicateConnector { connector: String },
+
     #[error("invalid regex pattern '{pattern}': {source}")]
     InvalidRegex {
         pattern: String,

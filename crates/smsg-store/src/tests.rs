@@ -548,6 +548,24 @@ async fn config_store_crud_and_cascade_group_delete() {
     .unwrap();
     assert_eq!(cfg.list_mt_routes().await.unwrap().len(), 1);
 
+    let weighted_payload = r#"{"order":20,"filters":[],"kind":{"Weighted":[{"connector":"smpp_01","weight":70},{"connector":"smpp_02","weight":30}]},"rate":10000}"#;
+    cfg.upsert_mt_route(&MtRouteRecord {
+        order: 20,
+        kind: CompactString::new("mt_route"),
+        payload_json: weighted_payload.into(),
+    })
+    .await
+    .unwrap();
+    let mt_routes = cfg.list_mt_routes().await.unwrap();
+    assert_eq!(mt_routes.len(), 2);
+    assert!(
+        mt_routes
+            .iter()
+            .any(|r| r.order == 20 && r.payload_json == weighted_payload)
+    );
+    assert!(cfg.delete_mt_route(20).await.unwrap());
+    assert_eq!(cfg.list_mt_routes().await.unwrap().len(), 1);
+
     cfg.upsert_mo_route(&MoRouteRecord {
         order: 10,
         kind: CompactString::new("StaticMORoute"),

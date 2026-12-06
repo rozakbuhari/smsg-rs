@@ -4,7 +4,10 @@ use compact_str::CompactString;
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use smallvec::SmallVec;
 use smsg_core::{Cid, Gid, Money, PduParamLocks, RoutableMt, Uid};
-use smsg_router::{CompiledTable, FilterContext, FilterDef, MtRoute, MtRouteKind};
+use smsg_router::{
+    CompiledTable, FilterContext, FilterDef, MtRoute, MtRouteKind, WeightedTarget,
+    select_mt_connector,
+};
 
 fn build_10k_telecom_routes() -> Vec<MtRoute> {
     let mut routes = Vec::with_capacity(10_000);
@@ -173,6 +176,21 @@ fn bench_router_10k(c: &mut Criterion) {
     });
     group.bench_function("resolve_default_fallback", |b| {
         b.iter(|| black_box(table.resolve(black_box(&ctx_default))))
+    });
+
+    let weighted_route = MtRoute {
+        order: 500,
+        filters: vec![],
+        kind: MtRouteKind::Weighted(vec![
+            WeightedTarget::new(Cid::new_unchecked("smpp_00"), 50),
+            WeightedTarget::new(Cid::new_unchecked("smpp_01"), 25),
+            WeightedTarget::new(Cid::new_unchecked("smpp_02"), 15),
+            WeightedTarget::new(Cid::new_unchecked("smpp_03"), 10),
+        ]),
+        rate: Money::from_micros(10_000),
+    };
+    group.bench_function("select_weighted_4_connectors", |b| {
+        b.iter(|| black_box(select_mt_connector(black_box(&weighted_route), |_| true)))
     });
     group.finish();
 }

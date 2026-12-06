@@ -14,7 +14,7 @@ use smsg_core::{
 use smsg_engine::{AuditEvent, GatewayEngine};
 use smsg_router::{
     FilterContext, FilterDef, InterceptorRule, MoRoute, MoRouteKind, MtRoute, MtRouteKind,
-    select_mo_connector, select_mt_connector,
+    WeightedTarget, select_mo_connector, select_mt_connector, weight_share_percent,
 };
 use smsg_store::{
     ConfigStore, FilterRecord, InterceptorDirection, InterceptorRecord, Ledger, MessageLog,
@@ -1842,6 +1842,15 @@ struct RouteTestInput {
 }
 
 #[derive(Serialize)]
+struct RouteTestWeightEntry {
+    connector: String,
+    weight: u32,
+    configured_percent: f64,
+    available: bool,
+    effective_percent: f64,
+}
+
+#[derive(Serialize)]
 struct RouteTestResponse {
     direction: &'static str,
     matched: bool,
@@ -1849,9 +1858,45 @@ struct RouteTestResponse {
     kind: Option<&'static str>,
     connector: Option<String>,
     connectors: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    weights: Vec<RouteTestWeightEntry>,
     rate_micros: i64,
     rate: f64,
     filters: Vec<String>,
+}
+
+fn build_weight_summary<T>(
+    targets: &[WeightedTarget<T>],
+    format_connector: impl Fn(&T) -> String,
+    is_available: impl Fn(&T) -> bool,
+) -> Vec<RouteTestWeightEntry> {
+    let configured_total: u64 = targets.iter().map(|t| u64::from(t.weight)).sum();
+    let availability: Vec<bool> = targets.iter().map(|t| is_available(&t.connector)).collect();
+    let effective_total: u64 = targets
+        .iter()
+        .zip(availability.iter())
+        .filter_map(|(t, &avail)| (avail && t.weight > 0).then_some(u64::from(t.weight)))
+        .sum();
+
+    targets
+        .iter()
+        .zip(availability)
+        .map(|(t, available)| {
+            let configured_percent = weight_share_percent(t.weight, configured_total);
+            let effective_percent = if available && t.weight > 0 {
+                weight_share_percent(t.weight, effective_total)
+            } else {
+                0.0
+            };
+            RouteTestWeightEntry {
+                connector: format_connector(&t.connector),
+                weight: t.weight,
+                configured_percent,
+                available,
+                effective_percent,
+            }
+        })
+        .collect()
 }
 
 fn format_mo_connector_ref(r: &MoConnectorRef) -> String {
@@ -1983,19 +2028,35 @@ async fn test_route(
 
     if direction == "mt" {
         if let Some(route) = snapshot.mt_routes.resolve(&ctx) {
-            let (kind, connectors) = match &route.kind {
-                MtRouteKind::Default(c) => ("Default", vec![c.to_string()]),
-                MtRouteKind::Static(c) => ("Static", vec![c.to_string()]),
+            let (kind, connectors, weights) = match &route.kind {
+                MtRouteKind::Default(c) => ("Default", vec![c.to_string()], Vec::new()),
+                MtRouteKind::Static(c) => ("Static", vec![c.to_string()], Vec::new()),
                 MtRouteKind::RandomRoundrobin(cs) => (
                     "RandomRoundrobin",
                     cs.iter().map(ToString::to_string).collect(),
+                    Vec::new(),
                 ),
-                MtRouteKind::Failover(cs) => {
-                    ("Failover", cs.iter().map(ToString::to_string).collect())
-                }
+                MtRouteKind::Failover(cs) => (
+                    "Failover",
+                    cs.iter().map(ToString::to_string).collect(),
+                    Vec::new(),
+                ),
+                MtRouteKind::Weighted(targets) => (
+                    "Weighted",
+                    targets.iter().map(|t| t.connector.to_string()).collect(),
+                    build_weight_summary(targets, ToString::to_string, |c| {
+                        state.engine.connectors.is_bound(c)
+                    }),
+                ),
             };
             let selected = select_mt_connector(route, |c| state.engine.connectors.is_bound(c))
                 .map(|c| c.to_string())
+                .or_else(|| {
+                    weights
+                        .iter()
+                        .find(|w| w.weight > 0)
+                        .map(|w| w.connector.clone())
+                })
                 .or_else(|| connectors.first().cloned());
             let filters = route.filters.iter().map(format_filter_def).collect();
             return ok_json(RouteTestResponse {
@@ -2005,24 +2066,14 @@ async fn test_route(
                 kind: Some(kind),
                 connector: selected,
                 connectors,
+                weights,
                 rate_micros: route.rate.micros(),
                 rate: route.rate.to_f64(),
                 filters,
             });
         }
     } else if let Some(route) = snapshot.mo_routes.resolve(&ctx) {
-        let (kind, connectors) = match &route.kind {
-            MoRouteKind::Default(c) => ("Default", vec![format_mo_connector_ref(c)]),
-            MoRouteKind::Static(c) => ("Static", vec![format_mo_connector_ref(c)]),
-            MoRouteKind::RandomRoundrobin(cs) => (
-                "RandomRoundrobin",
-                cs.iter().map(format_mo_connector_ref).collect(),
-            ),
-            MoRouteKind::Failover(cs) => {
-                ("Failover", cs.iter().map(format_mo_connector_ref).collect())
-            }
-        };
-        let selected = select_mo_connector(route, |c| match c {
+        let mo_available = |c: &MoConnectorRef| match c {
             MoConnectorRef::Http(cid) => snapshot.http_connectors.contains_key(cid),
             MoConnectorRef::Smpps(sys_id) => {
                 state
@@ -2031,9 +2082,38 @@ async fn test_route(
                     .active_bind_count(sys_id.as_str())
                     > 0
             }
-        })
-        .map(|c| format_mo_connector_ref(&c))
-        .or_else(|| connectors.first().cloned());
+        };
+        let (kind, connectors, weights) = match &route.kind {
+            MoRouteKind::Default(c) => ("Default", vec![format_mo_connector_ref(c)], Vec::new()),
+            MoRouteKind::Static(c) => ("Static", vec![format_mo_connector_ref(c)], Vec::new()),
+            MoRouteKind::RandomRoundrobin(cs) => (
+                "RandomRoundrobin",
+                cs.iter().map(format_mo_connector_ref).collect(),
+                Vec::new(),
+            ),
+            MoRouteKind::Failover(cs) => (
+                "Failover",
+                cs.iter().map(format_mo_connector_ref).collect(),
+                Vec::new(),
+            ),
+            MoRouteKind::Weighted(targets) => (
+                "Weighted",
+                targets
+                    .iter()
+                    .map(|t| format_mo_connector_ref(&t.connector))
+                    .collect(),
+                build_weight_summary(targets, format_mo_connector_ref, mo_available),
+            ),
+        };
+        let selected = select_mo_connector(route, mo_available)
+            .map(|c| format_mo_connector_ref(&c))
+            .or_else(|| {
+                weights
+                    .iter()
+                    .find(|w| w.weight > 0)
+                    .map(|w| w.connector.clone())
+            })
+            .or_else(|| connectors.first().cloned());
         let filters = route.filters.iter().map(format_filter_def).collect();
         return ok_json(RouteTestResponse {
             direction: "mo",
@@ -2042,6 +2122,7 @@ async fn test_route(
             kind: Some(kind),
             connector: selected,
             connectors,
+            weights,
             rate_micros: 0,
             rate: 0.0,
             filters,
@@ -2055,6 +2136,7 @@ async fn test_route(
         kind: None,
         connector: None,
         connectors: Vec::new(),
+        weights: Vec::new(),
         rate_micros: 0,
         rate: 0.0,
         filters: Vec::new(),

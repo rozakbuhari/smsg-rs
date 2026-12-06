@@ -100,3 +100,12 @@ log_privacy = true
 # kind = "default"
 # cid = "carrier_a"
 # rate = 0.01
+#
+# [[bootstrap.mt_routes]]
+# order = 20
+# kind = "weighted"
+# rate = 0.01
+# targets = [
+#   { cid = "carrier_a", weight = 70 },
+#   { cid = "carrier_b", weight = 30 },
+# ]

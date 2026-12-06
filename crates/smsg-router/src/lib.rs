@@ -10,7 +10,10 @@ pub use compile::{
     select_mt_connector,
 };
 pub use filters::{FilterContext, FilterDef, RouterError, eval_filter, eval_filters};
-pub use routes::{InterceptorRule, MoRoute, MoRouteKind, MtRoute, MtRouteKind, RouteEntry};
+pub use routes::{
+    InterceptorRule, MoRoute, MoRouteKind, MtRoute, MtRouteKind, RouteEntry, WeightedTarget,
+    weight_share_percent,
+};
 pub use snapshot::{GatewaySnapshot, SnapshotStore};
 
 #[cfg(test)]
@@ -415,6 +418,203 @@ mod tests {
         }
         assert!(seen.contains(&c1) && seen.contains(&c2));
         assert_eq!(select_mt_connector(&rr, |c| *c == c1), Some(c1));
+    }
+
+    #[test]
+    fn weighted_route_validation_and_serde() {
+        let c1 = Cid::new("smpp_01").unwrap();
+        let c2 = Cid::new("smpp_02").unwrap();
+
+        // Empty list rejected
+        let empty = MtRoute {
+            order: 10,
+            filters: vec![],
+            kind: MtRouteKind::Weighted(vec![]),
+            rate: Money::ZERO,
+        };
+        assert!(matches!(
+            empty.validate(),
+            Err(RouterError::EmptyConnectorList)
+        ));
+
+        // All-zero weights rejected
+        let all_zero = MtRoute {
+            order: 10,
+            filters: vec![],
+            kind: MtRouteKind::Weighted(vec![
+                WeightedTarget::new(c1.clone(), 0),
+                WeightedTarget::new(c2.clone(), 0),
+            ]),
+            rate: Money::ZERO,
+        };
+        assert!(matches!(
+            all_zero.validate(),
+            Err(RouterError::InvalidWeights { .. })
+        ));
+
+        // Duplicate connector rejected
+        let dup = MtRoute {
+            order: 10,
+            filters: vec![],
+            kind: MtRouteKind::Weighted(vec![
+                WeightedTarget::new(c1.clone(), 50),
+                WeightedTarget::new(c1.clone(), 50),
+            ]),
+            rate: Money::ZERO,
+        };
+        assert!(matches!(
+            dup.validate(),
+            Err(RouterError::DuplicateConnector { .. })
+        ));
+
+        // Order 0 rejected for Weighted
+        let bad_order = MtRoute {
+            order: 0,
+            filters: vec![],
+            kind: MtRouteKind::Weighted(vec![WeightedTarget::new(c1.clone(), 100)]),
+            rate: Money::ZERO,
+        };
+        assert!(matches!(
+            bad_order.validate(),
+            Err(RouterError::InvalidOrder { order: 0, .. })
+        ));
+
+        // Drained target (weight == 0) allowed when total weight > 0
+        let valid_mt = MtRoute {
+            order: 10,
+            filters: vec![],
+            kind: MtRouteKind::Weighted(vec![
+                WeightedTarget::new(c1.clone(), 70),
+                WeightedTarget::new(c2.clone(), 0),
+            ]),
+            rate: Money::from_micros(10_000),
+        };
+        assert!(valid_mt.validate().is_ok());
+
+        // MO Weighted accepts mixed Http + Smpps and rejects duplicates
+        let valid_mo = MoRoute {
+            order: 15,
+            filters: vec![],
+            kind: MoRouteKind::Weighted(vec![
+                WeightedTarget::new(MoConnectorRef::Http(c1.clone()), 90),
+                WeightedTarget::new(MoConnectorRef::Smpps("esme1".into()), 10),
+            ]),
+        };
+        assert!(valid_mo.validate().is_ok());
+
+        let dup_mo = MoRoute {
+            order: 15,
+            filters: vec![],
+            kind: MoRouteKind::Weighted(vec![
+                WeightedTarget::new(MoConnectorRef::Http(c1.clone()), 50),
+                WeightedTarget::new(MoConnectorRef::Http(c1), 50),
+            ]),
+        };
+        assert!(matches!(
+            dup_mo.validate(),
+            Err(RouterError::DuplicateConnector { .. })
+        ));
+
+        // Serde round-trip and `cid` alias deserialization
+        let json = serde_json::to_string(&valid_mt).unwrap();
+        let decoded: MtRoute = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, valid_mt);
+
+        let alias_json = r#"{
+            "order": 20,
+            "filters": [],
+            "kind": { "Weighted": [{ "cid": "smpp_01", "weight": 3 }, { "cid": "smpp_02", "weight": 1 }] },
+            "rate": 5000
+        }"#;
+        let alias_decoded: MtRoute = serde_json::from_str(alias_json).unwrap();
+        assert!(alias_decoded.validate().is_ok());
+        assert_eq!(weight_share_percent(3, 4), 75.0);
+        assert_eq!(weight_share_percent(1, 0), 0.0);
+    }
+
+    #[test]
+    fn weighted_connector_selection_distribution_and_health_renormalization() {
+        let c1 = Cid::new("smpp_01").unwrap();
+        let c2 = Cid::new("smpp_02").unwrap();
+        let c3 = Cid::new("smpp_03").unwrap();
+        let c4 = Cid::new("smpp_04").unwrap();
+
+        // 70 / 20 / 10 / 0 (c4 drained)
+        let route = MtRoute {
+            order: 20,
+            filters: vec![],
+            kind: MtRouteKind::Weighted(vec![
+                WeightedTarget::new(c1.clone(), 70),
+                WeightedTarget::new(c2.clone(), 20),
+                WeightedTarget::new(c3.clone(), 10),
+                WeightedTarget::new(c4.clone(), 0),
+            ]),
+            rate: Money::ZERO,
+        };
+
+        // 1. All bound: distribution matches 70/20/10 and c4 (weight 0) is never picked.
+        let mut counts = std::collections::HashMap::<Cid, usize>::new();
+        let draws = 10_000usize;
+        for _ in 0..draws {
+            let picked = select_mt_connector(&route, |_| true).unwrap();
+            *counts.entry(picked).or_default() += 1;
+        }
+        assert_eq!(counts.get(&c4).copied().unwrap_or(0), 0);
+        let p1 = counts.get(&c1).copied().unwrap_or(0) as f64 / draws as f64;
+        let p2 = counts.get(&c2).copied().unwrap_or(0) as f64 / draws as f64;
+        let p3 = counts.get(&c3).copied().unwrap_or(0) as f64 / draws as f64;
+        assert!((p1 - 0.70).abs() < 0.04, "expected ~0.70, got {p1}");
+        assert!((p2 - 0.20).abs() < 0.04, "expected ~0.20, got {p2}");
+        assert!((p3 - 0.10).abs() < 0.04, "expected ~0.10, got {p3}");
+
+        // 2. c1 goes down: c2 (20) and c3 (10) dynamically re-normalize to 66.7% / 33.3%.
+        let mut renorm = std::collections::HashMap::<Cid, usize>::new();
+        for _ in 0..draws {
+            let picked = select_mt_connector(&route, |c| *c != c1).unwrap();
+            *renorm.entry(picked).or_default() += 1;
+        }
+        assert_eq!(renorm.get(&c1).copied().unwrap_or(0), 0);
+        assert_eq!(renorm.get(&c4).copied().unwrap_or(0), 0);
+        let r2 = renorm.get(&c2).copied().unwrap_or(0) as f64 / draws as f64;
+        let r3 = renorm.get(&c3).copied().unwrap_or(0) as f64 / draws as f64;
+        assert!((r2 - (2.0 / 3.0)).abs() < 0.04, "expected ~0.667, got {r2}");
+        assert!((r3 - (1.0 / 3.0)).abs() < 0.04, "expected ~0.333, got {r3}");
+
+        // 3. Only zero-weight c4 bound -> None
+        assert_eq!(select_mt_connector(&route, |c| *c == c4), None);
+
+        // 4. All unbound -> None
+        assert_eq!(select_mt_connector(&route, |_| false), None);
+
+        // 5. Large u32::MAX weights never overflow u64 sum
+        let huge = MtRoute {
+            order: 30,
+            filters: vec![],
+            kind: MtRouteKind::Weighted(vec![
+                WeightedTarget::new(c1.clone(), u32::MAX),
+                WeightedTarget::new(c2.clone(), u32::MAX),
+            ]),
+            rate: Money::ZERO,
+        };
+        assert!(huge.validate().is_ok());
+        assert!(select_mt_connector(&huge, |_| true).is_some());
+
+        // 6. MO weighted selection works identically
+        let mo_http = MoConnectorRef::Http(c1);
+        let mo_smpps = MoConnectorRef::Smpps("esme1".into());
+        let mo_route = MoRoute {
+            order: 10,
+            filters: vec![],
+            kind: MoRouteKind::Weighted(vec![
+                WeightedTarget::new(mo_http.clone(), 80),
+                WeightedTarget::new(mo_smpps.clone(), 20),
+            ]),
+        };
+        assert_eq!(
+            select_mo_connector(&mo_route, |r| *r == mo_smpps),
+            Some(mo_smpps)
+        );
+        assert_eq!(select_mo_connector(&mo_route, |_| false), None);
     }
 
     #[test]

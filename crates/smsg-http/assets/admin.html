@@ -1048,6 +1048,7 @@
     }
 
     const connectorsList = Array.isArray(res.connectors) ? res.connectors : [];
+    const weightsList = Array.isArray(res.weights) ? res.weights : [];
     const filtersList = Array.isArray(res.filters) ? res.filters : [];
 
     const grid = el("div", { className: "result-grid" },
@@ -1071,9 +1072,21 @@
     box.appendChild(grid);
 
     const connChips = el("div", { className: "chip-list" });
-    for (const c of connectorsList) connChips.appendChild(el("span", { className: "chip", text: c }));
+    if (weightsList.length > 0) {
+      for (const w of weightsList) {
+        const cfgPct = Number(w.configured_percent || 0).toFixed(1);
+        const effPct = Number(w.effective_percent || 0).toFixed(1);
+        const stateLabel = w.available ? "up" : "down";
+        connChips.appendChild(el("span", {
+          className: "chip",
+          text: `${w.connector} — w=${w.weight} (${cfgPct}% cfg, ${effPct}% live, ${stateLabel})`,
+        }));
+      }
+    } else {
+      for (const c of connectorsList) connChips.appendChild(el("span", { className: "chip", text: c }));
+    }
     box.appendChild(el("div", { style: "margin-top:12px;" },
-      el("div", { className: "muted", style: "font-size:11.5px;text-transform:uppercase;", text: "Candidate Connectors" }),
+      el("div", { className: "muted", style: "font-size:11.5px;text-transform:uppercase;", text: weightsList.length > 0 ? "Weighted Candidate Connectors" : "Candidate Connectors" }),
       connChips,
     ));
 

@@ -7,7 +7,7 @@ use smsg_core::{
     PasswordHash, SmppClientConfig, Uid, User, validate_username,
 };
 use smsg_engine::{EngineConfig, GatewayEngine};
-use smsg_router::{FilterDef, MoRoute, MoRouteKind, MtRoute, MtRouteKind};
+use smsg_router::{FilterDef, MoRoute, MoRouteKind, MtRoute, MtRouteKind, WeightedTarget};
 use smsg_smpp::SmppServerConfig;
 use smsg_sms::{DlrPduMode, SplitMethod};
 use smsg_store::{ClusterStoreConfig, ConfigStore, FilterRecord, MoRouteRecord, MtRouteRecord};
@@ -481,6 +481,22 @@ fn default_post() -> HttpMethod {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootstrapMtWeightedTarget {
+    #[serde(alias = "connector")]
+    pub cid: String,
+    pub weight: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootstrapMoWeightedTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_cid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smpps_user: Option<String>,
+    pub weight: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapMtRoute {
     #[serde(default)]
     pub order: u32,
@@ -490,6 +506,8 @@ pub struct BootstrapMtRoute {
     pub cid: Option<String>,
     #[serde(default)]
     pub cids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<BootstrapMtWeightedTarget>,
     #[serde(default)]
     pub rate: f64,
     #[serde(default)]
@@ -514,6 +532,8 @@ pub struct BootstrapMoRoute {
     pub http_cids: Vec<String>,
     #[serde(default)]
     pub smpps_users: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<BootstrapMoWeightedTarget>,
     #[serde(default)]
     pub filters: Vec<FilterDef>,
 }
@@ -840,6 +860,16 @@ impl AppConfig {
                     let cids: Result<Vec<_>, _> = r.cids.iter().map(Cid::new).collect();
                     MtRouteKind::Failover(cids?)
                 }
+                "weighted" | "weighted_random" => {
+                    let targets: Result<Vec<_>, _> = r
+                        .targets
+                        .iter()
+                        .map(|t| {
+                            Ok::<_, anyhow::Error>(WeightedTarget::new(Cid::new(&t.cid)?, t.weight))
+                        })
+                        .collect();
+                    MtRouteKind::Weighted(targets?)
+                }
                 other => bail!("invalid bootstrap mt_route kind '{other}'"),
             };
             let route = MtRoute {
@@ -917,6 +947,23 @@ impl AppConfig {
                         targets.push(MoConnectorRef::Smpps(CompactString::new(user)));
                     }
                     MoRouteKind::Failover(targets)
+                }
+                "weighted" | "weighted_random" => {
+                    let mut targets = Vec::with_capacity(r.targets.len());
+                    for t in &r.targets {
+                        let connector = match (t.http_cid.as_deref(), t.smpps_user.as_deref()) {
+                            (Some(cid), None) => MoConnectorRef::Http(Cid::new(cid)?),
+                            (None, Some(user)) => MoConnectorRef::Smpps(CompactString::new(user)),
+                            (Some(_), Some(_)) => bail!(
+                                "bootstrap weighted mo_route target cannot specify both 'http_cid' and 'smpps_user'"
+                            ),
+                            (None, None) => bail!(
+                                "bootstrap weighted mo_route target requires 'http_cid' or 'smpps_user'"
+                            ),
+                        };
+                        targets.push(WeightedTarget::new(connector, t.weight));
+                    }
+                    MoRouteKind::Weighted(targets)
                 }
                 other => bail!("invalid bootstrap mo_route kind '{other}'"),
             };

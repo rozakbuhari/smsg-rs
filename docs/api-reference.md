@@ -166,7 +166,7 @@ All endpoints require `Authorization: Bearer <admin.token>` (unless `admin.insec
 | **SMPP Connectors** | `GET /admin/connectors/smpp`, `POST /admin/connectors/smpp`, `POST /admin/connectors/smpp/{cid}/start`, `POST /admin/connectors/smpp/{cid}/stop`, `DELETE /admin/connectors/smpp/{cid}` |
 | **HTTP Connectors** | `GET /admin/connectors/http`, `POST /admin/connectors/http`, `DELETE /admin/connectors/http/{cid}` |
 | **Filters** | `GET /admin/filters`, `POST /admin/filters`, `DELETE /admin/filters/{fid}` |
-| **MT & MO Routes** | `GET/POST /admin/routes/mt`, `DELETE /admin/routes/mt/{order}`, `GET/POST /admin/routes/mo`, `DELETE /admin/routes/mo/{order}` |
+| **MT & MO Routes** | `GET/POST /admin/routes/mt`, `DELETE /admin/routes/mt/{order}`, `GET/POST /admin/routes/mo`, `DELETE /admin/routes/mo/{order}`, `POST /admin/routes/test` |
 | **Interceptors** | `GET/POST /admin/interceptors/mt`, `DELETE /admin/interceptors/mt/{order}`, `GET/POST /admin/interceptors/mo`, `DELETE /admin/interceptors/mo/{order}` |
 | **Live Stats** | `GET /admin/stats` |
 
@@ -189,6 +189,18 @@ curl -s -X POST http://127.0.0.1:8991/admin/users/u1/quotas \
   -H "Authorization: Bearer $SMSG_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"AdjustBalance": 50000000}'
+
+# Create a weighted MT route (70/30 split with bound-aware dynamic re-normalization)
+curl -s -X POST http://127.0.0.1:8991/admin/routes/mt \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"order": 20, "filters": [{"DestinationAddr": "^628"}], "kind": {"Weighted": [{"connector": "carrier_a", "weight": 70}, {"connector": "carrier_b", "weight": 30}]}, "rate": 10000}'
+
+# Dry-run route test (returns configured & live effective weight shares for Weighted routes)
+curl -s -X POST http://127.0.0.1:8991/admin/routes/test \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"direction": "mt", "destination_addr": "628123456789"}'
 
 # Fetch live engine stats
 curl -s http://127.0.0.1:8991/admin/stats \

@@ -70,7 +70,7 @@ smsg migrate jasmin \
   - `DateIntervalFilter`
   - `TimeIntervalFilter`
   - `TagFilter`
-- **MT & MO Routes**: `DefaultRoute`, `StaticMTRoute`/`StaticMORoute`, `RandomRoundrobinMTRoute`/`RandomRoundrobinMORoute`, and `FailoverMTRoute`/`FailoverMORoute` with exact order, rates, and filter lists.
+- **MT & MO Routes**: `DefaultRoute`, `StaticMTRoute`/`StaticMORoute`, `RandomRoundrobinMTRoute`/`RandomRoundrobinMORoute`, `FailoverMTRoute`/`FailoverMORoute`, and `DistributedMTRoute`/`WeightedMTRoute`/`WeightedMORoute` (migrated to `Weighted` with parsed weights) with exact order, rates, and filter lists.
 
 ### Applying a Migrated JSON Snapshot to an Existing Store
 

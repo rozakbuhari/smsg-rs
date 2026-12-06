@@ -1,7 +1,8 @@
 use crate::filters::{CompiledFilter, FilterContext, FilterDef, RouterError, anchor_pattern};
-use crate::routes::{MoRoute, MoRouteKind, MtRoute, MtRouteKind, RouteEntry};
+use crate::routes::{MoRoute, MoRouteKind, MtRoute, MtRouteKind, RouteEntry, WeightedTarget};
 use compact_str::CompactString;
 use radix_trie::{Trie, TrieCommon};
+use rand::Rng;
 use rand::seq::IndexedRandom;
 use regex::RegexSet;
 use roaring::RoaringBitmap;
@@ -752,11 +753,35 @@ impl<R: RouteEntry> CompiledTable<R> {
     }
 }
 
+fn select_weighted<T: Clone>(
+    targets: &[WeightedTarget<T>],
+    is_available: impl Fn(&T) -> bool,
+) -> Option<T> {
+    let mut cumulative: SmallVec<[(&T, u64); 8]> = SmallVec::new();
+    let mut total: u64 = 0;
+    for target in targets {
+        if target.weight > 0 && is_available(&target.connector) {
+            total = total.saturating_add(u64::from(target.weight));
+            cumulative.push((&target.connector, total));
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    let mut rng = rand::rng();
+    let pick = rng.random_range(0..total);
+    cumulative
+        .iter()
+        .find(|(_, threshold)| pick < *threshold)
+        .map(|(conn, _)| (*conn).clone())
+}
+
 /// Selects a bound SMPP connector `Cid` for a matched `MtRoute`.
 ///
 /// - `Default(cid)` / `Static(cid)`: returns `Some(cid)` if bound.
 /// - `Failover(cids)`: returns the first `cid` in order where `is_bound(cid)` is true.
 /// - `RandomRoundrobin(cids)`: picks uniformly at random among bound `cids`.
+/// - `Weighted(targets)`: picks randomly proportional to `weight` among bound targets with `weight > 0`.
 pub fn select_mt_connector(route: &MtRoute, is_bound: impl Fn(&Cid) -> bool) -> Option<Cid> {
     match &route.kind {
         MtRouteKind::Default(cid) | MtRouteKind::Static(cid) => is_bound(cid).then(|| cid.clone()),
@@ -766,6 +791,7 @@ pub fn select_mt_connector(route: &MtRoute, is_bound: impl Fn(&Cid) -> bool) -> 
             let mut rng = rand::rng();
             bound.choose(&mut rng).map(|c| (*c).clone())
         }
+        MtRouteKind::Weighted(targets) => select_weighted(targets, is_bound),
     }
 }
 
@@ -783,5 +809,6 @@ pub fn select_mo_connector(
             let mut rng = rand::rng();
             avail.choose(&mut rng).map(|r| (*r).clone())
         }
+        MoRouteKind::Weighted(targets) => select_weighted(targets, is_available),
     }
 }

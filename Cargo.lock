@@ -3576,6 +3576,7 @@ dependencies = [
  "regex",
  "roaring",
  "serde",
+ "serde_json",
  "smallvec",
  "smsg-core",
  "thiserror",

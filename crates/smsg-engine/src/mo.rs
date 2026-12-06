@@ -21,7 +21,7 @@ use uuid::Uuid;
 /// Handles an inbound non-DLR `deliver_sm` or `data_sm` (MO message):
 /// 1. Extracts `RoutableMo` + SAR TLVs.
 /// 2. Runs optional MO Webhook Interceptor.
-/// 3. Resolves `MORoutingTable` (`Default`, `Static`, `RandomRoundrobin`, sequential `Failover`).
+/// 3. Resolves `MORoutingTable` (`Default`, `Static`, `RandomRoundrobin`, `Weighted`, sequential `Failover`).
 /// 4. SMPP Server targets receive raw segments; HTTP targets receive reassembled single messages
 ///    via `MoReassembler` (any-order safe) and `deliverSmThrower`.
 #[allow(clippy::too_many_arguments)]

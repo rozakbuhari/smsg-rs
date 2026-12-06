@@ -1,6 +1,7 @@
 use crate::config::{
     AppConfig, BootstrapConfig, BootstrapFilter, BootstrapGroup, BootstrapHttpConnector,
-    BootstrapMoRoute, BootstrapMtRoute, BootstrapSmppConnector, BootstrapUser,
+    BootstrapMoRoute, BootstrapMoWeightedTarget, BootstrapMtRoute, BootstrapMtWeightedTarget,
+    BootstrapSmppConnector, BootstrapUser,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{NaiveDate, NaiveTime};
@@ -13,6 +14,7 @@ use smsg_core::{
 };
 use smsg_router::{
     CompiledTable, FilterDef, InterceptorRule, MoRoute, MoRouteKind, MtRoute, MtRouteKind,
+    WeightedTarget,
 };
 use smsg_store::{
     AnyConfigStore, ConfigStore, FilterRecord, InterceptorDirection, InterceptorRecord,
@@ -276,18 +278,35 @@ impl ConfigSnapshot {
             .mt_routes
             .iter()
             .map(|r| {
-                let (kind, cid, cids) = match &r.kind {
-                    MtRouteKind::Default(c) => ("default".to_owned(), Some(c.to_string()), vec![]),
-                    MtRouteKind::Static(c) => ("static".to_owned(), Some(c.to_string()), vec![]),
+                let (kind, cid, cids, targets) = match &r.kind {
+                    MtRouteKind::Default(c) => {
+                        ("default".to_owned(), Some(c.to_string()), vec![], vec![])
+                    }
+                    MtRouteKind::Static(c) => {
+                        ("static".to_owned(), Some(c.to_string()), vec![], vec![])
+                    }
                     MtRouteKind::RandomRoundrobin(list) => (
                         "roundrobin".to_owned(),
                         None,
                         list.iter().map(ToString::to_string).collect(),
+                        vec![],
                     ),
                     MtRouteKind::Failover(list) => (
                         "failover".to_owned(),
                         None,
                         list.iter().map(ToString::to_string).collect(),
+                        vec![],
+                    ),
+                    MtRouteKind::Weighted(list) => (
+                        "weighted".to_owned(),
+                        None,
+                        vec![],
+                        list.iter()
+                            .map(|t| BootstrapMtWeightedTarget {
+                                cid: t.connector.to_string(),
+                                weight: t.weight,
+                            })
+                            .collect(),
                     ),
                 };
                 BootstrapMtRoute {
@@ -295,6 +314,7 @@ impl ConfigSnapshot {
                     kind,
                     cid,
                     cids,
+                    targets,
                     rate: r.rate.to_f64(),
                     filters: r.filters.clone(),
                 }
@@ -312,6 +332,7 @@ impl ConfigSnapshot {
                     smpps_user: None,
                     http_cids: Vec::new(),
                     smpps_users: Vec::new(),
+                    targets: Vec::new(),
                     filters: r.filters.clone(),
                 };
                 match &r.kind {
@@ -346,6 +367,27 @@ impl ConfigSnapshot {
                             match t {
                                 MoConnectorRef::Http(c) => row.http_cids.push(c.to_string()),
                                 MoConnectorRef::Smpps(u) => row.smpps_users.push(u.to_string()),
+                            }
+                        }
+                    }
+                    MoRouteKind::Weighted(list) => {
+                        row.kind = "weighted".to_owned();
+                        for t in list {
+                            match &t.connector {
+                                MoConnectorRef::Http(c) => {
+                                    row.targets.push(BootstrapMoWeightedTarget {
+                                        http_cid: Some(c.to_string()),
+                                        smpps_user: None,
+                                        weight: t.weight,
+                                    })
+                                }
+                                MoConnectorRef::Smpps(u) => {
+                                    row.targets.push(BootstrapMoWeightedTarget {
+                                        http_cid: None,
+                                        smpps_user: Some(u.to_string()),
+                                        weight: t.weight,
+                                    })
+                                }
                             }
                         }
                     }
@@ -780,6 +822,7 @@ struct PartialRoute {
     rtype: Option<String>,
     rate: Option<f64>,
     connectors: Vec<String>,
+    weights: Vec<u32>,
     filters_raw: Vec<String>,
 }
 
@@ -1309,11 +1352,26 @@ fn parse_jcli_text(text: &str) -> Result<JasminMigrationReport> {
         }
 
         if inferred_mo {
-            let route = build_mo_route(order, rtype, &pr.connectors, resolved_filters)?;
+            let route = build_mo_route(
+                order,
+                rtype,
+                &pr.connectors,
+                &pr.weights,
+                resolved_filters,
+                &mut warnings,
+            )?;
             mo_routes.insert(route.order, route);
         } else {
             let rate = Money::from_f64_rounded(pr.rate.unwrap_or(0.0));
-            let route = build_mt_route(order, rtype, rate, &pr.connectors, resolved_filters)?;
+            let route = build_mt_route(
+                order,
+                rtype,
+                rate,
+                &pr.connectors,
+                &pr.weights,
+                resolved_filters,
+                &mut warnings,
+            )?;
             mt_routes.insert(route.order, route);
         }
     }
@@ -1736,6 +1794,17 @@ fn apply_route_kv(pr: &mut PartialRoute, key: &str, val: &str) {
                 pr.connectors.push(c.to_owned());
             }
         }
+        "weights" | "weight" => {
+            for w in val
+                .split([',', ';'])
+                .map(|s| s.trim().trim_end_matches('%'))
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(parsed) = w.parse::<u32>() {
+                    pr.weights.push(parsed);
+                }
+            }
+        }
         "filters" | "filter" => {
             for f in split_filter_list(val) {
                 pr.filters_raw.push(f);
@@ -1882,7 +1951,22 @@ fn split_connectors_and_filters(rest: &str) -> (Vec<String>, Vec<String>) {
     (connectors, filters)
 }
 
-fn parse_mt_connector_ref(raw: &str) -> Result<Cid> {
+fn strip_inline_weight(raw: &str) -> (&str, Option<u32>) {
+    let trimmed = raw.trim();
+    if let Some(open) = trimmed.rfind('[')
+        && trimmed.ends_with(']')
+    {
+        let w_str = trimmed[open + 1..trimmed.len() - 1]
+            .trim()
+            .trim_end_matches('%');
+        if let Ok(weight) = w_str.parse::<u32>() {
+            return (trimmed[..open].trim(), Some(weight));
+        }
+    }
+    (trimmed, None)
+}
+
+fn parse_mt_connector_ref_with_weight(raw: &str) -> Result<(Cid, Option<u32>)> {
     let trimmed = raw.trim();
     let inner = if let Some(rest) = trimmed
         .strip_prefix("smppc(")
@@ -1892,26 +1976,56 @@ fn parse_mt_connector_ref(raw: &str) -> Result<Cid> {
     } else {
         trimmed
     };
-    Ok(Cid::new(inner)?)
+    let (cid_str, weight) = strip_inline_weight(inner);
+    Ok((Cid::new(cid_str)?, weight))
 }
 
-fn parse_mo_connector_ref(raw: &str) -> Result<MoConnectorRef> {
+fn parse_mo_connector_ref_with_weight(raw: &str) -> Result<(MoConnectorRef, Option<u32>)> {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed
         .strip_prefix("http(")
         .or_else(|| trimmed.strip_prefix("HTTP("))
     {
-        let cid = rest.trim_end_matches(')').trim();
-        return Ok(MoConnectorRef::Http(Cid::new(cid)?));
+        let inner = rest.trim_end_matches(')').trim();
+        let (cid_str, weight) = strip_inline_weight(inner);
+        return Ok((MoConnectorRef::Http(Cid::new(cid_str)?), weight));
     }
     if let Some(rest) = trimmed
         .strip_prefix("smpps(")
         .or_else(|| trimmed.strip_prefix("SMPPS("))
     {
-        let user = rest.trim_end_matches(')').trim();
-        return Ok(MoConnectorRef::Smpps(CompactString::new(user)));
+        let inner = rest.trim_end_matches(')').trim();
+        let (user_str, weight) = strip_inline_weight(inner);
+        return Ok((MoConnectorRef::Smpps(CompactString::new(user_str)), weight));
     }
-    Ok(MoConnectorRef::Http(Cid::new(trimmed)?))
+    let (cid_str, weight) = strip_inline_weight(trimmed);
+    Ok((MoConnectorRef::Http(Cid::new(cid_str)?), weight))
+}
+
+fn resolve_route_weights(
+    order: u32,
+    rtype: &str,
+    explicit_weights: &[u32],
+    inline_weights: &[Option<u32>],
+    warnings: &mut Vec<String>,
+) -> Result<Vec<u32>> {
+    let count = inline_weights.len();
+    if !explicit_weights.is_empty() {
+        if explicit_weights.len() != count {
+            bail!(
+                "weighted route order={order} ({rtype}) has {count} connectors but {} weights",
+                explicit_weights.len()
+            );
+        }
+        return Ok(explicit_weights.to_vec());
+    }
+    if inline_weights.iter().all(Option::is_some) {
+        return Ok(inline_weights.iter().map(|w| w.unwrap()).collect());
+    }
+    warnings.push(format!(
+        "Route order={order} ({rtype}) did not include weights; defaulted all {count} connectors to equal weight 1."
+    ));
+    Ok(vec![1; count])
 }
 
 fn build_mt_route(
@@ -1919,15 +2033,19 @@ fn build_mt_route(
     rtype: &str,
     rate: Money,
     connectors: &[String],
+    weights: &[u32],
     filters: Vec<FilterDef>,
+    warnings: &mut Vec<String>,
 ) -> Result<MtRoute> {
-    let cids: Vec<Cid> = connectors
+    let parsed: Vec<(Cid, Option<u32>)> = connectors
         .iter()
-        .map(|c| parse_mt_connector_ref(c))
+        .map(|c| parse_mt_connector_ref_with_weight(c))
         .collect::<Result<_>>()?;
-    if cids.is_empty() {
+    if parsed.is_empty() {
         bail!("MT route order={order} ({rtype}) has no connectors");
     }
+    let cids: Vec<Cid> = parsed.iter().map(|(c, _)| c.clone()).collect();
+    let inline_weights: Vec<Option<u32>> = parsed.iter().map(|(_, w)| *w).collect();
     let kind = match rtype.trim().to_ascii_lowercase().as_str() {
         "defaultroute" | "default" => MtRouteKind::Default(cids[0].clone()),
         "staticmtroute" | "static" => MtRouteKind::Static(cids[0].clone()),
@@ -1935,6 +2053,17 @@ fn build_mt_route(
             MtRouteKind::RandomRoundrobin(cids)
         }
         "failovermtroute" | "failover" => MtRouteKind::Failover(cids),
+        "distributedmtroute" | "distributed" | "weightedmtroute" | "weighted"
+        | "weighted_random" => {
+            let resolved_weights =
+                resolve_route_weights(order, rtype, weights, &inline_weights, warnings)?;
+            let targets = cids
+                .into_iter()
+                .zip(resolved_weights)
+                .map(|(cid, w)| WeightedTarget::new(cid, w))
+                .collect();
+            MtRouteKind::Weighted(targets)
+        }
         other => bail!("unsupported MT route type '{other}'"),
     };
     let route = MtRoute {
@@ -1951,15 +2080,19 @@ fn build_mo_route(
     order: u32,
     rtype: &str,
     connectors: &[String],
+    weights: &[u32],
     filters: Vec<FilterDef>,
+    warnings: &mut Vec<String>,
 ) -> Result<MoRoute> {
-    let refs: Vec<MoConnectorRef> = connectors
+    let parsed: Vec<(MoConnectorRef, Option<u32>)> = connectors
         .iter()
-        .map(|c| parse_mo_connector_ref(c))
+        .map(|c| parse_mo_connector_ref_with_weight(c))
         .collect::<Result<_>>()?;
-    if refs.is_empty() {
+    if parsed.is_empty() {
         bail!("MO route order={order} ({rtype}) has no connectors");
     }
+    let refs: Vec<MoConnectorRef> = parsed.iter().map(|(c, _)| c.clone()).collect();
+    let inline_weights: Vec<Option<u32>> = parsed.iter().map(|(_, w)| *w).collect();
     let kind = match rtype.trim().to_ascii_lowercase().as_str() {
         "defaultroute" | "default" => MoRouteKind::Default(refs[0].clone()),
         "staticmoroute" | "static" => MoRouteKind::Static(refs[0].clone()),
@@ -1967,6 +2100,17 @@ fn build_mo_route(
             MoRouteKind::RandomRoundrobin(refs)
         }
         "failovermoroute" | "failover" => MoRouteKind::Failover(refs),
+        "distributedmoroute" | "distributed" | "weightedmoroute" | "weighted"
+        | "weighted_random" => {
+            let resolved_weights =
+                resolve_route_weights(order, rtype, weights, &inline_weights, warnings)?;
+            let targets = refs
+                .into_iter()
+                .zip(resolved_weights)
+                .map(|(r, w)| WeightedTarget::new(r, w))
+                .collect();
+            MoRouteKind::Weighted(targets)
+        }
         other => bail!("unsupported MO route type '{other}'"),
     };
     let route = MoRoute {
@@ -2013,7 +2157,9 @@ fn parse_mt_route_table_row(
         rtype,
         Money::from_f64_rounded(rate),
         &connectors,
+        &[],
         resolved,
+        warnings,
     )?;
     Ok(Some(route))
 }
@@ -2040,7 +2186,7 @@ fn parse_mo_route_table_row(
             resolved.push(f);
         }
     }
-    let route = build_mo_route(order, rtype, &connectors, resolved)?;
+    let route = build_mo_route(order, rtype, &connectors, &[], resolved, warnings)?;
     Ok(Some(route))
 }
 
@@ -2204,6 +2350,17 @@ enum JsonRouteFilterRef {
 }
 
 #[derive(Debug, Deserialize)]
+struct JsonWeightedTargetInput {
+    #[serde(default, alias = "cid")]
+    connector: Option<String>,
+    #[serde(default)]
+    http_cid: Option<String>,
+    #[serde(default)]
+    smpps_user: Option<String>,
+    weight: u32,
+}
+
+#[derive(Debug, Deserialize)]
 struct JsonMtRouteInput {
     #[serde(default)]
     order: u32,
@@ -2215,6 +2372,10 @@ struct JsonMtRouteInput {
     connector: Option<String>,
     #[serde(default, alias = "cids")]
     connectors: Vec<String>,
+    #[serde(default)]
+    weights: Vec<u32>,
+    #[serde(default)]
+    targets: Vec<JsonWeightedTargetInput>,
     #[serde(default)]
     filters: Vec<JsonRouteFilterRef>,
 }
@@ -2237,6 +2398,10 @@ struct JsonMoRouteInput {
     smpps_user: Option<String>,
     #[serde(default)]
     connectors: Vec<String>,
+    #[serde(default)]
+    weights: Vec<u32>,
+    #[serde(default)]
+    targets: Vec<JsonWeightedTargetInput>,
     #[serde(default)]
     filters: Vec<JsonRouteFilterRef>,
 }
@@ -2415,7 +2580,18 @@ fn parse_jasmin_json(text: &str) -> Result<JasminMigrationReport> {
 
     for r in parsed.mt_routes {
         let mut conns = r.connectors;
-        if let Some(c) = r.connector {
+        let mut weights = r.weights;
+        if !r.targets.is_empty() {
+            conns.clear();
+            weights.clear();
+            for t in r.targets {
+                let c = t
+                    .connector
+                    .context("MT weighted route target requires 'connector' (or 'cid') field")?;
+                conns.push(c);
+                weights.push(t.weight);
+            }
+        } else if let Some(c) = r.connector {
             conns.insert(0, c);
         }
         let mut resolved = Vec::new();
@@ -2444,13 +2620,34 @@ fn parse_jasmin_json(text: &str) -> Result<JasminMigrationReport> {
             &r.rtype,
             Money::from_f64_rounded(r.rate),
             &conns,
+            &weights,
             resolved,
+            &mut warnings,
         )?);
     }
 
     for r in parsed.mo_routes {
         let mut conns = r.connectors;
-        if let Some(c) = r.connector {
+        let mut weights = r.weights;
+        if !r.targets.is_empty() {
+            conns.clear();
+            weights.clear();
+            for t in r.targets {
+                let c = if let Some(c) = t.connector {
+                    c
+                } else if let Some(cid) = t.http_cid {
+                    format!("http({cid})")
+                } else if let Some(u) = t.smpps_user {
+                    format!("smpps({u})")
+                } else {
+                    bail!(
+                        "MO weighted route target requires 'connector', 'http_cid', or 'smpps_user'"
+                    );
+                };
+                conns.push(c);
+                weights.push(t.weight);
+            }
+        } else if let Some(c) = r.connector {
             conns.insert(0, c);
         } else if let Some(cid) = r.http_cid {
             conns.insert(0, format!("http({cid})"));
@@ -2478,9 +2675,14 @@ fn parse_jasmin_json(text: &str) -> Result<JasminMigrationReport> {
                 }
             }
         }
-        snapshot
-            .mo_routes
-            .push(build_mo_route(r.order, &r.rtype, &conns, resolved)?);
+        snapshot.mo_routes.push(build_mo_route(
+            r.order,
+            &r.rtype,
+            &conns,
+            &weights,
+            resolved,
+            &mut warnings,
+        )?);
     }
 
     Ok(JasminMigrationReport { snapshot, warnings })
@@ -3424,5 +3626,109 @@ Total MO Routes: 4
         assert_eq!(exported, re_exported);
         assert!(re_exported.users[0].password.is_legacy_md5());
         assert!(re_exported.users[0].password.verify("s3cr3t"));
+    }
+
+    #[test]
+    fn migrate_jasmin_distributed_mt_route_table_kv_json_and_toml_roundtrip() {
+        // 1. jcli table dump with inline [weight%] notation from smsgw/jasmin fork
+        let jcli_table = r#"
+#Order Type                    Rate       Connector ID(s)                                 Filter(s)
+#30    DistributedMTRoute      0.01500    smppc(carrier_a[70%]), smppc(carrier_b[30%])    <DA (dst_addr=^628)>
+#0     DefaultRoute            0.02000    smppc(carrier_a)
+Total MT Routes: 2
+"#;
+        let report = parse_jasmin_export(jcli_table.as_bytes(), None).expect("parse jcli table");
+        assert!(
+            report.warnings.is_empty(),
+            "warnings: {:?}",
+            report.warnings
+        );
+        assert_eq!(report.snapshot.mt_routes.len(), 2);
+        let weighted = report
+            .snapshot
+            .mt_routes
+            .iter()
+            .find(|r| r.order == 30)
+            .expect("order 30 weighted route");
+        assert_eq!(
+            weighted.kind,
+            MtRouteKind::Weighted(vec![
+                WeightedTarget::new(Cid::new("carrier_a").unwrap(), 70),
+                WeightedTarget::new(Cid::new("carrier_b").unwrap(), 30),
+            ])
+        );
+
+        // Render to TOML and parse back via AppConfig!
+        let toml_out = render_migrated_output(&report, OutputFormat::Toml).expect("render toml");
+        let parsed_cfg: AppConfig = toml::from_str(&toml_out).expect("parse rendered toml");
+        let toml_weighted = parsed_cfg
+            .bootstrap
+            .mt_routes
+            .iter()
+            .find(|r| r.order == 30)
+            .expect("toml order 30");
+        assert_eq!(toml_weighted.kind, "weighted");
+        assert_eq!(toml_weighted.targets.len(), 2);
+        assert_eq!(toml_weighted.targets[0].cid, "carrier_a");
+        assert_eq!(toml_weighted.targets[0].weight, 70);
+        assert_eq!(toml_weighted.targets[1].cid, "carrier_b");
+        assert_eq!(toml_weighted.targets[1].weight, 30);
+
+        // 2. jcli KV dump (`weights 70;30`)
+        let jcli_kv = r#"
+type DistributedMTRoute
+order 40
+rate 0.01
+connectors smppc(carrier_a);smppc(carrier_b)
+weights 70;30
+"#;
+        let kv_report = parse_jasmin_export(jcli_kv.as_bytes(), None).expect("parse jcli kv");
+        assert_eq!(kv_report.snapshot.mt_routes.len(), 1);
+        assert_eq!(
+            kv_report.snapshot.mt_routes[0].kind,
+            MtRouteKind::Weighted(vec![
+                WeightedTarget::new(Cid::new("carrier_a").unwrap(), 70),
+                WeightedTarget::new(Cid::new("carrier_b").unwrap(), 30),
+            ])
+        );
+
+        // 3. Jasmin JSON export (both parallel `weights` and structured `targets`)
+        let json_export = r#"{
+            "mt_routes": [
+                {
+                    "order": 50,
+                    "type": "DistributedMTRoute",
+                    "rate": 0.01,
+                    "connectors": ["carrier_a", "carrier_b"],
+                    "weights": [80, 20]
+                }
+            ],
+            "mo_routes": [
+                {
+                    "order": 10,
+                    "type": "WeightedMORoute",
+                    "targets": [
+                        { "http_cid": "hook_v1", "weight": 90 },
+                        { "smpps_user": "esme1", "weight": 10 }
+                    ]
+                }
+            ]
+        }"#;
+        let json_report =
+            parse_jasmin_export(json_export.as_bytes(), None).expect("parse json export");
+        assert_eq!(
+            json_report.snapshot.mt_routes[0].kind,
+            MtRouteKind::Weighted(vec![
+                WeightedTarget::new(Cid::new("carrier_a").unwrap(), 80),
+                WeightedTarget::new(Cid::new("carrier_b").unwrap(), 20),
+            ])
+        );
+        assert_eq!(
+            json_report.snapshot.mo_routes[0].kind,
+            MoRouteKind::Weighted(vec![
+                WeightedTarget::new(MoConnectorRef::Http(Cid::new("hook_v1").unwrap()), 90),
+                WeightedTarget::new(MoConnectorRef::Smpps("esme1".into()), 10),
+            ])
+        );
     }
 }

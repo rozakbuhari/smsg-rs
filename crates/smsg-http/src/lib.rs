@@ -1526,4 +1526,138 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn admin_weighted_mt_and_mo_routes_crud_and_route_tester() {
+        use smsg_core::{HttpConnector, HttpMethod, SmppClientConfig};
+
+        let (_tmp, engine, _smsc) = setup_engine(false, false).await;
+
+        // Seed a second SMPP connector and two HTTP connectors for MO weighted testing.
+        let mut smpp2 = SmppClientConfig::new(Cid::new("smsc2").unwrap(), "127.0.0.1", 19998);
+        smpp2.enabled = false;
+        engine
+            .config_store
+            .upsert_smpp_connector(&smpp2)
+            .await
+            .unwrap();
+        engine
+            .config_store
+            .upsert_http_connector(&HttpConnector {
+                cid: Cid::new("hook_v1").unwrap(),
+                base_url: "http://127.0.0.1:18080/v1".into(),
+                method: HttpMethod::Post,
+            })
+            .await
+            .unwrap();
+        engine.reload_snapshot().await.unwrap();
+
+        let app = admin_router(engine.clone(), Some("secret".into()), false);
+        let auth = "Bearer secret";
+
+        // 1. Invalid weighted MT route (all-zero weights) is rejected with 400.
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/admin/routes/mt")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"order":40,"filters":[],"kind":{"Weighted":[{"cid":"smsc1","weight":0}]},"rate":10000}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Valid weighted MT route is accepted (using `cid` alias and `connector`).
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/admin/routes/mt")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"order":40,"filters":[{"DestinationAddr":"^62811"}],"kind":{"Weighted":[{"connector":"smsc1","weight":70},{"cid":"smsc2","weight":30}]},"rate":12500}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // 3. Dry-run MT route test reports Weighted kind, connectors, and weight shares.
+        let test_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/admin/routes/test")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"direction":"mt","destination_addr":"6281199999"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(test_resp.status(), StatusCode::OK);
+        let test_json: serde_json::Value =
+            serde_json::from_str(&body_str(test_resp).await).unwrap();
+        assert_eq!(test_json["matched"], true);
+        assert_eq!(test_json["order"], 40);
+        assert_eq!(test_json["kind"], "Weighted");
+        assert_eq!(
+            test_json["connectors"],
+            serde_json::json!(["smsc1", "smsc2"])
+        );
+        assert_eq!(test_json["weights"].as_array().unwrap().len(), 2);
+        assert_eq!(test_json["weights"][0]["weight"], 70);
+        assert_eq!(test_json["weights"][0]["configured_percent"], 70.0);
+        assert_eq!(test_json["weights"][1]["weight"], 30);
+        assert_eq!(test_json["weights"][1]["configured_percent"], 30.0);
+
+        // 4. Weighted MO route with one available HTTP connector (`hook_v1`) and one missing (`hook_v2`)
+        //    dynamically computes live effective_percent = 100.0% for hook_v1 and 0.0% for hook_v2.
+        let mo_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/admin/routes/mo")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"order":25,"filters":[],"kind":{"Weighted":[{"connector":{"Http":"hook_v1"},"weight":60},{"connector":{"Http":"hook_v2"},"weight":40}]}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mo_resp.status(), StatusCode::OK);
+
+        let mo_test = app
+            .clone()
+            .oneshot(
+                Request::post("/admin/routes/test")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"direction":"mo","destination_addr":"9988"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mo_test.status(), StatusCode::OK);
+        let mo_json: serde_json::Value = serde_json::from_str(&body_str(mo_test).await).unwrap();
+        assert_eq!(mo_json["kind"], "Weighted");
+        assert_eq!(mo_json["connector"], "http:hook_v1");
+        assert_eq!(mo_json["weights"][0]["available"], true);
+        assert_eq!(mo_json["weights"][0]["configured_percent"], 60.0);
+        assert_eq!(mo_json["weights"][0]["effective_percent"], 100.0);
+        assert_eq!(mo_json["weights"][1]["available"], false);
+        assert_eq!(mo_json["weights"][1]["configured_percent"], 40.0);
+        assert_eq!(mo_json["weights"][1]["effective_percent"], 0.0);
+
+        engine.shutdown().await;
+    }
 }

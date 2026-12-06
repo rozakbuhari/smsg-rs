@@ -59,7 +59,7 @@ Ingress (HTTP / REST / v2 / gRPC / SMPP)
   ▼
 7. Compiled route resolution (`ArcSwap<GatewaySnapshot>`)
    - Evaluates `mt_routes` in descending `order` (`0` = DefaultRoute)
-   - Selects bound connector (`Default`, `Static`, `RandomRoundrobin`, `Failover`)
+   - Selects bound connector (`Default`, `Static`, `RandomRoundrobin`, `Failover`, `Weighted`)
    - Applies connector defaults & request overrides while respecting interceptor `lock_params`
   │
   ▼

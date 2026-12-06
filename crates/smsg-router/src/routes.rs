@@ -1,6 +1,57 @@
 use crate::filters::{FilterDef, RouterError};
 use serde::{Deserialize, Serialize};
 use smsg_core::{Cid, MoConnectorRef, Money};
+use std::collections::HashSet;
+use std::hash::Hash;
+
+/// A connector paired with a relative traffic weight for `Weighted` routes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightedTarget<T> {
+    #[serde(alias = "cid")]
+    pub connector: T,
+    pub weight: u32,
+}
+
+impl<T> WeightedTarget<T> {
+    pub fn new(connector: T, weight: u32) -> Self {
+        Self { connector, weight }
+    }
+}
+
+/// Computes the percentage share (`0.0..=100.0`) of `weight` out of `total_weight`.
+#[inline]
+pub fn weight_share_percent(weight: u32, total_weight: u64) -> f64 {
+    if total_weight == 0 {
+        0.0
+    } else {
+        (f64::from(weight) * 100.0) / (total_weight as f64)
+    }
+}
+
+fn validate_weighted_targets<T: Eq + Hash>(
+    targets: &[WeightedTarget<T>],
+    format_connector: impl Fn(&T) -> String,
+) -> Result<(), RouterError> {
+    if targets.is_empty() {
+        return Err(RouterError::EmptyConnectorList);
+    }
+    let mut seen = HashSet::with_capacity(targets.len());
+    let mut total_weight: u64 = 0;
+    for target in targets {
+        if !seen.insert(&target.connector) {
+            return Err(RouterError::DuplicateConnector {
+                connector: format_connector(&target.connector),
+            });
+        }
+        total_weight = total_weight.saturating_add(u64::from(target.weight));
+    }
+    if total_weight == 0 {
+        return Err(RouterError::InvalidWeights {
+            reason: "total weight must be greater than zero",
+        });
+    }
+    Ok(())
+}
 
 /// Connector dispatch strategy for Mobile-Terminated (MT) routes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -9,6 +60,7 @@ pub enum MtRouteKind {
     Static(Cid),
     RandomRoundrobin(Vec<Cid>),
     Failover(Vec<Cid>),
+    Weighted(Vec<WeightedTarget<Cid>>),
 }
 
 impl MtRouteKind {
@@ -25,6 +77,7 @@ impl MtRouteKind {
                 }
                 Ok(())
             }
+            Self::Weighted(targets) => validate_weighted_targets(targets, ToString::to_string),
         }
     }
 }
@@ -36,6 +89,7 @@ pub enum MoRouteKind {
     Static(MoConnectorRef),
     RandomRoundrobin(Vec<MoConnectorRef>),
     Failover(Vec<MoConnectorRef>),
+    Weighted(Vec<WeightedTarget<MoConnectorRef>>),
 }
 
 impl MoRouteKind {
@@ -65,6 +119,10 @@ impl MoRouteKind {
                 }
                 Ok(())
             }
+            Self::Weighted(targets) => validate_weighted_targets(targets, |r| match r {
+                MoConnectorRef::Http(cid) => format!("http:{cid}"),
+                MoConnectorRef::Smpps(user) => format!("smpps:{user}"),
+            }),
         }
     }
 }
