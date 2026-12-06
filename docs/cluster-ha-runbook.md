@@ -36,6 +36,40 @@ helm upgrade --install smsg deploy/helm/smsg-rs \
   --set replicaCount=3
 ```
 
+#### Native SMPP-over-TLS (`:2776`) on Kubernetes
+
+`smsg-rs` terminates SMPP-over-TLS natively on port `2776` (`smpp-tls`), eliminating the need for external `stunnel` sidecars or separate TCP TLS proxies. When `smppTls.enabled=true`, the chart configures `tls_bind`, `cert_path`, and `key_path` under `[smpp_server]`, mounts the TLS Secret read-only at `smppTls.mountPath` (`/etc/smsg/tls`), and exposes port `smpp-tls` (`2776`) on both the Deployment and Service.
+
+**Option A — Existing Kubernetes TLS Secret** (keys `tls.crt` and `tls.key`):
+
+```bash
+kubectl -n sms-gateway create secret tls my-smpp-tls \
+  --cert=fullchain.pem --key=privkey.pem
+
+helm upgrade --install smsg deploy/helm/smsg-rs \
+  --namespace sms-gateway \
+  --set secrets.existingSecret=smsg-secrets \
+  --set smppTls.enabled=true \
+  --set smppTls.secretName=my-smpp-tls
+```
+
+**Option B — Automated provisioning with `cert-manager`**:
+
+When `smppTls.certManager.enabled=true`, the chart renders a `cert-manager.io/v1` `Certificate` targeting `smppTls.secretName` (defaulting to `<release>-smsg-rs-smpp-tls` when left empty):
+
+```bash
+helm upgrade --install smsg deploy/helm/smsg-rs \
+  --namespace sms-gateway \
+  --set secrets.existingSecret=smsg-secrets \
+  --set smppTls.enabled=true \
+  --set smppTls.certManager.enabled=true \
+  --set smppTls.certManager.issuerRef.name=letsencrypt-prod \
+  --set smppTls.certManager.issuerRef.kind=ClusterIssuer \
+  --set smppTls.certManager.dnsNames[0]=smpp.example.com
+```
+
+**Certificate Rotation:** `smsg-rs` also supports hot-reloading TLS certificates natively without pod restarts (and the chart mounts the TLS Secret as a directory rather than `subPath`, allowing kubelet to propagate rotated `tls.crt`/`tls.key` files in place). If your cluster runs [Stakater Reloader](https://github.com/stakater/Reloader) and you prefer automatic rolling restarts on Secret updates, set `--set smppTls.reloaderAnnotation=true` to add `secret.reloader.stakater.com/reload` to the Deployment.
+
 ---
 
 ## 2. Infrastructure Sizing & Configuration

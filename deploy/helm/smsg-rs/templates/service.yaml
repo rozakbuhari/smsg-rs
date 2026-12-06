@@ -25,6 +25,12 @@ spec:
       port: {{ .Values.ports.smpp }}
       targetPort: smpp
       protocol: TCP
+    {{- if .Values.smppTls.enabled }}
+    - name: smpp-tls
+      port: {{ .Values.ports.smppTls }}
+      targetPort: smpp-tls
+      protocol: TCP
+    {{- end }}
     - name: admin
       port: {{ .Values.ports.admin }}
       targetPort: admin

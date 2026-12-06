@@ -15,6 +15,11 @@ data:
 
     [smpp_server]
     bind = "0.0.0.0:{{ .Values.ports.smpp }}"
+    {{- if .Values.smppTls.enabled }}
+    tls_bind = "0.0.0.0:{{ .Values.ports.smppTls }}"
+    cert_path = {{ printf "%s/%s" (.Values.smppTls.mountPath | trimSuffix "/") .Values.smppTls.certFile | quote }}
+    key_path = {{ printf "%s/%s" (.Values.smppTls.mountPath | trimSuffix "/") .Values.smppTls.keyFile | quote }}
+    {{- end }}
     system_id = {{ .Values.config.smppServer.systemId | quote }}
     bind_timeout_secs = {{ .Values.config.smppServer.bindTimeoutSecs }}
     enquire_link_interval_secs = {{ .Values.config.smppServer.enquireLinkIntervalSecs }}

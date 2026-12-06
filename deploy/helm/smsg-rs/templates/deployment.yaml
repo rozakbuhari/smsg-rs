@@ -4,6 +4,10 @@ metadata:
   name: {{ include "smsg-rs.fullname" . }}
   labels:
     {{- include "smsg-rs.labels" . | nindent 4 }}
+  {{- if and .Values.smppTls.enabled .Values.smppTls.reloaderAnnotation }}
+  annotations:
+    secret.reloader.stakater.com/reload: {{ include "smsg-rs.smppTlsSecretName" . | quote }}
+  {{- end }}
 spec:
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
@@ -66,6 +70,11 @@ spec:
             - name: smpp
               containerPort: {{ .Values.ports.smpp }}
               protocol: TCP
+            {{- if .Values.smppTls.enabled }}
+            - name: smpp-tls
+              containerPort: {{ .Values.ports.smppTls }}
+              protocol: TCP
+            {{- end }}
             - name: admin
               containerPort: {{ .Values.ports.admin }}
               protocol: TCP
@@ -92,8 +101,14 @@ spec:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
             - name: config
-              mountPath: /etc/smsg
+              mountPath: /etc/smsg/smsg.toml
+              subPath: smsg.toml
               readOnly: true
+            {{- if .Values.smppTls.enabled }}
+            - name: smpp-tls
+              mountPath: {{ .Values.smppTls.mountPath | quote }}
+              readOnly: true
+            {{- end }}
             - name: data
               mountPath: {{ .Values.config.dataDir }}
             - name: tmp
@@ -102,6 +117,12 @@ spec:
         - name: config
           configMap:
             name: {{ include "smsg-rs.fullname" . }}
+        {{- if .Values.smppTls.enabled }}
+        - name: smpp-tls
+          secret:
+            secretName: {{ include "smsg-rs.smppTlsSecretName" . }}
+            defaultMode: 288 # 0440 (group-readable by fsGroup)
+        {{- end }}
         - name: data
           emptyDir: {}
         - name: tmp

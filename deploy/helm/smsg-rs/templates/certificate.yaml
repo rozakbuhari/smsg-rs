@@ -1,0 +1,20 @@
+{{- if and .Values.smppTls.enabled .Values.smppTls.certManager.enabled }}
+{{- if not .Values.smppTls.certManager.dnsNames }}
+{{- fail "smppTls.certManager.dnsNames must contain at least one DNS name when smppTls.certManager.enabled is true" }}
+{{- end }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ printf "%s-smpp-tls" (include "smsg-rs.fullname" . | trunc 54 | trimSuffix "-") }}
+  labels:
+    {{- include "smsg-rs.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "smsg-rs.smppTlsSecretName" . }}
+  issuerRef:
+    name: {{ required "smppTls.certManager.issuerRef.name is required when smppTls.certManager.enabled is true" .Values.smppTls.certManager.issuerRef.name | quote }}
+    kind: {{ .Values.smppTls.certManager.issuerRef.kind | default "ClusterIssuer" | quote }}
+  dnsNames:
+    {{- range .Values.smppTls.certManager.dnsNames }}
+    - {{ . | quote }}
+    {{- end }}
+{{- end }}

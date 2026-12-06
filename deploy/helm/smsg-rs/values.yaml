@@ -36,6 +36,7 @@ ports:
   httpLegacy: 1401
   httpRest: 1402
   smpp: 2775
+  smppTls: 2776
   admin: 8991
   grpc: 50051
 
@@ -84,6 +85,20 @@ secrets:
   existingSecret: ""
   adminToken: "change-me-to-a-strong-random-token"
   postgresUrl: "postgres://smsg:smsg@postgres:5432/smsg"
+
+smppTls:
+  enabled: false
+  secretName: ""            # existing K8s TLS secret containing tls.crt and tls.key
+  mountPath: /etc/smsg/tls
+  certFile: tls.crt
+  keyFile: tls.key
+  reloaderAnnotation: false # optionally adds secret.reloader.stakater.com/reload annotation
+  certManager:
+    enabled: false
+    issuerRef:
+      name: letsencrypt-prod
+      kind: ClusterIssuer
+    dnsNames: []
 
 probes:
   readiness:

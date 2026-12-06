@@ -58,3 +58,16 @@ Secret name for sensitive credentials (admin token, postgres URL).
 {{- include "smsg-rs.fullname" . }}
 {{- end }}
 {{- end }}
+
+{{/*
+Secret name for SMPP-over-TLS certificate and private key.
+*/}}
+{{- define "smsg-rs.smppTlsSecretName" -}}
+{{- if .Values.smppTls.secretName -}}
+{{- .Values.smppTls.secretName -}}
+{{- else if .Values.smppTls.certManager.enabled -}}
+{{- printf "%s-smpp-tls" (include "smsg-rs.fullname" . | trunc 54 | trimSuffix "-") -}}
+{{- else -}}
+{{- required "smppTls.secretName is required when smppTls.enabled is true and smppTls.certManager.enabled is false" .Values.smppTls.secretName -}}
+{{- end -}}
+{{- end }}
