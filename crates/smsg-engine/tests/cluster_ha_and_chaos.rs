@@ -953,3 +953,238 @@ async fn cluster_cross_node_dlr_rendezvous_and_esme_return_routing() {
     node2.shutdown().await;
     smsc.shutdown();
 }
+
+/// Verifies that cluster mode supports native PostgreSQL TLS (`sqlx` `tls-rustls-ring-native-roots`)
+/// as required by Amazon RDS PostgreSQL 17 (`rds.force_ssl = 1`):
+/// 1. Plaintext `sslmode=disable` is rejected by a `hostssl`-only PostgreSQL server.
+/// 2. `sslmode=require` succeeds end-to-end through `GatewayEngine::open_cluster`.
+/// 3. `sslmode=verify-full` without `sslrootcert` rejects an untrusted CA.
+/// 4. `sslmode=verify-full&sslrootcert=<ca.pem>` succeeds with full CA + hostname verification.
+#[tokio::test]
+#[ignore = "requires Docker (nats:2.11-alpine + postgres:17-alpine)"]
+async fn test5_postgres_tls_require_and_verify_full() {
+    // 1. Generate a test CA and a server cert signed by that CA for `localhost` + `127.0.0.1`.
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("ca params");
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "smsg-test-rds-ca");
+    let ca_key = rcgen::KeyPair::generate().expect("ca key");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("self-signed ca");
+
+    let mut srv_params =
+        rcgen::CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .expect("server params");
+    srv_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "localhost");
+    let srv_key = rcgen::KeyPair::generate().expect("server key");
+    let srv_cert = srv_params
+        .signed_by(&srv_key, &ca_cert, &ca_key)
+        .expect("sign server cert");
+
+    let cert_dir = tempfile::tempdir().expect("tempdir for tls certs");
+    let ca_pem_path = cert_dir.path().join("ca.pem");
+    let srv_crt_path = cert_dir.path().join("server.crt");
+    let srv_key_path = cert_dir.path().join("server.key");
+    std::fs::write(&ca_pem_path, ca_cert.pem()).expect("write ca.pem");
+    std::fs::write(&srv_crt_path, srv_cert.pem()).expect("write server.crt");
+    std::fs::write(&srv_key_path, srv_key.serialize_pem()).expect("write server.key");
+
+    // 2. Launch ephemeral NATS + TLS-only PostgreSQL 17 containers (guarded for cleanup on panic).
+    let id = Uuid::now_v7().simple().to_string();
+    let nats_name = format!("smsg-test-tls-nats-{id}");
+    let pg_name = format!("smsg-test-tls-pg-{id}");
+
+    struct Guard(String, String);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = Command::new("docker")
+                .args(["rm", "-f", &self.0, &self.1])
+                .output();
+        }
+    }
+    let _guard = Guard(nats_name.clone(), pg_name.clone());
+
+    let nats_out = Command::new("docker")
+        .args([
+            "run",
+            "-d",
+            "--name",
+            &nats_name,
+            "--tmpfs",
+            "/data",
+            "-p",
+            "127.0.0.1:0:4222",
+            "nats:2.11-alpine",
+            "-js",
+            "-sd",
+            "/data",
+        ])
+        .output()
+        .expect("spawn docker run nats");
+    assert!(
+        nats_out.status.success(),
+        "docker run nats failed: {}",
+        String::from_utf8_lossy(&nats_out.stderr)
+    );
+
+    // Mount cert_dir read-only at /certs-in, copy to /tmp/pgssl owned by postgres:postgres (0600),
+    // and enforce TLS-only TCP auth (`hostssl` without `host` fallback) just like RDS `rds.force_ssl = 1`.
+    let cert_mount = format!("{}:/certs-in:ro", cert_dir.path().display());
+    let pg_bootstrap = "\
+        mkdir -p /tmp/pgssl /docker-entrypoint-initdb.d && \
+        cp /certs-in/server.crt /tmp/pgssl/server.crt && \
+        cp /certs-in/server.key /tmp/pgssl/server.key && \
+        chown -R postgres:postgres /tmp/pgssl && \
+        chmod 600 /tmp/pgssl/server.key && \
+        printf '#!/bin/sh\\ncat <<EOF > \"$PGDATA/pg_hba.conf\"\\nlocal all all trust\\nhostssl all all 0.0.0.0/0 scram-sha-256\\nhostssl all all ::/0 scram-sha-256\\nEOF\\n' > /docker-entrypoint-initdb.d/00-force-ssl.sh && \
+        chmod +x /docker-entrypoint-initdb.d/00-force-ssl.sh && \
+        exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/pgssl/server.crt -c ssl_key_file=/tmp/pgssl/server.key";
+
+    let pg_out = Command::new("docker")
+        .args([
+            "run",
+            "-d",
+            "--name",
+            &pg_name,
+            "--tmpfs",
+            "/var/lib/postgresql/data",
+            "-p",
+            "127.0.0.1:0:5432",
+            "-v",
+            &cert_mount,
+            "-e",
+            "POSTGRES_USER=smsg",
+            "-e",
+            "POSTGRES_PASSWORD=smsg",
+            "-e",
+            "POSTGRES_DB=smsg",
+            "postgres:17-alpine",
+            "sh",
+            "-c",
+            pg_bootstrap,
+        ])
+        .output()
+        .expect("spawn docker run postgres tls");
+    assert!(
+        pg_out.status.success(),
+        "docker run postgres tls failed: {}",
+        String::from_utf8_lossy(&pg_out.stderr)
+    );
+
+    let nats_port = read_docker_port(&nats_name, "4222/tcp");
+    let pg_port = read_docker_port(&pg_name, "5432/tcp");
+    let nats_url = format!("nats://127.0.0.1:{nats_port}");
+
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        if TcpStream::connect(("127.0.0.1", nats_port)).await.is_ok()
+            && async_nats::connect(&nats_url).await.is_ok()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for NATS");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    loop {
+        if TcpStream::connect(("127.0.0.1", pg_port)).await.is_ok() {
+            let pg_name_c = pg_name.clone();
+            let ready = tokio::task::spawn_blocking(move || {
+                Command::new("docker")
+                    .args([
+                        "exec",
+                        "-e",
+                        "PGPASSWORD=smsg",
+                        &pg_name_c,
+                        "psql",
+                        "-U",
+                        "smsg",
+                        "-d",
+                        "smsg",
+                        "-c",
+                        "SELECT 1",
+                    ])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+            if ready {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for TLS PG");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let make_cfg = |node: &str, pg_url: String| ClusterStoreConfig {
+        node_id: CompactString::new(node),
+        nats_urls: vec![nats_url.clone()],
+        postgres_url: pg_url,
+        stream_replicas: 1,
+        lease_ttl_secs: 6,
+        lease_renew_secs: 2,
+        self_fence_secs: 4.0,
+        credit_lease_chunk: Money::from_f64_rounded(10.0),
+        credit_lease_ttl_secs: 30,
+    };
+
+    // Case A: plaintext `sslmode=disable` MUST be rejected by `hostssl`-only Postgres.
+    let disabled_url = format!("postgres://smsg:smsg@127.0.0.1:{pg_port}/smsg?sslmode=disable");
+    let err = GatewayEngine::open_cluster(
+        make_cfg("tls-disabled", disabled_url),
+        EngineConfig::default(),
+    )
+    .await
+    .err()
+    .expect("sslmode=disable must fail against hostssl-only postgres");
+    eprintln!("[test5] sslmode=disable rejected as expected: {err}");
+
+    // Case B: `sslmode=require` MUST succeed (RDS default without downloading CA bundle).
+    let require_url = format!("postgres://smsg:smsg@127.0.0.1:{pg_port}/smsg?sslmode=require");
+    let engine_req =
+        GatewayEngine::open_cluster(make_cfg("tls-req", require_url), EngineConfig::default())
+            .await
+            .expect("sslmode=require should connect over TLS");
+    engine_req
+        .config_store
+        .upsert_group(&smsg_core::Group::new(
+            smsg_core::Gid::new("tls-grp").unwrap(),
+        ))
+        .await
+        .expect("upsert group over TLS");
+    engine_req.shutdown().await;
+
+    // Case C: `sslmode=verify-full` WITHOUT `sslrootcert` MUST reject our self-signed CA.
+    let unverified_url =
+        format!("postgres://smsg:smsg@localhost:{pg_port}/smsg?sslmode=verify-full");
+    let err = GatewayEngine::open_cluster(
+        make_cfg("tls-unverified", unverified_url),
+        EngineConfig::default(),
+    )
+    .await
+    .err()
+    .expect("sslmode=verify-full without sslrootcert must reject self-signed CA");
+    eprintln!("[test5] sslmode=verify-full without CA rejected as expected: {err}");
+
+    // Case D: `sslmode=verify-full&sslrootcert=<ca.pem>` MUST succeed and read back persisted state.
+    let verified_url = format!(
+        "postgres://smsg:smsg@localhost:{pg_port}/smsg?sslmode=verify-full&sslrootcert={}",
+        ca_pem_path.display()
+    );
+    let engine_vf =
+        GatewayEngine::open_cluster(make_cfg("tls-vf", verified_url), EngineConfig::default())
+            .await
+            .expect("sslmode=verify-full with sslrootcert should connect over verified TLS");
+    let grp = engine_vf
+        .config_store
+        .get_group(&smsg_core::Gid::new("tls-grp").unwrap())
+        .await
+        .expect("get group over verified TLS")
+        .expect("group persisted from sslmode=require session");
+    assert_eq!(grp.gid.as_str(), "tls-grp");
+    engine_vf.shutdown().await;
+    eprintln!("[test5] PostgreSQL TLS sslmode=require + sslmode=verify-full verified end-to-end");
+}

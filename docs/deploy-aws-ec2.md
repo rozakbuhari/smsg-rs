@@ -300,7 +300,12 @@ Create four dedicated Security Groups:
 
 1. Create an **Amazon RDS PostgreSQL 17** Multi-AZ DB instance in private subnets attached to `sg-rds-pg`:
    - Enable encryption at rest (KMS), automated backups (7–35 days), and Performance Insights.
-   - **TLS note (`v0.2.0` binaries):** Prebuilt `v0.2.0` binaries compile `sqlx` without PostgreSQL TLS (`tls-rustls`). On RDS PostgreSQL 17 (which defaults to `rds.force_ssl = 1`), attach a custom DB Parameter Group with `rds.force_ssl = 0` (keeping RDS strictly private inside `sg-rds-pg`, reachable only from `sg-smsg-nodes`), or compile from source after adding `tls-rustls-ring-webpki` to `sqlx` in `Cargo.toml` if you require in-VPC PostgreSQL TLS.
+   - Keep TLS enforced (`rds.force_ssl = 1`, the default on RDS PostgreSQL 17). `smsg-rs` (`v0.2.1+` / `main`) compiles `sqlx` with `tls-rustls-ring-native-roots`, supporting both `?sslmode=require` (encrypted transport out of the box) and `?sslmode=verify-full&sslrootcert=/etc/smsg/rds-global-bundle.pem` (full AWS RDS CA + hostname verification).
+   - *(Optional, recommended for `verify-full`)* Download the AWS RDS global CA bundle on each `smsg` node:
+     ```bash
+     sudo curl -fsSL https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
+       -o /etc/smsg/rds-global-bundle.pem
+     ```
 2. Create the `smsg` database and dedicated application role:
 
 ```sql
@@ -397,7 +402,8 @@ On each `smsg` EC2 node (spread across AZs):
 # On smsg-1 (set smsg-2 on node 2, or use IMDSv2 instance-id)
 sudo tee /etc/smsg/smsg.env >/dev/null <<'EOF'
 SMSG_NODE_ID=smsg-1
-SMSG_POSTGRES_URL=postgres://smsg:REPLACE_WITH_STRONG_PASSWORD@smsg-prod.xxxx.ap-southeast-1.rds.amazonaws.com:5432/smsg
+# Use sslmode=require (encrypted) or sslmode=verify-full&sslrootcert=/etc/smsg/rds-global-bundle.pem (CA + hostname verified)
+SMSG_POSTGRES_URL=postgres://smsg:REPLACE_WITH_STRONG_PASSWORD@smsg-prod.xxxx.ap-southeast-1.rds.amazonaws.com:5432/smsg?sslmode=verify-full&sslrootcert=/etc/smsg/rds-global-bundle.pem
 SMSG_ADMIN_TOKEN=REPLACE_WITH_SHARED_64_HEX_TOKEN
 SMSG_WEBHOOK_SIGNING_SECRET=REPLACE_WITH_SHARED_HMAC_SECRET
 SMSG_AUDIT_LOG_PATH=/var/log/smsg/audit.jsonl
