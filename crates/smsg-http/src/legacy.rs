@@ -439,6 +439,11 @@ pub(crate) fn apply_mt_param(
                 req.custom_tlvs.push(tlv);
             }
         }
+        "client_ref" | "client-ref" | "campaign_id" | "campaign-id" if !rate_mode => {
+            if !val.is_empty() {
+                req.client_ref = Some(CompactString::new(val));
+            }
+        }
         other => {
             return Err(GatewayError::Validation(format!(
                 "Unknown parameter: {other}"
@@ -705,6 +710,7 @@ async fn handle_send_get(
     let mut req = MtSubmitRequest {
         peer_ip: peer_ip_opt(&extensions),
         traceparent: extract_traceparent(&headers),
+        source_connector: Some(CompactString::const_new("http")),
         ..Default::default()
     };
 
@@ -738,6 +744,7 @@ async fn handle_send_post(
     let mut req = MtSubmitRequest {
         peer_ip: peer_ip_opt(&extensions),
         traceparent: extract_traceparent(&headers),
+        source_connector: Some(CompactString::const_new("http")),
         ..Default::default()
     };
 

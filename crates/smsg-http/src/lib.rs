@@ -1002,6 +1002,13 @@ mod tests {
                 created_at: Utc::now(),
                 expires_at: None,
                 traceparent: None,
+                client_ref: None,
+                uid: None,
+                gid: None,
+                source_connector: None,
+                unit_rate_micros: 0,
+                total_charge_micros: 0,
+                tags: Default::default(),
             };
             engine
                 .message_log

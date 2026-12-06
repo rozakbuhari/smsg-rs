@@ -1,3 +1,4 @@
+use crate::cdr::{CdrEvent, CdrEventKind, CdrPipeline};
 use crate::cluster_ha::ClusterEsmeRouter;
 use crate::config::EngineConfig;
 use crate::throwers::{HttpDlrPayload, throw_http_dlr};
@@ -45,6 +46,7 @@ pub async fn handle_inbound_dlr<D: DlrStore>(
     dlr_store: &Arc<D>,
     smpp_registry: &Arc<SmppServerRegistry>,
     cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
+    cdr: &Arc<CdrPipeline>,
     config: &EngineConfig,
 ) {
     let parsed = match inbound {
@@ -80,6 +82,7 @@ pub async fn handle_inbound_dlr<D: DlrStore>(
                 stat = %receipt.stat,
                 "correlated inbound DLR receipt"
             );
+            emit_dlr_cdr(cdr, cid, &reg, &receipt);
             dispatch_dlr_receipt(&reg, &receipt, smpp_registry, cluster_esme_router, config).await;
         }
         Ok(None) => {
@@ -191,12 +194,65 @@ pub async fn dispatch_level1_dlr(
                     parent_msg_id,
                     origin: origin.clone(),
                     expiry_secs: 0,
+                    cdr_meta: None,
                 };
                 dispatch_dlr_receipt(&reg, &synthetic, smpp_registry, cluster_esme_router, config)
                     .await;
             }
         }
     }
+}
+
+/// Emits a [`CdrEventKind::DlrUpdated`] event for a correlated carrier delivery receipt.
+pub(crate) fn emit_dlr_cdr(
+    cdr: &CdrPipeline,
+    cid: &Cid,
+    reg: &DlrRegistration,
+    receipt: &DlrReceiptRecord,
+) {
+    if !cdr.is_enabled() {
+        return;
+    }
+    let meta = reg.cdr_meta.as_ref();
+    let source_connector = meta
+        .and_then(|m| m.source_connector.clone())
+        .unwrap_or_else(|| match &reg.origin {
+            DlrOrigin::Http { .. } => CompactString::const_new("http"),
+            DlrOrigin::Smpps { .. } => CompactString::const_new("smpps"),
+        });
+    let (source_addr, destination_addr) = match meta {
+        Some(m) => (m.source_addr.clone(), m.destination_addr.clone()),
+        None => match &reg.origin {
+            DlrOrigin::Smpps {
+                source_addr,
+                destination_addr,
+                ..
+            } => (source_addr.clone(), destination_addr.clone()),
+            DlrOrigin::Http { .. } => (CompactString::default(), CompactString::default()),
+        },
+    };
+    cdr.emit(CdrEvent {
+        kind: CdrEventKind::DlrUpdated,
+        ts: Utc::now(),
+        msg_id: reg.parent_msg_id,
+        server_msgid: (!receipt.id_smsc.is_empty()).then(|| receipt.id_smsc.clone()),
+        client_ref: meta.and_then(|m| m.client_ref.clone()),
+        uid: meta.and_then(|m| m.uid.clone()),
+        gid: meta.and_then(|m| m.gid.clone()),
+        source_connector,
+        routed_cid: Some(CompactString::new(cid.as_str())),
+        source_addr,
+        destination_addr,
+        parts: meta.map_or(1, |m| m.parts),
+        unit_rate_micros: meta.map_or(0, |m| m.unit_rate_micros),
+        total_charge_micros: meta.map_or(0, |m| m.total_charge_micros),
+        short_message: None,
+        status: receipt.stat.clone(),
+        status_code: None,
+        dlr_err: (!receipt.err.is_empty()).then(|| receipt.err.clone()),
+        trials: 0,
+        tags: meta.map(|m| m.tags.to_vec()).unwrap_or_default(),
+    });
 }
 
 /// Dispatches a correlated carrier DLR receipt to its registered HTTP or SMPP origin.

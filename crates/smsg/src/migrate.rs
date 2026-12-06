@@ -2717,6 +2717,7 @@ pub fn render_migrated_output(
                 security: Default::default(),
                 compat: Default::default(),
                 logging: Default::default(),
+                cdr: Default::default(),
                 telemetry: Default::default(),
                 bootstrap: report.snapshot.to_bootstrap_config(),
             };

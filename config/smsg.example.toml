@@ -69,6 +69,17 @@ log_privacy = true
 # Override via SMSG_AUDIT_LOG_PATH environment variable.
 # audit_log_path = "/var/log/smsg/audit.jsonl"
 
+# Optional structured CDR event stream & persistent submit_log store (zero overhead when enabled = false):
+# [cdr]
+# enabled = false
+# store_enabled = false
+# # Override via SMSG_CDR_JSONL_PATH environment variable.
+# # jsonl_path = "/var/log/smsg/cdr.jsonl"
+# nats_subject_prefix = "smsg.cdr"
+# retention_days = 30
+# # Include short_message in CDR events (still redacted when [logging].log_privacy = true).
+# log_body = true
+
 # Optional OpenTelemetry OTLP distributed tracing (zero overhead when otlp_endpoint is unset):
 # [telemetry]
 # # Override via OTEL_EXPORTER_OTLP_ENDPOINT environment variable.

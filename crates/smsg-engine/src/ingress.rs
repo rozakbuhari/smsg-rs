@@ -1,3 +1,4 @@
+use crate::cdr::{CdrEvent, CdrEventKind, CdrPipeline};
 use crate::config::EngineConfig;
 use crate::egress::ConnectorManager;
 use crate::interceptor::{
@@ -81,6 +82,10 @@ pub struct MtSubmitRequest {
     pub sar_ref: Option<u16>,
     /// Optional incoming W3C `traceparent` header value for distributed tracing.
     pub traceparent: Option<String>,
+    /// Optional caller correlation ID (e.g., campaign_id or gRPC `client_ref`).
+    pub client_ref: Option<CompactString>,
+    /// Optional fine-grained source connector label (`http`|`rest`|`v2`|`grpc`|`smpps`).
+    pub source_connector: Option<CompactString>,
 }
 
 /// Successful MT submission result.
@@ -197,6 +202,7 @@ pub(crate) struct IngressContext<'a> {
     pub connectors: &'a Arc<ConnectorManager>,
     pub interceptor_client: &'a Arc<InterceptorClient>,
     pub rate_limiters: &'a Arc<UserRateLimiters>,
+    pub cdr: &'a Arc<CdrPipeline>,
 }
 
 /// Executes the **9-step Jasmin-compatible MT submission pipeline**.
@@ -360,6 +366,29 @@ async fn execute_submit_mt_inner(
     // ── Step 9: MessageLog::append_ingress (abort charge on Err!) ──
     let msg_id = Uuid::now_v7();
     let total_parts = parts_count as u8;
+    let source_connector = req
+        .source_connector
+        .clone()
+        .unwrap_or_else(|| match source {
+            MtSource::Http => CompactString::const_new("http"),
+            MtSource::Smpps => CompactString::const_new("smpps"),
+        });
+    let unit_rate_micros = if billing_enabled {
+        route.rate.micros()
+    } else {
+        0
+    };
+    let total_charge_micros = if billing_enabled {
+        route
+            .rate
+            .checked_mul_parts(parts_count as u64)
+            .unwrap_or(Money::from_micros(i64::MAX))
+            .micros()
+    } else {
+        0
+    };
+    let uid_str = CompactString::new(user.uid.as_str());
+    let gid_str = CompactString::new(user.gid.as_str());
     let mut parts: SmallVec<[MtPart; 2]> = SmallVec::with_capacity(parts_count);
 
     for (idx, seg) in segments.into_iter().enumerate() {
@@ -397,6 +426,13 @@ async fn execute_submit_mt_inner(
             created_at: now,
             expires_at,
             traceparent: Some(traceparent.clone()),
+            client_ref: req.client_ref.clone(),
+            uid: Some(uid_str.clone()),
+            gid: Some(gid_str.clone()),
+            source_connector: Some(source_connector.clone()),
+            unit_rate_micros,
+            total_charge_micros,
+            tags: routable.tags.clone(),
         });
     }
 
@@ -446,6 +482,34 @@ async fn execute_submit_mt_inner(
     }
 
     ctx.connectors.notify_egress(&cid);
+
+    if ctx.cdr.is_enabled() {
+        let log_privacy = conn_cfg.log_privacy || ctx.config.log_privacy;
+        ctx.cdr.emit(CdrEvent {
+            kind: CdrEventKind::Submitted,
+            ts: now,
+            msg_id,
+            server_msgid: None,
+            client_ref: req.client_ref,
+            uid: Some(uid_str),
+            gid: Some(gid_str),
+            source_connector,
+            routed_cid: Some(CompactString::new(cid.as_str())),
+            source_addr: routable.source_addr,
+            destination_addr: routable.destination_addr,
+            parts: total_parts,
+            unit_rate_micros,
+            total_charge_micros,
+            short_message: ctx
+                .cdr
+                .format_short_message(&routable.short_message, log_privacy),
+            status: CompactString::const_new("SUBMITTED"),
+            status_code: None,
+            dlr_err: None,
+            trials: 0,
+            tags: routable.tags.into_vec(),
+        });
+    }
 
     Ok(MtSubmitResult {
         msg_id,

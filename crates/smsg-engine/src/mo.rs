@@ -1,3 +1,4 @@
+use crate::cdr::{CdrEvent, CdrEventKind, CdrPipeline};
 use crate::cluster_ha::ClusterEsmeRouter;
 use crate::config::EngineConfig;
 use crate::interceptor::{InterceptOutcome, InterceptorClient};
@@ -33,6 +34,7 @@ pub async fn handle_inbound_mo(
     mo_reassembler: &Arc<MoReassembler>,
     smpp_registry: &Arc<SmppServerRegistry>,
     cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
+    cdr: &Arc<CdrPipeline>,
     config: &EngineConfig,
 ) {
     let (mut routable, sar, service_type, raw_tlvs) = extract_routable_mo(cid, &inbound);
@@ -44,6 +46,31 @@ pub async fn handle_inbound_mo(
         content = %redact_content(&routable.short_message, config.log_privacy),
         "received inbound MO"
     );
+
+    if cdr.is_enabled() {
+        cdr.emit(CdrEvent {
+            kind: CdrEventKind::MoReceived,
+            ts: routable.datetime,
+            msg_id: Uuid::now_v7(),
+            server_msgid: None,
+            client_ref: None,
+            uid: None,
+            gid: None,
+            source_connector: CompactString::new(cid.as_str()),
+            routed_cid: Some(CompactString::new(cid.as_str())),
+            source_addr: routable.source_addr.clone(),
+            destination_addr: routable.destination_addr.clone(),
+            parts: 1,
+            unit_rate_micros: 0,
+            total_charge_micros: 0,
+            short_message: cdr.format_short_message(&routable.short_message, config.log_privacy),
+            status: CompactString::const_new("MO_RECEIVED"),
+            status_code: None,
+            dlr_err: None,
+            trials: 1,
+            tags: routable.tags.to_vec(),
+        });
+    }
 
     let snapshot = snapshots.load_full();
 

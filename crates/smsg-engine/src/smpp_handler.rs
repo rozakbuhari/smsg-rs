@@ -132,6 +132,8 @@ impl SmppServerHandler for EngineSmppServerHandler {
             custom_tlvs,
             sar_ref,
             traceparent: Some(TraceContext::new_root().to_traceparent()),
+            client_ref: None,
+            source_connector: Some(CompactString::const_new("smpps")),
         };
 
         map_submit_result(self.engine.submit_mt(MtSource::Smpps, req).await)
@@ -174,6 +176,8 @@ impl SmppServerHandler for EngineSmppServerHandler {
             custom_tlvs,
             sar_ref,
             traceparent: Some(TraceContext::new_root().to_traceparent()),
+            client_ref: None,
+            source_connector: Some(CompactString::const_new("smpps")),
         };
 
         map_submit_result(self.engine.submit_mt(MtSource::Smpps, req).await)

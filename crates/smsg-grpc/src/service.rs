@@ -205,6 +205,8 @@ fn map_submit_request(
         .map(CompactString::from)
         .collect();
 
+    let client_ref = (!req.client_ref.is_empty()).then(|| CompactString::from(req.client_ref));
+
     Ok(MtSubmitRequest {
         username: CompactString::from(username),
         password: Some(CompactString::from(password)),
@@ -226,6 +228,8 @@ fn map_submit_request(
         tags,
         custom_tlvs,
         traceparent,
+        client_ref,
+        source_connector: Some(CompactString::const_new("grpc")),
         ..Default::default()
     })
 }

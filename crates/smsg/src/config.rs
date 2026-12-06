@@ -6,7 +6,7 @@ use smsg_core::{
     BindMode, Cid, DlrMsgIdBase, Fid, Gid, Group, HttpConnector, HttpMethod, MoConnectorRef, Money,
     PasswordHash, SmppClientConfig, Uid, User, validate_username,
 };
-use smsg_engine::{EngineConfig, GatewayEngine};
+use smsg_engine::{CdrConfig, EngineConfig, GatewayEngine};
 use smsg_router::{FilterDef, MoRoute, MoRouteKind, MtRoute, MtRouteKind, WeightedTarget};
 use smsg_smpp::SmppServerConfig;
 use smsg_sms::{DlrPduMode, SplitMethod};
@@ -38,6 +38,8 @@ pub struct AppConfig {
     pub compat: CompatConfig,
     #[serde(default)]
     pub logging: LoggingConfig,
+    #[serde(default)]
+    pub cdr: CdrTomlConfig,
     #[serde(default)]
     pub telemetry: TelemetryConfig,
     #[serde(default)]
@@ -349,6 +351,50 @@ impl Default for LoggingConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CdrTomlConfig {
+    /// Master opt-in switch for structured CDR emission (default `false`: zero overhead).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Persist MT lifecycle rows in SQLite/PostgreSQL `submit_log` table.
+    #[serde(default)]
+    pub store_enabled: bool,
+    /// Optional append-only JSONL file path for streaming CDR events.
+    /// Overridden by `SMSG_CDR_JSONL_PATH` when set and non-empty.
+    #[serde(default)]
+    pub jsonl_path: Option<PathBuf>,
+    /// NATS subject prefix when running in cluster mode with NATS connected (default `smsg.cdr`).
+    #[serde(default = "default_cdr_nats_prefix")]
+    pub nats_subject_prefix: String,
+    /// Retention window in days for pruning old `submit_log` rows (`0` disables pruning).
+    #[serde(default = "default_cdr_retention_days")]
+    pub retention_days: u32,
+    /// Include `short_message` in CDR events (redacted when `logging.log_privacy = true`).
+    #[serde(default = "default_true")]
+    pub log_body: bool,
+}
+
+fn default_cdr_nats_prefix() -> String {
+    "smsg.cdr".to_owned()
+}
+
+fn default_cdr_retention_days() -> u32 {
+    30
+}
+
+impl Default for CdrTomlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            store_enabled: false,
+            jsonl_path: None,
+            nats_subject_prefix: default_cdr_nats_prefix(),
+            retention_days: default_cdr_retention_days(),
+            log_body: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetryConfig {
     /// Optional OTLP HTTP trace exporter endpoint (e.g. `http://127.0.0.1:4318/v1/traces`).
     /// Overridden by `OTEL_EXPORTER_OTLP_ENDPOINT` when set and non-empty.
@@ -568,6 +614,12 @@ impl AppConfig {
             cfg.logging.audit_log_path = Some(PathBuf::from(env_audit_path));
         }
 
+        if let Ok(env_cdr_jsonl) = std::env::var("SMSG_CDR_JSONL_PATH")
+            && !env_cdr_jsonl.is_empty()
+        {
+            cfg.cdr.jsonl_path = Some(PathBuf::from(env_cdr_jsonl));
+        }
+
         if let Ok(env_otlp) = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
             && !env_otlp.is_empty()
         {
@@ -694,6 +746,18 @@ impl AppConfig {
                 .audit_log_path
                 .clone()
                 .filter(|p| !p.as_os_str().is_empty()),
+            cdr: CdrConfig {
+                enabled: self.cdr.enabled,
+                store_enabled: self.cdr.store_enabled,
+                jsonl_path: self
+                    .cdr
+                    .jsonl_path
+                    .clone()
+                    .filter(|p| !p.as_os_str().is_empty()),
+                nats_subject_prefix: self.cdr.nats_subject_prefix.clone(),
+                retention_days: self.cdr.retention_days,
+                log_body: self.cdr.log_body,
+            },
             ..Default::default()
         })
     }

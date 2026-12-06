@@ -1,10 +1,11 @@
 use crate::standalone::config::open_sqlite_pool;
 use crate::{
-    BillingEvent, ChargeSpec, ConfigStore, DlrConfig, DlrKey, DlrOrigin, DlrReceiptRecord,
-    DlrRegistration, DlrStore, EgressDisposition, EgressOutcome, FastCharge, FilterRecord,
-    IngressEnvelope, InterceptorDirection, InterceptorRecord, Ledger, MessageLog, MoRouteRecord,
-    MtPart, MtRouteRecord, PartitionKey, QuotaOp, StandaloneConfigStore, StandaloneDlrStore,
-    StandaloneLedger, StandaloneMessageLog, WalConfig,
+    BillingEvent, CdrAnalyticsFilter, CdrStore, ChargeSpec, ConfigStore, DlrConfig, DlrKey,
+    DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition, EgressOutcome,
+    FastCharge, FilterRecord, IngressEnvelope, InterceptorDirection, InterceptorRecord, Ledger,
+    MessageLog, MoRouteRecord, MtPart, MtRouteRecord, PartitionKey, QuotaOp, StandaloneCdrStore,
+    StandaloneConfigStore, StandaloneDlrStore, StandaloneLedger, StandaloneMessageLog,
+    SubmitLogQuery, SubmitLogStatusUpdate, SubmitLogUpsert, WalConfig,
 };
 use bytes::Bytes;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -46,6 +47,13 @@ fn sample_part(cid: &str, priority: u8, parent: Uuid, part_no: u8) -> MtPart {
         created_at: Utc::now(),
         expires_at: None,
         traceparent: None,
+        client_ref: None,
+        uid: None,
+        gid: None,
+        source_connector: None,
+        unit_rate_micros: 0,
+        total_charge_micros: 0,
+        tags: smallvec![],
     }
 }
 
@@ -271,6 +279,7 @@ async fn dlr_out_of_order_and_duplicate_terminal_suppression() {
         parent_msg_id: msg_id,
         origin: sample_dlr_origin("smpp_01"),
         expiry_secs: 3600,
+        cdr_meta: None,
     };
 
     // 1. Out-of-order: carrier `deliver_sm` arrives BEFORE `submit_sm_resp`.
@@ -308,6 +317,7 @@ async fn dlr_out_of_order_and_duplicate_terminal_suppression() {
         parent_msg_id: Uuid::now_v7(),
         origin: sample_dlr_origin("smpp_01"),
         expiry_secs: 3600,
+        cdr_meta: None,
     };
     assert!(
         store
@@ -733,4 +743,269 @@ async fn standalone_dlq_list_filter_replay_and_purge() {
     assert_eq!(log.purge_dlq(None).await.unwrap(), 0);
 
     log.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_cdr_store_lifecycle_retries_filters_analytics_and_prune() {
+    let dir = tempdir().unwrap();
+    let pool = open_sqlite_pool(dir.path().join("cdr.db")).await.unwrap();
+    let store = StandaloneCdrStore::from_pool(pool).await.unwrap();
+
+    let day1 = chrono::DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let day2 = chrono::DateTime::parse_from_rfc3339("2026-12-02T14:30:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    // 1. Message 1: Submitted -> Acked (2 trials) -> DlrUpdated (DELIVRD)
+    let m1 = Uuid::now_v7();
+    store
+        .upsert_submit_log(&SubmitLogUpsert {
+            msg_id: m1,
+            server_msgid: None,
+            client_ref: Some(CompactString::new("camp-alpha")),
+            uid: Some(CompactString::new("u1")),
+            gid: Some(CompactString::new("g1")),
+            source_connector: CompactString::new("v2"),
+            routed_cid: Some(CompactString::new("smsc1")),
+            source_addr: CompactString::new("ACME"),
+            destination_addr: CompactString::new("6281111111"),
+            parts: 2,
+            unit_rate_micros: 25_000,
+            total_charge_micros: 50_000,
+            short_message: Some("** 10 byte content **".to_owned()),
+            status: CompactString::new("SUBMITTED"),
+            status_code: None,
+            dlr_err: None,
+            trials: 0,
+            increment_trials: false,
+            tags: vec![CompactString::new("otp")],
+            ts: day1,
+        })
+        .await
+        .unwrap();
+
+    let row = store.get_submit_log(m1).await.unwrap().unwrap();
+    assert_eq!(row.status, "SUBMITTED");
+    assert_eq!(row.trials, 0);
+    assert_eq!(row.client_ref.as_deref(), Some("camp-alpha"));
+
+    // Acked attempt 1
+    store
+        .upsert_submit_log(&SubmitLogUpsert {
+            msg_id: m1,
+            server_msgid: Some(CompactString::new("SMSC-1")),
+            client_ref: Some(CompactString::new("camp-alpha")),
+            uid: Some(CompactString::new("u1")),
+            gid: Some(CompactString::new("g1")),
+            source_connector: CompactString::new("v2"),
+            routed_cid: Some(CompactString::new("smsc1")),
+            source_addr: CompactString::new("ACME"),
+            destination_addr: CompactString::new("6281111111"),
+            parts: 2,
+            unit_rate_micros: 25_000,
+            total_charge_micros: 50_000,
+            short_message: Some("** 10 byte content **".to_owned()),
+            status: CompactString::new("ESME_ROK"),
+            status_code: Some(CompactString::new("0x00000000")),
+            dlr_err: None,
+            trials: 1,
+            increment_trials: true,
+            tags: vec![CompactString::new("otp")],
+            ts: day1 + ChronoDuration::seconds(1),
+        })
+        .await
+        .unwrap();
+
+    // Acked second part / retry increments trials -> 2
+    store
+        .upsert_submit_log(&SubmitLogUpsert {
+            msg_id: m1,
+            server_msgid: Some(CompactString::new("SMSC-1")),
+            client_ref: Some(CompactString::new("camp-alpha")),
+            uid: Some(CompactString::new("u1")),
+            gid: Some(CompactString::new("g1")),
+            source_connector: CompactString::new("v2"),
+            routed_cid: Some(CompactString::new("smsc1")),
+            source_addr: CompactString::new("ACME"),
+            destination_addr: CompactString::new("6281111111"),
+            parts: 2,
+            unit_rate_micros: 25_000,
+            total_charge_micros: 50_000,
+            short_message: Some("** 10 byte content **".to_owned()),
+            status: CompactString::new("ESME_ROK"),
+            status_code: Some(CompactString::new("0x00000000")),
+            dlr_err: None,
+            trials: 2,
+            increment_trials: true,
+            tags: vec![CompactString::new("otp")],
+            ts: day1 + ChronoDuration::seconds(2),
+        })
+        .await
+        .unwrap();
+
+    let row = store.get_submit_log(m1).await.unwrap().unwrap();
+    assert_eq!(row.status, "ESME_ROK");
+    assert_eq!(row.trials, 2);
+    assert_eq!(row.server_msgid.as_deref(), Some("SMSC-1"));
+
+    // DlrUpdated -> DELIVRD
+    let updated = store
+        .update_submit_status(&SubmitLogStatusUpdate {
+            msg_id: m1,
+            server_msgid: Some(CompactString::new("SMSC-1")),
+            status: CompactString::new("DELIVRD"),
+            status_code: None,
+            dlr_err: Some(CompactString::new("000")),
+            trials: None,
+            ts: day1 + ChronoDuration::seconds(5),
+        })
+        .await
+        .unwrap();
+    assert!(updated);
+    let row = store.get_submit_log(m1).await.unwrap().unwrap();
+    assert_eq!(row.status, "DELIVRD");
+    assert_eq!(row.dlr_err.as_deref(), Some("000"));
+    assert_eq!(row.trials, 2);
+
+    // 2. Message 2 (day1): Submitted -> Acked (stays sent/ESME_ROK)
+    let m2 = Uuid::now_v7();
+    store
+        .upsert_submit_log(&SubmitLogUpsert {
+            msg_id: m2,
+            server_msgid: Some(CompactString::new("SMSC-2")),
+            client_ref: Some(CompactString::new("camp-alpha")),
+            uid: Some(CompactString::new("u1")),
+            gid: Some(CompactString::new("g1")),
+            source_connector: CompactString::new("http"),
+            routed_cid: Some(CompactString::new("smsc1")),
+            source_addr: CompactString::new("ACME"),
+            destination_addr: CompactString::new("6282222222"),
+            parts: 1,
+            unit_rate_micros: 10_000,
+            total_charge_micros: 10_000,
+            short_message: None,
+            status: CompactString::new("ESME_ROK"),
+            status_code: Some(CompactString::new("0x00000000")),
+            dlr_err: None,
+            trials: 1,
+            increment_trials: true,
+            tags: vec![],
+            ts: day1 + ChronoDuration::seconds(10),
+        })
+        .await
+        .unwrap();
+
+    // 3. Message 3 (day2): Submitted -> DeadLettered
+    let m3 = Uuid::now_v7();
+    store
+        .upsert_submit_log(&SubmitLogUpsert {
+            msg_id: m3,
+            server_msgid: None,
+            client_ref: Some(CompactString::new("camp-beta")),
+            uid: Some(CompactString::new("u2")),
+            gid: Some(CompactString::new("g2")),
+            source_connector: CompactString::new("grpc"),
+            routed_cid: Some(CompactString::new("smsc2")),
+            source_addr: CompactString::new("BANK"),
+            destination_addr: CompactString::new("6283333333"),
+            parts: 1,
+            unit_rate_micros: 20_000,
+            total_charge_micros: 20_000,
+            short_message: None,
+            status: CompactString::new("SUBMITTED"),
+            status_code: None,
+            dlr_err: None,
+            trials: 0,
+            increment_trials: false,
+            tags: vec![],
+            ts: day2,
+        })
+        .await
+        .unwrap();
+    store
+        .update_submit_status(&SubmitLogStatusUpdate {
+            msg_id: m3,
+            server_msgid: None,
+            status: CompactString::new("DEAD_LETTER"),
+            status_code: Some(CompactString::new("0x00000058")),
+            dlr_err: Some(CompactString::new("EsmeRthrottled")),
+            trials: Some(3),
+            ts: day2 + ChronoDuration::seconds(30),
+        })
+        .await
+        .unwrap();
+
+    // Query filtering & pagination
+    let all = store
+        .query_submit_logs(&SubmitLogQuery {
+            limit: 2,
+            offset: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(all.total, 3);
+    assert_eq!(all.items.len(), 2);
+    assert_eq!(all.items[0].msg_id, m3); // newest first
+
+    let by_ref = store
+        .query_submit_logs(&SubmitLogQuery {
+            client_ref: Some("camp-alpha".into()),
+            status: Some("delivrd".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_ref.total, 1);
+    assert_eq!(by_ref.items[0].msg_id, m1);
+
+    // Analytics summary (global and filtered)
+    let summary = store
+        .analytics_summary(&CdrAnalyticsFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(summary.total_messages, 3);
+    assert_eq!(summary.delivered, 1);
+    assert_eq!(summary.sent, 1);
+    assert_eq!(summary.failed, 1);
+    assert_eq!(summary.total_charge_micros, 80_000);
+
+    let g1_summary = store
+        .analytics_summary(&CdrAnalyticsFilter {
+            gid: Some("g1".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(g1_summary.total_messages, 2);
+    assert_eq!(g1_summary.delivered, 1);
+    assert_eq!(g1_summary.sent, 1);
+    assert_eq!(g1_summary.failed, 0);
+    assert_eq!(g1_summary.total_charge_micros, 60_000);
+
+    // Analytics daily
+    let daily = store
+        .analytics_daily(&CdrAnalyticsFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(daily.len(), 2);
+    assert_eq!(daily[0].date, "2026-12-01");
+    assert_eq!(daily[0].total_messages, 2);
+    assert_eq!(daily[0].delivered, 1);
+    assert_eq!(daily[0].sent, 1);
+    assert_eq!(daily[1].date, "2026-12-02");
+    assert_eq!(daily[1].total_messages, 1);
+    assert_eq!(daily[1].failed, 1);
+
+    // Retention prune
+    let pruned = store.prune_before(day2).await.unwrap();
+    assert_eq!(pruned, 2);
+    let remaining = store
+        .query_submit_logs(&SubmitLogQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(remaining.total, 1);
+    assert_eq!(remaining.items[0].msg_id, m3);
 }

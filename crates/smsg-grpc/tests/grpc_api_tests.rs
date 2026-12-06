@@ -6,14 +6,14 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use smsg_core::{Cid, Gid, Group, Money, PasswordHash, SmppClientConfig, Uid, User};
-use smsg_engine::{EngineConfig, GatewayEngine};
+use smsg_engine::{CdrConfig, EngineConfig, GatewayEngine};
 use smsg_grpc::proto::smsg_gateway_client::SmsgGatewayClient;
 use smsg_grpc::proto::{
     BalanceRequest, PingRequest, RateRequest, SubmitBatchRequest, SubmitRequest,
 };
 use smsg_grpc::{bind_reuseport_listener, serve_grpc_listener};
 use smsg_router::{FilterDef, MtRoute, MtRouteKind};
-use smsg_store::{ConfigStore, MtRouteRecord};
+use smsg_store::{CdrStore, ConfigStore, MtRouteRecord, SubmitLogQuery};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -117,9 +117,13 @@ struct TestHarness {
 
 impl TestHarness {
     async fn start() -> Self {
+        Self::start_with_config(EngineConfig::default()).await
+    }
+
+    async fn start_with_config(cfg: EngineConfig) -> Self {
         let (smsc_port, smsc_cancel) = spawn_mock_smsc().await;
         let dir = TempDir::new().expect("tempdir");
-        let engine = GatewayEngine::open(dir.path(), EngineConfig::default())
+        let engine = GatewayEngine::open(dir.path(), cfg)
             .await
             .expect("open engine");
 
@@ -408,6 +412,74 @@ async fn grpc_ping_balance_rate_submit_batch_and_stream_2000() {
     for i in 0..STREAM_COUNT {
         assert!(seen_refs.contains(&format!("stream-{i}")));
     }
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_submit_propagates_client_ref_into_cdr_and_submit_log() {
+    let cfg = EngineConfig {
+        log_privacy: true,
+        cdr: CdrConfig {
+            enabled: true,
+            store_enabled: true,
+            log_body: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let harness = TestHarness::start_with_config(cfg).await;
+    let endpoint = format!("http://{}", harness.addr);
+    let mut client = SmsgGatewayClient::connect(endpoint)
+        .await
+        .expect("connect gRPC client");
+
+    let resp = client
+        .submit(with_basic_auth(
+            SubmitRequest {
+                client_ref: "grpc-campaign-99".to_owned(),
+                to: "628111222333".to_owned(),
+                from: Some("ACME".to_owned()),
+                content: Some("gRPC secret OTP".to_owned()),
+                ..Default::default()
+            },
+            "alice",
+            "secret123",
+        ))
+        .await
+        .expect("gRPC submit")
+        .into_inner();
+    assert!(!resp.message_id.is_empty());
+
+    let store = harness.engine.cdr.store().expect("cdr store").clone();
+    let mut matched = None;
+    for _ in 0..100 {
+        harness.engine.cdr.flush().await;
+        let page = store
+            .query_submit_logs(&SubmitLogQuery {
+                client_ref: Some("grpc-campaign-99".to_owned()),
+                status: Some("ESME_ROK".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("query");
+        if let Some(item) = page.items.into_iter().next() {
+            matched = Some(item);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let entry = matched.expect("gRPC submission should be logged and acked in submit_log");
+    assert_eq!(entry.client_ref.as_deref(), Some("grpc-campaign-99"));
+    assert_eq!(entry.source_connector, "grpc");
+    assert_eq!(entry.status, "ESME_ROK");
+    assert_eq!(entry.status_code.as_deref(), Some("0x00000000"));
+    assert_eq!(entry.trials, 1);
+    assert_eq!(
+        entry.short_message.as_deref(),
+        Some("** 15 byte content **")
+    );
 
     harness.shutdown().await;
 }

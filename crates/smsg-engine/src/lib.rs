@@ -3,6 +3,7 @@
 //! interceptors, SSRF protection, and SMPP server handler integration.
 
 pub mod audit;
+pub mod cdr;
 pub mod cluster_ha;
 pub mod config;
 pub mod dlr;
@@ -16,8 +17,9 @@ pub mod smpp_handler;
 pub mod throwers;
 
 pub use audit::{AuditEvent, AuditLogger};
+pub use cdr::{CdrEvent, CdrEventKind, CdrPipeline, format_status_code};
 pub use cluster_ha::{ClusterEsmeRouter, ConnectorLeaseController};
-pub use config::EngineConfig;
+pub use config::{CdrConfig, EngineConfig};
 pub use egress::{ConnectorManager, submit_error_retrial_policy};
 pub use ingress::{
     BalanceResult, HttpApiStats, MtSource, MtSubmitRequest, MtSubmitResult, RateCheckResult,
@@ -47,9 +49,10 @@ use smsg_router::{
 use smsg_smpp::{SmppServerRegistry, SmppServerStats};
 use smsg_sms::MoReassembler;
 use smsg_store::{
-    AnyConfigStore, AnyDlrStore, AnyLedger, AnyMessageLog, ChargeSpec, ConfigStore, DlrConfig,
-    DlrStore, InterceptorDirection, Ledger, StandaloneConfigStore, StandaloneDlrStore,
-    StandaloneLedger, StandaloneMessageLog, WalConfig, open_sqlite_pool,
+    AnyCdrStore, AnyConfigStore, AnyDlrStore, AnyLedger, AnyMessageLog, CdrStore, ChargeSpec,
+    ClusterCdrStore, ConfigStore, DlrConfig, DlrStore, InterceptorDirection, Ledger,
+    StandaloneCdrStore, StandaloneConfigStore, StandaloneDlrStore, StandaloneLedger,
+    StandaloneMessageLog, WalConfig, open_sqlite_pool,
 };
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -75,6 +78,7 @@ pub struct GatewayEngine {
     pub smpp_stats: Arc<SmppServerStats>,
     pub http_stats: Arc<HttpApiStats>,
     pub audit: Arc<AuditLogger>,
+    pub cdr: Arc<CdrPipeline>,
     pub interceptor_client: Arc<InterceptorClient>,
     pub mo_reassembler: Arc<MoReassembler>,
     pub cluster_mode: bool,
@@ -110,6 +114,19 @@ impl GatewayEngine {
         ledger: Arc<AnyLedger>,
         config_store: Arc<AnyConfigStore>,
     ) -> Arc<Self> {
+        let cdr = Arc::new(CdrPipeline::new(config.cdr.clone(), None, None));
+        Self::new_with_backends_and_cdr(config, message_log, dlr_store, ledger, config_store, cdr)
+    }
+
+    /// Constructs a [`GatewayEngine`] with an explicit [`CdrPipeline`] (e.g. backed by SQLite/PostgreSQL).
+    pub fn new_with_backends_and_cdr(
+        config: EngineConfig,
+        message_log: Arc<AnyMessageLog>,
+        dlr_store: Arc<AnyDlrStore>,
+        ledger: Arc<AnyLedger>,
+        config_store: Arc<AnyConfigStore>,
+        cdr: Arc<CdrPipeline>,
+    ) -> Arc<Self> {
         let snapshots = Arc::new(SnapshotStore::default());
         {
             let log_ref = message_log.clone();
@@ -137,6 +154,7 @@ impl GatewayEngine {
             smpp_registry.clone(),
             interceptor_client.clone(),
             mo_reassembler.clone(),
+            cdr.clone(),
             config.clone(),
         ));
 
@@ -153,6 +171,7 @@ impl GatewayEngine {
             smpp_stats,
             http_stats,
             audit,
+            cdr,
             interceptor_client,
             mo_reassembler,
             cluster_mode: false,
@@ -162,19 +181,23 @@ impl GatewayEngine {
             cancel,
         });
 
-        // Spawn lightweight background housekeeping (MO reassembly TTL + DLR hourly eviction).
+        // Spawn lightweight background housekeeping (MO reassembly TTL, DLR hourly eviction,
+        // ledger checkpointing, and optional CDR retention pruning).
         let bg_cancel = engine.cancel.clone();
         let bg_reassembler = engine.mo_reassembler.clone();
         let bg_dlr = engine.dlr_store.clone();
         let bg_ledger = engine.ledger.clone();
         let bg_log = engine.message_log.clone();
+        let bg_cdr = engine.cdr.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut ticks: u64 = 0;
             loop {
                 tokio::select! {
                     _ = bg_cancel.cancelled() => break,
                     _ = interval.tick() => {
+                        ticks = ticks.wrapping_add(1);
                         let _ = bg_reassembler.evict_expired();
                         let _ = bg_dlr.evict_expired_hours().await;
                         let wal_seq = bg_log.last_wal_seq();
@@ -182,6 +205,17 @@ impl GatewayEngine {
                             && bg_ledger.checkpoint(wal_seq).await.is_ok()
                         {
                             bg_log.advance_checkpoint(wal_seq);
+                        }
+                        // Prune expired CDR rows once per hour (120 * 30s) when configured.
+                        if ticks.is_multiple_of(120)
+                            && bg_cdr.retention_days() > 0
+                            && let Some(store) = bg_cdr.store()
+                        {
+                            let cutoff = chrono::Utc::now()
+                                - chrono::Duration::days(i64::from(bg_cdr.retention_days()));
+                            if let Err(err) = store.prune_before(cutoff).await {
+                                warn!(error = %err, "CDR retention prune failed");
+                            }
                         }
                     }
                 }
@@ -212,6 +246,14 @@ impl GatewayEngine {
                 .await
                 .map_err(|e| GatewayError::Internal(format!("failed to init config store: {e}")))?,
         );
+        let cdr_store = if config.cdr.enabled && config.cdr.store_enabled {
+            let store = StandaloneCdrStore::from_pool(pool.clone())
+                .await
+                .map_err(|e| GatewayError::Internal(format!("failed to init CDR store: {e}")))?;
+            Some(AnyCdrStore::standalone(Arc::new(store)))
+        } else {
+            None
+        };
         let ledger = Arc::new(
             StandaloneLedger::from_pool(pool)
                 .await
@@ -268,7 +310,15 @@ impl GatewayEngine {
                 .map_err(|e| GatewayError::Internal(format!("failed to open DLR store: {e}")))?,
         );
 
-        let engine = Self::new(config, message_log, dlr_store, ledger, config_store);
+        let cdr = Arc::new(CdrPipeline::new(config.cdr.clone(), cdr_store, None));
+        let engine = Self::new_with_backends_and_cdr(
+            config,
+            AnyMessageLog::standalone(message_log),
+            AnyDlrStore::standalone(dlr_store),
+            AnyLedger::standalone(ledger),
+            AnyConfigStore::standalone(config_store),
+            cdr,
+        );
         engine.reload_snapshot().await?;
         Ok(engine)
     }
@@ -297,6 +347,21 @@ impl GatewayEngine {
         let smpp_stats = Arc::new(SmppServerStats::new());
         let http_stats = Arc::new(HttpApiStats::default());
         let audit = Arc::new(AuditLogger::new(config.audit_log_path.as_deref()));
+        let cdr_store = if config.cdr.enabled && config.cdr.store_enabled {
+            let store = ClusterCdrStore::new(stores.pg_pool.clone())
+                .await
+                .map_err(|e| {
+                    GatewayError::Internal(format!("failed to init cluster CDR store: {e}"))
+                })?;
+            Some(AnyCdrStore::cluster(Arc::new(store)))
+        } else {
+            None
+        };
+        let cdr = Arc::new(CdrPipeline::new(
+            config.cdr.clone(),
+            cdr_store,
+            Some(stores.nats.clone()),
+        ));
         let interceptor_client = Arc::new(InterceptorClient::new_with_signing(
             config.allow_private_webhooks,
             config.allowed_webhook_cidrs.clone(),
@@ -314,6 +379,7 @@ impl GatewayEngine {
             smpp_registry.clone(),
             interceptor_client.clone(),
             mo_reassembler.clone(),
+            cdr.clone(),
             config.clone(),
         ));
 
@@ -354,6 +420,7 @@ impl GatewayEngine {
             smpp_stats,
             http_stats,
             audit,
+            cdr,
             interceptor_client,
             mo_reassembler,
             cluster_mode: true,
@@ -441,17 +508,30 @@ impl GatewayEngine {
             }
         });
 
-        // Spawn lightweight MO reassembly TTL housekeeping.
+        // Spawn lightweight MO reassembly TTL & optional CDR retention housekeeping.
         let bg_cancel = engine.cancel.clone();
         let bg_reassembler = engine.mo_reassembler.clone();
+        let bg_cdr = engine.cdr.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut ticks: u64 = 0;
             loop {
                 tokio::select! {
                     _ = bg_cancel.cancelled() => break,
                     _ = interval.tick() => {
+                        ticks = ticks.wrapping_add(1);
                         let _ = bg_reassembler.evict_expired();
+                        if ticks.is_multiple_of(120)
+                            && bg_cdr.retention_days() > 0
+                            && let Some(store) = bg_cdr.store()
+                        {
+                            let cutoff = chrono::Utc::now()
+                                - chrono::Duration::days(i64::from(bg_cdr.retention_days()));
+                            if let Err(err) = store.prune_before(cutoff).await {
+                                warn!(error = %err, "cluster CDR retention prune failed");
+                            }
+                        }
                     }
                 }
             }
@@ -659,6 +739,7 @@ impl GatewayEngine {
         }
         self.cancel.cancel();
         self.connectors.shutdown_all().await;
+        self.cdr.shutdown().await;
         let wal_seq = self.message_log.last_wal_seq();
         if let Err(err) = self.ledger.checkpoint(wal_seq).await {
             warn!(error = %err, "failed to checkpoint ledger on shutdown");
@@ -684,6 +765,7 @@ impl GatewayEngine {
             connectors: &self.connectors,
             interceptor_client: &self.interceptor_client,
             rate_limiters: &self.rate_limiters,
+            cdr: &self.cdr,
         }
     }
 }

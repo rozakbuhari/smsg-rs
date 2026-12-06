@@ -44,6 +44,13 @@ fn make_envelope(cid: &Cid) -> IngressEnvelope {
             created_at: Utc::now(),
             expires_at: None,
             traceparent: None,
+            client_ref: None,
+            uid: None,
+            gid: None,
+            source_connector: None,
+            unit_rate_micros: 0,
+            total_charge_micros: 0,
+            tags: smallvec![],
         }],
         charge: None,
         dlr_origin: None,
@@ -141,6 +148,7 @@ fn bench_dlr_out_of_order_correlation(c: &mut Criterion) {
                         traceparent: None,
                     },
                     expiry_secs: 3600,
+                    cdr_meta: None,
                 };
                 let _ = store.on_receipt(key.clone(), receipt).await.unwrap();
                 let _ = store.on_submit_resp(key, reg).await.unwrap();

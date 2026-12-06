@@ -101,6 +101,27 @@ pub struct MtPart {
     /// Optional W3C `traceparent` header propagated across ingress -> queue -> egress -> DLR.
     #[serde(default)]
     pub traceparent: Option<String>,
+    /// Optional caller correlation ID (e.g., campaign_id or gRPC `client_ref`).
+    #[serde(default)]
+    pub client_ref: Option<CompactString>,
+    /// Submitting user ID for CDR correlation across egress/DLQ.
+    #[serde(default)]
+    pub uid: Option<CompactString>,
+    /// Submitting group ID for CDR correlation across egress/DLQ.
+    #[serde(default)]
+    pub gid: Option<CompactString>,
+    /// Fine-grained ingress source connector (`http`|`rest`|`v2`|`grpc`|`smpps`).
+    #[serde(default)]
+    pub source_connector: Option<CompactString>,
+    /// Unit rate in micro-units per part for CDR correlation.
+    #[serde(default)]
+    pub unit_rate_micros: i64,
+    /// Total submission charge in micro-units for CDR correlation.
+    #[serde(default)]
+    pub total_charge_micros: i64,
+    /// Message tags propagated to CDR events.
+    #[serde(default)]
+    pub tags: SmallVec<[CompactString; 4]>,
 }
 
 /// Atomic ingress submission envelope containing 1..N segments plus optional billing/DLR metadata.
@@ -180,12 +201,29 @@ impl DlrKey {
     }
 }
 
+/// Optional CDR correlation metadata stored alongside a DLR registration when CDR is enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DlrCdrMeta {
+    pub uid: Option<CompactString>,
+    pub gid: Option<CompactString>,
+    pub client_ref: Option<CompactString>,
+    pub source_connector: Option<CompactString>,
+    pub source_addr: CompactString,
+    pub destination_addr: CompactString,
+    pub parts: u8,
+    pub unit_rate_micros: i64,
+    pub total_charge_micros: i64,
+    pub tags: SmallVec<[CompactString; 4]>,
+}
+
 /// DLR metadata registered when an upstream `submit_sm_resp` succeeds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DlrRegistration {
     pub parent_msg_id: Uuid,
     pub origin: DlrOrigin,
     pub expiry_secs: u64,
+    #[serde(default)]
+    pub cdr_meta: Option<DlrCdrMeta>,
 }
 
 /// Parsed carrier delivery receipt fields.
@@ -525,4 +563,165 @@ pub trait ConfigStore: Send + Sync + 'static {
         direction: InterceptorDirection,
         order: u32,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
+}
+
+/// Persisted `submit_log` row tracking an MT message through its lifecycle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitLogEntry {
+    pub msg_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_msgid: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ref: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<CompactString>,
+    pub source_connector: CompactString,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routed_cid: Option<CompactString>,
+    pub source_addr: CompactString,
+    pub destination_addr: CompactString,
+    pub parts: u8,
+    pub unit_rate_micros: i64,
+    pub total_charge_micros: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_message: Option<String>,
+    pub status: CompactString,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dlr_err: Option<CompactString>,
+    pub trials: u32,
+    #[serde(default)]
+    pub tags: Vec<CompactString>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Upsert payload for `Submitted` / `Acked` (or fallback `DeadLettered`) CDR lifecycle events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitLogUpsert {
+    pub msg_id: Uuid,
+    pub server_msgid: Option<CompactString>,
+    pub client_ref: Option<CompactString>,
+    pub uid: Option<CompactString>,
+    pub gid: Option<CompactString>,
+    pub source_connector: CompactString,
+    pub routed_cid: Option<CompactString>,
+    pub source_addr: CompactString,
+    pub destination_addr: CompactString,
+    pub parts: u8,
+    pub unit_rate_micros: i64,
+    pub total_charge_micros: i64,
+    pub short_message: Option<String>,
+    pub status: CompactString,
+    pub status_code: Option<CompactString>,
+    pub dlr_err: Option<CompactString>,
+    pub trials: u32,
+    pub increment_trials: bool,
+    pub tags: Vec<CompactString>,
+    pub ts: DateTime<Utc>,
+}
+
+/// Status update payload for `DlrUpdated` and `DeadLettered` CDR lifecycle events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitLogStatusUpdate {
+    pub msg_id: Uuid,
+    pub server_msgid: Option<CompactString>,
+    pub status: CompactString,
+    pub status_code: Option<CompactString>,
+    pub dlr_err: Option<CompactString>,
+    pub trials: Option<u32>,
+    pub ts: DateTime<Utc>,
+}
+
+/// Filter and pagination criteria for querying `submit_log`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitLogQuery {
+    pub uid: Option<String>,
+    pub gid: Option<String>,
+    pub cid: Option<String>,
+    pub status: Option<String>,
+    pub destination_addr: Option<String>,
+    pub client_ref: Option<String>,
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+/// Paginated `submit_log` query result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitLogPage {
+    pub total: u64,
+    pub limit: usize,
+    pub offset: usize,
+    pub items: Vec<SubmitLogEntry>,
+}
+
+/// Filter criteria for `submit_log` analytics aggregations.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdrAnalyticsFilter {
+    pub gid: Option<String>,
+    pub uid: Option<String>,
+    pub client_ref: Option<String>,
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+}
+
+/// Aggregated CDR summary counts and spend.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdrAnalyticsSummary {
+    pub total_messages: u64,
+    pub delivered: u64,
+    pub sent: u64,
+    pub failed: u64,
+    pub total_charge_micros: i64,
+}
+
+/// Per-day aggregated CDR counts and spend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyCdrStats {
+    pub date: String,
+    pub total_messages: u64,
+    pub delivered: u64,
+    pub sent: u64,
+    pub failed: u64,
+    pub total_charge_micros: i64,
+}
+
+/// Persistent CDR `submit_log` & analytics store (SQLite standalone / PostgreSQL cluster).
+pub trait CdrStore: Send + Sync + 'static {
+    fn upsert_submit_log(
+        &self,
+        entry: &SubmitLogUpsert,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+
+    fn update_submit_status(
+        &self,
+        update: &SubmitLogStatusUpdate,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    fn get_submit_log(
+        &self,
+        msg_id: Uuid,
+    ) -> impl Future<Output = StoreResult<Option<SubmitLogEntry>>> + Send;
+
+    fn query_submit_logs(
+        &self,
+        query: &SubmitLogQuery,
+    ) -> impl Future<Output = StoreResult<SubmitLogPage>> + Send;
+
+    fn analytics_summary(
+        &self,
+        filter: &CdrAnalyticsFilter,
+    ) -> impl Future<Output = StoreResult<CdrAnalyticsSummary>> + Send;
+
+    fn analytics_daily(
+        &self,
+        filter: &CdrAnalyticsFilter,
+    ) -> impl Future<Output = StoreResult<Vec<DailyCdrStats>>> + Send;
+
+    fn prune_before(&self, cutoff: DateTime<Utc>) -> impl Future<Output = StoreResult<u64>> + Send;
 }

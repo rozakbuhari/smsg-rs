@@ -251,6 +251,7 @@ async fn handle_secure_send(
         password: Some(CompactString::new(password)),
         peer_ip: peer_ip_opt(&extensions),
         traceparent: extract_traceparent(&headers),
+        source_connector: Some(CompactString::const_new("rest")),
         ..Default::default()
     };
 
@@ -383,6 +384,7 @@ async fn handle_secure_sendbatch(
         password: Some(CompactString::new(&password)),
         peer_ip,
         traceparent: Some(batch_traceparent.clone()),
+        source_connector: Some(CompactString::const_new("rest")),
         ..Default::default()
     };
     if let Err(err) = apply_mt_json_map(&mut base_req, &payload.globals, false, true) {

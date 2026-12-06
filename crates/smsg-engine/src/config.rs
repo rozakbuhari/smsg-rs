@@ -3,6 +3,54 @@ use serde::{Deserialize, Serialize};
 use smsg_sms::{DlrPduMode, SplitMethod};
 use std::path::PathBuf;
 
+/// Runtime configuration for the opt-in structured CDR event stream and `submit_log` store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdrConfig {
+    /// Master switch for CDR event emission (default `false`: zero overhead when disabled).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Persist MT lifecycle rows in SQLite (standalone) or PostgreSQL (cluster) `submit_log`.
+    #[serde(default)]
+    pub store_enabled: bool,
+    /// Optional append-only JSONL file path for streaming CDR events.
+    #[serde(default)]
+    pub jsonl_path: Option<PathBuf>,
+    /// NATS subject prefix when running in cluster mode with NATS connected (default `smsg.cdr`).
+    #[serde(default = "default_cdr_nats_prefix")]
+    pub nats_subject_prefix: String,
+    /// Retention window in days for pruning old `submit_log` rows (`0` disables pruning).
+    #[serde(default = "default_cdr_retention_days")]
+    pub retention_days: u32,
+    /// Include `short_message` in CDR events (still redacted when `log_privacy = true`).
+    #[serde(default = "default_true")]
+    pub log_body: bool,
+}
+
+fn default_cdr_nats_prefix() -> String {
+    "smsg.cdr".to_owned()
+}
+
+fn default_cdr_retention_days() -> u32 {
+    30
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for CdrConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            store_enabled: false,
+            jsonl_path: None,
+            nats_subject_prefix: default_cdr_nats_prefix(),
+            retention_days: default_cdr_retention_days(),
+            log_body: true,
+        }
+    }
+}
+
 /// Core runtime configuration for [`crate::GatewayEngine`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
@@ -48,6 +96,9 @@ pub struct EngineConfig {
     /// Optional append-only JSONL file path for structured security & control-plane audit logs.
     #[serde(default)]
     pub audit_log_path: Option<PathBuf>,
+    /// Opt-in structured CDR event stream and persistent `submit_log` settings.
+    #[serde(default)]
+    pub cdr: CdrConfig,
 }
 
 impl Default for EngineConfig {
@@ -73,6 +124,7 @@ impl Default for EngineConfig {
             jasmin_rest_quirks: true,
             webhook_signing_secret: None,
             audit_log_path: None,
+            cdr: CdrConfig::default(),
         }
     }
 }

@@ -1,6 +1,9 @@
+use crate::cdr::{CdrEvent, CdrEventKind, CdrPipeline, format_status_code};
 use crate::cluster_ha::ClusterEsmeRouter;
 use crate::config::EngineConfig;
-use crate::dlr::{dispatch_dlr_receipt, dispatch_level1_dlr, handle_inbound_dlr, is_inbound_dlr};
+use crate::dlr::{
+    dispatch_dlr_receipt, dispatch_level1_dlr, emit_dlr_cdr, handle_inbound_dlr, is_inbound_dlr,
+};
 use crate::interceptor::InterceptorClient;
 use crate::mo::handle_inbound_mo;
 use crate::privacy::redact_content;
@@ -16,8 +19,9 @@ use smsg_smpp::{
 use smsg_sms::{MoReassembler, normalize_smsc_id};
 use smsg_store::traits::ArrivalSignal;
 use smsg_store::{
-    AnyDlrStore, AnyLedger, AnyMessageLog, BillingEvent, DlrKey, DlrRegistration, DlrStore,
-    EgressDisposition, EgressOutcome, LeasedPart, Ledger, MessageLog, MtPart, PartitionKey,
+    AnyDlrStore, AnyLedger, AnyMessageLog, BillingEvent, DlrCdrMeta, DlrKey, DlrRegistration,
+    DlrStore, EgressDisposition, EgressOutcome, LeasedPart, Ledger, MessageLog, MtPart,
+    PartitionKey,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -75,6 +79,7 @@ pub struct ConnectorManager {
     smpp_registry: Arc<SmppServerRegistry>,
     interceptor_client: Arc<InterceptorClient>,
     mo_reassembler: Arc<MoReassembler>,
+    cdr: Arc<CdrPipeline>,
     engine_config: EngineConfig,
 }
 
@@ -88,6 +93,7 @@ impl ConnectorManager {
         smpp_registry: Arc<SmppServerRegistry>,
         interceptor_client: Arc<InterceptorClient>,
         mo_reassembler: Arc<MoReassembler>,
+        cdr: Arc<CdrPipeline>,
         engine_config: EngineConfig,
     ) -> Self {
         Self {
@@ -102,6 +108,7 @@ impl ConnectorManager {
             smpp_registry,
             interceptor_client,
             mo_reassembler,
+            cdr,
             engine_config,
         }
     }
@@ -227,6 +234,7 @@ impl ConnectorManager {
             let interceptor_client = self.interceptor_client.clone();
             let mo_reassembler = self.mo_reassembler.clone();
             let router_in = esme_router.clone();
+            let cdr_in = self.cdr.clone();
             let engine_cfg = self.engine_config.clone();
             let in_cancel = cancel.clone();
 
@@ -246,6 +254,7 @@ impl ConnectorManager {
                                     &dlr_store,
                                     &smpp_registry,
                                     router_in.as_ref(),
+                                    &cdr_in,
                                     &engine_cfg,
                                 ).await;
                             } else {
@@ -257,6 +266,7 @@ impl ConnectorManager {
                                     &mo_reassembler,
                                     &smpp_registry,
                                     router_in.as_ref(),
+                                    &cdr_in,
                                     &engine_cfg,
                                 ).await;
                             }
@@ -279,6 +289,7 @@ impl ConnectorManager {
         let ledger = self.ledger.clone();
         let smpp_registry = self.smpp_registry.clone();
         let router_egress = esme_router;
+        let cdr_egress = self.cdr.clone();
         let engine_cfg = self.engine_config.clone();
 
         let egress_task = tokio::spawn(async move {
@@ -293,6 +304,7 @@ impl ConnectorManager {
                 ledger,
                 smpp_registry,
                 router_egress,
+                cdr_egress,
                 engine_cfg,
             )
             .await;
@@ -394,6 +406,7 @@ impl ConnectorManager {
         let interceptor_client = self.interceptor_client.clone();
         let mo_reassembler = self.mo_reassembler.clone();
         let router_in = esme_router.clone();
+        let cdr_in = self.cdr.clone();
         let engine_cfg = self.engine_config.clone();
         let in_cancel = cancel.clone();
 
@@ -413,6 +426,7 @@ impl ConnectorManager {
                                 &dlr_store,
                                 &smpp_registry,
                                 router_in.as_ref(),
+                                &cdr_in,
                                 &engine_cfg,
                             ).await;
                         } else {
@@ -424,6 +438,7 @@ impl ConnectorManager {
                                 &mo_reassembler,
                                 &smpp_registry,
                                 router_in.as_ref(),
+                                &cdr_in,
                                 &engine_cfg,
                             ).await;
                         }
@@ -443,6 +458,7 @@ impl ConnectorManager {
         let dlr_store = self.dlr_store.clone();
         let ledger = self.ledger.clone();
         let smpp_registry = self.smpp_registry.clone();
+        let cdr_egress = self.cdr.clone();
         let engine_cfg = self.engine_config.clone();
 
         let egress_task = tokio::spawn(async move {
@@ -457,6 +473,7 @@ impl ConnectorManager {
                 ledger,
                 smpp_registry,
                 esme_router,
+                cdr_egress,
                 engine_cfg,
             )
             .await;
@@ -545,6 +562,7 @@ struct EgressWorkerCtx {
     ledger: Arc<AnyLedger>,
     smpp_registry: Arc<SmppServerRegistry>,
     cluster_esme_router: Option<Arc<ClusterEsmeRouter>>,
+    cdr: Arc<CdrPipeline>,
     engine_cfg: EngineConfig,
 }
 
@@ -560,6 +578,7 @@ async fn run_connector_egress_worker(
     ledger: Arc<AnyLedger>,
     smpp_registry: Arc<SmppServerRegistry>,
     cluster_esme_router: Option<Arc<ClusterEsmeRouter>>,
+    cdr: Arc<CdrPipeline>,
     engine_cfg: EngineConfig,
 ) {
     let total_window = ((cfg.max_window as usize).max(1)) * handles.len().max(1);
@@ -583,6 +602,7 @@ async fn run_connector_egress_worker(
         ledger,
         smpp_registry,
         cluster_esme_router,
+        cdr,
         engine_cfg,
     });
 
@@ -694,6 +714,7 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
     let ledger = &ctx.ledger;
     let smpp_registry = &ctx.smpp_registry;
     let cluster_esme_router = ctx.cluster_esme_router.as_ref();
+    let cdr = &ctx.cdr;
     let engine_cfg = &ctx.engine_cfg;
     let part = &leased.part;
 
@@ -717,6 +738,15 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
             settle_late_bill: None,
         };
         let _ = message_log.settle_egress(disp).await;
+        emit_dead_letter_cdr(
+            cdr,
+            &leased,
+            cfg,
+            engine_cfg,
+            None,
+            CompactString::const_new("validity_expired"),
+            leased.attempts,
+        );
         if let Some(ref origin) = leased.dlr_origin {
             dispatch_level1_dlr(
                 part.parent_msg_id,
@@ -741,6 +771,7 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
             message_log,
             smpp_registry,
             cluster_esme_router,
+            cdr,
             engine_cfg,
         )
         .await;
@@ -776,6 +807,7 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
                     ledger,
                     smpp_registry,
                     cluster_esme_router,
+                    cdr,
                     engine_cfg,
                 )
                 .await;
@@ -787,6 +819,7 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
                     message_log,
                     smpp_registry,
                     cluster_esme_router,
+                    cdr,
                     engine_cfg,
                 )
                 .await;
@@ -800,6 +833,7 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
                 message_log,
                 smpp_registry,
                 cluster_esme_router,
+                cdr,
                 engine_cfg,
             )
             .await;
@@ -817,6 +851,7 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
                 message_log,
                 smpp_registry,
                 cluster_esme_router,
+                cdr,
                 engine_cfg,
             )
             .await;
@@ -894,6 +929,47 @@ fn build_submit_sm_pdu(part: &MtPart) -> SubmitSm {
     }
 }
 
+fn emit_dead_letter_cdr(
+    cdr: &CdrPipeline,
+    leased: &LeasedPart,
+    cfg: &SmppClientConfig,
+    engine_cfg: &EngineConfig,
+    status_code: Option<CompactString>,
+    reason: CompactString,
+    trials: u32,
+) {
+    if !cdr.is_enabled() {
+        return;
+    }
+    let part = &leased.part;
+    let log_privacy = cfg.log_privacy || engine_cfg.log_privacy;
+    cdr.emit(CdrEvent {
+        kind: CdrEventKind::DeadLettered,
+        ts: Utc::now(),
+        msg_id: part.parent_msg_id,
+        server_msgid: None,
+        client_ref: part.client_ref.clone(),
+        uid: part.uid.clone(),
+        gid: part.gid.clone(),
+        source_connector: part
+            .source_connector
+            .clone()
+            .unwrap_or_else(|| CompactString::const_new("http")),
+        routed_cid: Some(CompactString::new(cfg.cid.as_str())),
+        source_addr: part.source_addr.clone(),
+        destination_addr: part.destination_addr.clone(),
+        parts: part.total_parts,
+        unit_rate_micros: part.unit_rate_micros,
+        total_charge_micros: part.total_charge_micros,
+        short_message: cdr.format_short_message(&part.short_message, log_privacy),
+        status: CompactString::const_new("DEAD_LETTER"),
+        status_code,
+        dlr_err: Some(reason),
+        trials,
+        tags: part.tags.to_vec(),
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_submit_success(
     leased: &LeasedPart,
@@ -904,9 +980,40 @@ async fn handle_submit_success(
     ledger: &Arc<AnyLedger>,
     smpp_registry: &Arc<SmppServerRegistry>,
     cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
+    cdr: &Arc<CdrPipeline>,
     engine_cfg: &EngineConfig,
 ) {
     let part = &leased.part;
+
+    // 0. Emit Acked CDR event (before any early-DLR replay so ordering is Submitted -> Acked -> DlrUpdated).
+    if cdr.is_enabled() {
+        let log_privacy = cfg.log_privacy || engine_cfg.log_privacy;
+        cdr.emit(CdrEvent {
+            kind: CdrEventKind::Acked,
+            ts: Utc::now(),
+            msg_id: part.parent_msg_id,
+            server_msgid: (!raw_smsc_id.is_empty()).then(|| raw_smsc_id.clone()),
+            client_ref: part.client_ref.clone(),
+            uid: part.uid.clone(),
+            gid: part.gid.clone(),
+            source_connector: part
+                .source_connector
+                .clone()
+                .unwrap_or_else(|| CompactString::const_new("http")),
+            routed_cid: Some(CompactString::new(cfg.cid.as_str())),
+            source_addr: part.source_addr.clone(),
+            destination_addr: part.destination_addr.clone(),
+            parts: part.total_parts,
+            unit_rate_micros: part.unit_rate_micros,
+            total_charge_micros: part.total_charge_micros,
+            short_message: cdr.format_short_message(&part.short_message, log_privacy),
+            status: CompactString::const_new("ESME_ROK"),
+            status_code: Some(format_status_code(0)),
+            dlr_err: None,
+            trials: leased.attempts.saturating_add(1),
+            tags: part.tags.to_vec(),
+        });
+    }
 
     // 1. Register DLR correlation & replay any stashed early receipts.
     if part.registered_delivery != 0
@@ -915,10 +1022,23 @@ async fn handle_submit_success(
     {
         let canonical_id = normalize_smsc_id(&raw_smsc_id, DlrMsgIdBase::Same);
         let key = DlrKey::new(cfg.cid.clone(), canonical_id);
+        let cdr_meta = cdr.is_enabled().then(|| DlrCdrMeta {
+            uid: part.uid.clone(),
+            gid: part.gid.clone(),
+            client_ref: part.client_ref.clone(),
+            source_connector: part.source_connector.clone(),
+            source_addr: part.source_addr.clone(),
+            destination_addr: part.destination_addr.clone(),
+            parts: part.total_parts,
+            unit_rate_micros: part.unit_rate_micros,
+            total_charge_micros: part.total_charge_micros,
+            tags: part.tags.clone(),
+        });
         let reg = DlrRegistration {
             parent_msg_id: part.parent_msg_id,
             origin: origin.clone(),
             expiry_secs: cfg.dlr_expiry_secs,
+            cdr_meta,
         };
         match dlr_store.on_submit_resp(key, reg.clone()).await {
             Ok(early_receipts) => {
@@ -929,6 +1049,7 @@ async fn handle_submit_success(
                         stat = %receipt.stat,
                         "replaying stashed early DLR receipt"
                     );
+                    emit_dlr_cdr(cdr, &cfg.cid, &reg, &receipt);
                     dispatch_dlr_receipt(
                         &reg,
                         &receipt,
@@ -1002,6 +1123,7 @@ async fn handle_submit_remote_error(
     message_log: &Arc<AnyMessageLog>,
     smpp_registry: &Arc<SmppServerRegistry>,
     cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
+    cdr: &Arc<CdrPipeline>,
     engine_cfg: &EngineConfig,
 ) {
     let part = &leased.part;
@@ -1051,6 +1173,15 @@ async fn handle_submit_remote_error(
         settle_late_bill: None,
     };
     let _ = message_log.settle_egress(disp).await;
+    emit_dead_letter_cdr(
+        cdr,
+        leased,
+        cfg,
+        engine_cfg,
+        Some(format_status_code(status.as_u32())),
+        status_name.clone(),
+        leased.attempts.saturating_add(1),
+    );
 
     if let Some(ref origin) = leased.dlr_origin {
         dispatch_level1_dlr(
@@ -1067,12 +1198,14 @@ async fn handle_submit_remote_error(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_not_ready(
     leased: &LeasedPart,
     cfg: &SmppClientConfig,
     message_log: &Arc<AnyMessageLog>,
     smpp_registry: &Arc<SmppServerRegistry>,
     cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
+    cdr: &Arc<CdrPipeline>,
     engine_cfg: &EngineConfig,
 ) {
     let part = &leased.part;
@@ -1099,6 +1232,15 @@ async fn handle_not_ready(
             settle_late_bill: None,
         };
         let _ = message_log.settle_egress(disp).await;
+        emit_dead_letter_cdr(
+            cdr,
+            leased,
+            cfg,
+            engine_cfg,
+            None,
+            CompactString::const_new("submit_not_ready_max_age"),
+            leased.attempts.saturating_add(1),
+        );
         if let Some(ref origin) = leased.dlr_origin {
             dispatch_level1_dlr(
                 part.parent_msg_id,

@@ -1,3 +1,6 @@
+#[path = "admin_logs.rs"]
+mod admin_logs;
+
 use axum::Router;
 use axum::extract::{ConnectInfo, Extension, Path, Query, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
@@ -183,8 +186,14 @@ pub fn router_with_cors(
             "/admin/interceptors/mo/{order}",
             delete(delete_mo_interceptor),
         )
-        // Audit, Cluster, DLQ & Stats
+        // Audit, Logs, Analytics, Cluster, DLQ & Stats
         .route("/admin/audit", get(list_audit_events))
+        .route("/admin/logs", get(admin_logs::list_logs))
+        .route(
+            "/admin/analytics/summary",
+            get(admin_logs::analytics_summary),
+        )
+        .route("/admin/analytics/daily", get(admin_logs::analytics_daily))
         .route("/admin/cluster", get(get_cluster_info))
         .route("/admin/dlq", get(list_dlq).delete(purge_dlq))
         .route("/admin/dlq/{id}/replay", post(replay_dlq))

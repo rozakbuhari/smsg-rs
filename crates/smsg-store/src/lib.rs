@@ -4,22 +4,25 @@ pub mod error;
 pub mod standalone;
 pub mod traits;
 
-pub use backend::{AnyConfigStore, AnyDlrStore, AnyLedger, AnyMessageLog};
+pub use backend::{AnyCdrStore, AnyConfigStore, AnyDlrStore, AnyLedger, AnyMessageLog};
 pub use cluster::{
-    CLUSTER_CONFIG_CHANGED_SUBJECT, ClusterConfigStore, ClusterDlrStore, ClusterLedger,
-    ClusterMessageLog, ClusterQueuePayload, ClusterStoreConfig, ClusterStores, ConfigChangeEvent,
-    connect_cluster_stores, init_pg_config_schema, init_pg_ledger_schema,
+    CLUSTER_CONFIG_CHANGED_SUBJECT, ClusterCdrStore, ClusterConfigStore, ClusterDlrStore,
+    ClusterLedger, ClusterMessageLog, ClusterQueuePayload, ClusterStoreConfig, ClusterStores,
+    ConfigChangeEvent, connect_cluster_stores, init_pg_cdr_schema, init_pg_config_schema,
+    init_pg_ledger_schema,
 };
 pub use error::{StoreError, StoreResult};
 pub use standalone::{
-    DlrConfig, RecoveryReport, StandaloneConfigStore, StandaloneDlrStore, StandaloneLedger,
-    StandaloneMessageLog, WalConfig, open_sqlite_pool,
+    DlrConfig, RecoveryReport, StandaloneCdrStore, StandaloneConfigStore, StandaloneDlrStore,
+    StandaloneLedger, StandaloneMessageLog, WalConfig, init_cdr_schema, open_sqlite_pool,
 };
 pub use traits::{
-    BillingEvent, ChargeReservation, ChargeSpec, ChargeToken, ConfigStore, DlqEntry, DlrKey,
-    DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition, EgressOutcome,
-    FastCharge, FilterRecord, IngressEnvelope, InterceptorDirection, InterceptorRecord, LeasedPart,
-    Ledger, MessageLog, MoRouteRecord, MtPart, MtRouteRecord, PartitionKey, QuotaOp, RecordId,
+    BillingEvent, CdrAnalyticsFilter, CdrAnalyticsSummary, CdrStore, ChargeReservation, ChargeSpec,
+    ChargeToken, ConfigStore, DailyCdrStats, DlqEntry, DlrCdrMeta, DlrKey, DlrOrigin,
+    DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition, EgressOutcome, FastCharge,
+    FilterRecord, IngressEnvelope, InterceptorDirection, InterceptorRecord, LeasedPart, Ledger,
+    MessageLog, MoRouteRecord, MtPart, MtRouteRecord, PartitionKey, QuotaOp, RecordId,
+    SubmitLogEntry, SubmitLogPage, SubmitLogQuery, SubmitLogStatusUpdate, SubmitLogUpsert,
 };
 
 #[cfg(test)]

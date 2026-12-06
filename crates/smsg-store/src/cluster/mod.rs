@@ -1,8 +1,10 @@
+pub mod cdr;
 pub mod config;
 pub mod dlr;
 pub mod ledger;
 pub mod log;
 
+pub use cdr::{ClusterCdrStore, init_pg_cdr_schema};
 pub use config::{
     CLUSTER_CONFIG_CHANGED_SUBJECT, ClusterConfigStore, ConfigChangeEvent, init_pg_config_schema,
 };

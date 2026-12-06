@@ -1,14 +1,20 @@
-use crate::cluster::{ClusterConfigStore, ClusterDlrStore, ClusterLedger, ClusterMessageLog};
+use crate::cluster::{
+    ClusterCdrStore, ClusterConfigStore, ClusterDlrStore, ClusterLedger, ClusterMessageLog,
+};
 use crate::error::StoreResult;
 use crate::standalone::{
-    StandaloneConfigStore, StandaloneDlrStore, StandaloneLedger, StandaloneMessageLog,
+    StandaloneCdrStore, StandaloneConfigStore, StandaloneDlrStore, StandaloneLedger,
+    StandaloneMessageLog,
 };
 use crate::traits::{
-    ArrivalSignal, BillingEvent, ChargeReservation, ChargeSpec, ConfigStore, DlqEntry, DlrKey,
-    DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition, FastCharge,
-    FilterRecord, IngressEnvelope, InterceptorDirection, InterceptorRecord, LeasedPart, Ledger,
-    MessageLog, MoRouteRecord, MtRouteRecord, PartitionKey, QuotaOp, RecordId,
+    ArrivalSignal, BillingEvent, CdrAnalyticsFilter, CdrAnalyticsSummary, CdrStore,
+    ChargeReservation, ChargeSpec, ConfigStore, DailyCdrStats, DlqEntry, DlrKey, DlrOrigin,
+    DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition, FastCharge, FilterRecord,
+    IngressEnvelope, InterceptorDirection, InterceptorRecord, LeasedPart, Ledger, MessageLog,
+    MoRouteRecord, MtRouteRecord, PartitionKey, QuotaOp, RecordId, SubmitLogEntry, SubmitLogPage,
+    SubmitLogQuery, SubmitLogStatusUpdate, SubmitLogUpsert,
 };
+use chrono::{DateTime, Utc};
 use smallvec::SmallVec;
 use smsg_core::{
     Cid, Fid, GatewayError, Gid, Group, HttpConnector, MtQuotas, PasswordHash, SmppClientConfig,
@@ -563,6 +569,79 @@ impl ConfigStore for AnyConfigStore {
         match self {
             Self::Standalone(s) => s.delete_interceptor(direction, order).await,
             Self::Cluster(c) => c.delete_interceptor(direction, order).await,
+        }
+    }
+}
+
+/// Zero-cost polymorphic CDR `submit_log` and analytics store.
+pub enum AnyCdrStore {
+    Standalone(Arc<StandaloneCdrStore>),
+    Cluster(Arc<ClusterCdrStore>),
+}
+
+impl AnyCdrStore {
+    pub fn standalone(store: Arc<StandaloneCdrStore>) -> Arc<Self> {
+        Arc::new(Self::Standalone(store))
+    }
+
+    pub fn cluster(store: Arc<ClusterCdrStore>) -> Arc<Self> {
+        Arc::new(Self::Cluster(store))
+    }
+}
+
+impl CdrStore for AnyCdrStore {
+    async fn upsert_submit_log(&self, entry: &SubmitLogUpsert) -> StoreResult<()> {
+        match self {
+            Self::Standalone(s) => s.upsert_submit_log(entry).await,
+            Self::Cluster(c) => c.upsert_submit_log(entry).await,
+        }
+    }
+
+    async fn update_submit_status(&self, update: &SubmitLogStatusUpdate) -> StoreResult<bool> {
+        match self {
+            Self::Standalone(s) => s.update_submit_status(update).await,
+            Self::Cluster(c) => c.update_submit_status(update).await,
+        }
+    }
+
+    async fn get_submit_log(&self, msg_id: Uuid) -> StoreResult<Option<SubmitLogEntry>> {
+        match self {
+            Self::Standalone(s) => s.get_submit_log(msg_id).await,
+            Self::Cluster(c) => c.get_submit_log(msg_id).await,
+        }
+    }
+
+    async fn query_submit_logs(&self, query: &SubmitLogQuery) -> StoreResult<SubmitLogPage> {
+        match self {
+            Self::Standalone(s) => s.query_submit_logs(query).await,
+            Self::Cluster(c) => c.query_submit_logs(query).await,
+        }
+    }
+
+    async fn analytics_summary(
+        &self,
+        filter: &CdrAnalyticsFilter,
+    ) -> StoreResult<CdrAnalyticsSummary> {
+        match self {
+            Self::Standalone(s) => s.analytics_summary(filter).await,
+            Self::Cluster(c) => c.analytics_summary(filter).await,
+        }
+    }
+
+    async fn analytics_daily(
+        &self,
+        filter: &CdrAnalyticsFilter,
+    ) -> StoreResult<Vec<DailyCdrStats>> {
+        match self {
+            Self::Standalone(s) => s.analytics_daily(filter).await,
+            Self::Cluster(c) => c.analytics_daily(filter).await,
+        }
+    }
+
+    async fn prune_before(&self, cutoff: DateTime<Utc>) -> StoreResult<u64> {
+        match self {
+            Self::Standalone(s) => s.prune_before(cutoff).await,
+            Self::Cluster(c) => c.prune_before(cutoff).await,
         }
     }
 }

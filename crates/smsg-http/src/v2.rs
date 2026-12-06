@@ -118,6 +118,7 @@ async fn handle_v2_send(
         password: Some(CompactString::new(password)),
         peer_ip: peer_ip_opt(&extensions),
         traceparent: extract_traceparent(&headers),
+        source_connector: Some(CompactString::const_new("v2")),
         ..Default::default()
     };
 
@@ -251,6 +252,7 @@ async fn handle_v2_batch(
             password: Some(CompactString::new(&password)),
             peer_ip,
             traceparent: Some(batch_traceparent.clone()),
+            source_connector: Some(CompactString::const_new("v2")),
             ..Default::default()
         };
 
