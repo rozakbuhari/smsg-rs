@@ -165,6 +165,35 @@ pub fn stat_to_message_state(stat: &str) -> u8 {
     }
 }
 
+/// Default 3-digit SMPP DLR `err` code for synthetic or TLV-only receipts without a carrier `err`.
+///
+/// Mirrors the canonical SMPP message state numbers (`DELIVRD` -> `"000"`, `ENROUTE` -> `"001"`,
+/// `EXPIRED` -> `"003"`, `DELETED` -> `"004"`, `UNDELIV` -> `"005"`, `ACCEPTD` -> `"006"`,
+/// `UNKNOWN` -> `"007"`, `REJECTD` -> `"008"`, `SKIPPED` -> `"009"`).
+#[inline]
+pub fn default_dlr_err_for_stat(stat: &str) -> &'static str {
+    match stat_to_message_state(stat) {
+        0 | 2 => "000",
+        1 => "001",
+        3 => "003",
+        4 => "004",
+        5 => "005",
+        6 => "006",
+        8 => "008",
+        9 => "009",
+        _ => "007",
+    }
+}
+
+/// Default 3-digit SMPP DLR `dlvrd` count for synthetic or TLV-only receipts without a carrier `dlvrd`.
+#[inline]
+pub fn default_dlr_dlvrd_for_stat(stat: &str) -> &'static str {
+    match stat_to_message_state(stat) {
+        1 | 2 | 6 | 7 => "001",
+        _ => "000",
+    }
+}
+
 /// Parse an inbound SMPP Delivery Receipt from `short_message`, optional `message_payload` TLV,
 /// and optional `receipted_message_id` / `message_state` TLVs.
 ///
@@ -538,5 +567,32 @@ mod tests {
         assert!(data.short_message.is_none());
         assert_eq!(data.message_state, 5);
         assert_eq!(data.esm_class, 0x04);
+    }
+
+    #[test]
+    fn default_dlr_err_and_dlvrd_match_canonical_smpp_states() {
+        let cases = [
+            ("DELIVRD", "000", "001"),
+            ("ENROUTE", "001", "001"),
+            ("EXPIRED", "003", "000"),
+            ("DELETED", "004", "000"),
+            ("UNDELIV", "005", "000"),
+            ("ACCEPTD", "006", "001"),
+            ("UNKNOWN", "007", "001"),
+            ("REJECTD", "008", "000"),
+            ("SKIPPED", "009", "000"),
+        ];
+        for (stat, expected_err, expected_dlvrd) in cases {
+            assert_eq!(
+                default_dlr_err_for_stat(stat),
+                expected_err,
+                "err mismatch for {stat}"
+            );
+            assert_eq!(
+                default_dlr_dlvrd_for_stat(stat),
+                expected_dlvrd,
+                "dlvrd mismatch for {stat}"
+            );
+        }
     }
 }

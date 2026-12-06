@@ -373,6 +373,9 @@ async fn smpps_two_phase_billing_ok_failure_and_insufficient_quotas() {
     let parsed = parse_dlr(&nack.short_message, None, None, None).expect("parse NACK DLR");
     assert_eq!(parsed.stat.as_str(), "UNDELIV");
     assert_eq!(parsed.id.as_str(), msg_id.as_str());
+    assert_eq!(parsed.sub.as_str(), "001");
+    assert_eq!(parsed.dlvrd.as_str(), "000");
+    assert_eq!(parsed.err.as_str(), "005");
 
     let uid_fail = Uid::new_unchecked("u_bill_fail");
     let q_fail = engine.ledger.get_quotas(&uid_fail).unwrap();

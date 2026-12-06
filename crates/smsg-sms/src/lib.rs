@@ -19,7 +19,8 @@ pub use gsm0338::{
 pub use reassembly::{DEFAULT_REASSEMBLY_TTL, MoReassembler, MultipartHeader, detect_multipart};
 pub use receipt::{
     DlrPduMode, ESM_CLASS_DELIVERY_RECEIPT, OutboundReceipt, OutboundReceiptParams, ParsedDlr,
-    build_outbound_receipt, is_final_dlr_state, message_state_to_stat, normalize_dlr_stat,
-    normalize_smsc_id, parse_dlr, stat_to_message_state,
+    build_outbound_receipt, default_dlr_dlvrd_for_stat, default_dlr_err_for_stat,
+    is_final_dlr_state, message_state_to_stat, normalize_dlr_stat, normalize_smsc_id, parse_dlr,
+    stat_to_message_state,
 };
 pub use split::{ESM_CLASS_UDHI, SmsSegment, SplitMethod, segment_limits, split_sms};

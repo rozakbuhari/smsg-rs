@@ -8,8 +8,9 @@ use smsg_smpp::{
     DataSm, DeliverError, DeliverSm, InboundPdu, SmppServerRegistry, Tlv, find_tlv, tlv_tag,
 };
 use smsg_sms::{
-    ESM_CLASS_DELIVERY_RECEIPT, OutboundReceiptParams, build_outbound_receipt, is_final_dlr_state,
-    normalize_smsc_id, parse_dlr,
+    ESM_CLASS_DELIVERY_RECEIPT, OutboundReceiptParams, build_outbound_receipt,
+    default_dlr_dlvrd_for_stat, default_dlr_err_for_stat, is_final_dlr_state, normalize_smsc_id,
+    parse_dlr,
 };
 use smsg_store::{DlrKey, DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore};
 use std::sync::Arc;
@@ -161,28 +162,28 @@ pub async fn dispatch_level1_dlr(
             });
         }
         DlrOrigin::Smpps { .. } => {
-            let synthetic_params = if is_success && config.smpp_receipt_on_success_submit_sm_resp {
-                Some(("ACCEPTD", "001", "000", false))
+            let synthetic_stat = if is_success && config.smpp_receipt_on_success_submit_sm_resp {
+                Some(("ACCEPTD", false))
             } else if !is_success {
                 let stat = if message_status.eq_ignore_ascii_case("EXPIRED") {
                     "EXPIRED"
                 } else {
                     "UNDELIV"
                 };
-                Some((stat, "000", "001", true))
+                Some((stat, true))
             } else {
                 None
             };
-            if let Some((stat, dlvrd, err_code, is_final)) = synthetic_params {
+            if let Some((stat, is_final)) = synthetic_stat {
                 let now_str = Utc::now().format("%y%m%d%H%M").to_string();
                 let synthetic = DlrReceiptRecord {
                     id_smsc: CompactString::new(smsc_msg_id),
                     sub: CompactString::const_new("001"),
-                    dlvrd: CompactString::const_new(dlvrd),
+                    dlvrd: CompactString::const_new(default_dlr_dlvrd_for_stat(stat)),
                     submit_date: CompactString::new(&now_str),
                     done_date: CompactString::new(&now_str),
                     stat: CompactString::const_new(stat),
-                    err: CompactString::const_new(err_code),
+                    err: CompactString::const_new(default_dlr_err_for_stat(stat)),
                     text: CompactString::default(),
                     is_final,
                 };
@@ -261,6 +262,33 @@ pub async fn dispatch_dlr_receipt(
             }
 
             let msg_id_str = reg.parent_msg_id.to_string();
+            let now_str = Utc::now().format("%y%m%d%H%M").to_string();
+            let is_missing = |s: &str| s.is_empty() || s.eq_ignore_ascii_case("ND");
+            let sub = if is_missing(receipt.sub.as_str()) {
+                "001"
+            } else {
+                receipt.sub.as_str()
+            };
+            let dlvrd = if is_missing(receipt.dlvrd.as_str()) {
+                default_dlr_dlvrd_for_stat(receipt.stat.as_str())
+            } else {
+                receipt.dlvrd.as_str()
+            };
+            let err = if is_missing(receipt.err.as_str()) {
+                default_dlr_err_for_stat(receipt.stat.as_str())
+            } else {
+                receipt.err.as_str()
+            };
+            let submit_date = if is_missing(receipt.submit_date.as_str()) {
+                now_str.as_str()
+            } else {
+                receipt.submit_date.as_str()
+            };
+            let done_date = if is_missing(receipt.done_date.as_str()) {
+                now_str.as_str()
+            } else {
+                receipt.done_date.as_str()
+            };
             let outbound = build_outbound_receipt(OutboundReceiptParams {
                 original_source_addr: source_addr.as_str(),
                 original_source_ton: *source_addr_ton,
@@ -270,11 +298,11 @@ pub async fn dispatch_dlr_receipt(
                 original_dest_npi: *dest_addr_npi,
                 message_id: &msg_id_str,
                 stat: receipt.stat.as_str(),
-                err: receipt.err.as_str(),
-                sub: receipt.sub.as_str(),
-                dlvrd: receipt.dlvrd.as_str(),
-                submit_date: receipt.submit_date.as_str(),
-                done_date: receipt.done_date.as_str(),
+                err,
+                sub,
+                dlvrd,
+                submit_date,
+                done_date,
                 text: receipt.text.as_str(),
                 mode: config.dlr_pdu_mode,
             });
