@@ -253,6 +253,7 @@ export SMSG_ADMIN_URL="http://127.0.0.1:8991"
 export SMSG_ADMIN_TOKEN="dev-secret-token"
 smsgctl stats
 smsgctl connectors list
+smsgctl routes add-mt --order 20 --kind weighted --target carrier_a=70 --target carrier_b=30 --rate 0.01 --filter dst:^628
 smsgctl routes test --direction mt --username demo --to 628123456789 --content "hello"
 smsgctl dlq list --limit 50
 smsgctl shell   # interactive jcli-style REPL

@@ -1,10 +1,12 @@
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use compact_str::CompactString;
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use smsg_core::{
-    Group, HttpConnector, MoConnectorRef, Money, MtCredential, MtQuotas, SmppClientConfig, User,
+    Cid, Gid, Group, HttpConnector, MoConnectorRef, Money, MtCredential, MtQuotas,
+    SmppClientConfig, Uid, User,
 };
 use smsg_router::{
     FilterDef, MoRoute, MoRouteKind, MtRoute, MtRouteKind, WeightedTarget, weight_share_percent,
@@ -209,12 +211,63 @@ impl std::fmt::Display for RouteDirection {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RouteKindArg {
+    Default,
+    Static,
+    #[value(alias = "random-roundrobin", alias = "random_roundrobin")]
+    Roundrobin,
+    Failover,
+    Weighted,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum RoutesCommand {
     /// List all Mobile-Terminated (MT) routes.
     ListMt,
     /// List all Mobile-Originated (MO) routes.
     ListMo,
+    /// Create or update an MT route.
+    AddMt {
+        /// Route order (`0` is reserved for `default`; `> 0` for all other route kinds).
+        #[arg(long)]
+        order: u32,
+        /// Routing strategy (`default`, `static`, `roundrobin`, `failover`, `weighted`).
+        #[arg(long, value_enum)]
+        kind: RouteKindArg,
+        /// Connector ID(s) for default, static, roundrobin, or failover routes (repeatable).
+        #[arg(long = "connector", alias = "cid")]
+        connectors: Vec<String>,
+        /// Weighted targets in `cid=weight` format for weighted routes (repeatable, e.g. carrier_a=70).
+        #[arg(long = "target")]
+        targets: Vec<String>,
+        /// Unit rate in currency units (e.g. 0.01).
+        #[arg(long, default_value_t = 0.0)]
+        rate: f64,
+        /// Filter spec (repeatable): `dst:<regex>`, `src:<regex>`, `msg:<regex>`, `user:<uid>`,
+        /// `group:<gid>`, `tag:<tag>`, `prefix:<p1,p2>`, `transparent`, or raw FilterDef JSON.
+        #[arg(long = "filter")]
+        filters: Vec<String>,
+    },
+    /// Create or update an MO route.
+    AddMo {
+        /// Route order (`0` is reserved for `default`; `> 0` for all other route kinds).
+        #[arg(long)]
+        order: u32,
+        /// Routing strategy (`default`, `static`, `roundrobin`, `failover`, `weighted`).
+        #[arg(long, value_enum)]
+        kind: RouteKindArg,
+        /// Connector spec(s) (`http:<cid>` or `smpps:<user>`) for non-weighted routes (repeatable).
+        #[arg(long = "connector")]
+        connectors: Vec<String>,
+        /// Weighted targets (`http:<cid>=<weight>` or `smpps:<user>=<weight>`) for weighted routes (repeatable).
+        #[arg(long = "target")]
+        targets: Vec<String>,
+        /// Filter spec (repeatable): `cid:<cid>`, `dst:<regex>`, `src:<regex>`, `msg:<regex>`,
+        /// `tag:<tag>`, `prefix:<p1,p2>`, `transparent`, or raw FilterDef JSON.
+        #[arg(long = "filter")]
+        filters: Vec<String>,
+    },
     /// Delete an MT route by order.
     DeleteMt { order: u32 },
     /// Delete an MO route by order.
@@ -1062,22 +1115,7 @@ async fn execute_routes(client: &AdminClient, cmd: &RoutesCommand, json: bool) -
                 serde_json::from_value(val).context("failed to decode MT routes")?;
             let mut table = AsciiTable::new(["ORDER", "KIND", "CONNECTORS", "RATE", "FILTERS"]);
             for r in &routes {
-                let (kind, connectors) = match &r.kind {
-                    MtRouteKind::Default(c) => ("Default", c.to_string()),
-                    MtRouteKind::Static(c) => ("Static", c.to_string()),
-                    MtRouteKind::RandomRoundrobin(cs) => (
-                        "RandomRoundrobin",
-                        cs.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "),
-                    ),
-                    MtRouteKind::Failover(cs) => (
-                        "Failover",
-                        cs.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "),
-                    ),
-                    MtRouteKind::Weighted(targets) => (
-                        "Weighted",
-                        format_weighted_targets(targets, |c| c.to_string()),
-                    ),
-                };
+                let (kind, connectors) = format_mt_route_kind(&r.kind);
                 table.add_row([
                     r.order.to_string(),
                     kind.to_owned(),
@@ -1097,28 +1135,7 @@ async fn execute_routes(client: &AdminClient, cmd: &RoutesCommand, json: bool) -
                 serde_json::from_value(val).context("failed to decode MO routes")?;
             let mut table = AsciiTable::new(["ORDER", "KIND", "CONNECTORS", "FILTERS"]);
             for r in &routes {
-                let (kind, connectors) = match &r.kind {
-                    MoRouteKind::Default(c) => ("Default", format_mo_connector(c)),
-                    MoRouteKind::Static(c) => ("Static", format_mo_connector(c)),
-                    MoRouteKind::RandomRoundrobin(cs) => (
-                        "RandomRoundrobin",
-                        cs.iter()
-                            .map(format_mo_connector)
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    ),
-                    MoRouteKind::Failover(cs) => (
-                        "Failover",
-                        cs.iter()
-                            .map(format_mo_connector)
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    ),
-                    MoRouteKind::Weighted(targets) => (
-                        "Weighted",
-                        format_weighted_targets(targets, format_mo_connector),
-                    ),
-                };
+                let (kind, connectors) = format_mo_route_kind(&r.kind);
                 table.add_row([
                     r.order.to_string(),
                     kind.to_owned(),
@@ -1127,6 +1144,44 @@ async fn execute_routes(client: &AdminClient, cmd: &RoutesCommand, json: bool) -
                 ]);
             }
             Ok(table.render_with_empty("No MO routes configured."))
+        }
+        RoutesCommand::AddMt {
+            order,
+            kind,
+            connectors,
+            targets,
+            rate,
+            filters,
+        } => {
+            let route = build_cli_mt_route(*order, *kind, connectors, targets, *rate, filters)?;
+            let val = client.post_json(&["admin", "routes", "mt"], &route).await?;
+            if json {
+                return pretty_json(&val);
+            }
+            let (kind_str, summary) = format_mt_route_kind(&route.kind);
+            Ok(format!(
+                "MT route {} ({kind_str}) saved: {summary} (rate {:.5}).",
+                route.order,
+                route.rate.to_f64()
+            ))
+        }
+        RoutesCommand::AddMo {
+            order,
+            kind,
+            connectors,
+            targets,
+            filters,
+        } => {
+            let route = build_cli_mo_route(*order, *kind, connectors, targets, filters)?;
+            let val = client.post_json(&["admin", "routes", "mo"], &route).await?;
+            if json {
+                return pretty_json(&val);
+            }
+            let (kind_str, summary) = format_mo_route_kind(&route.kind);
+            Ok(format!(
+                "MO route {} ({kind_str}) saved: {summary}.",
+                route.order
+            ))
         }
         RoutesCommand::DeleteMt { order } => {
             let order_s = order.to_string();
@@ -1317,7 +1372,7 @@ Available commands:
   groups list|create|enable|disable|delete ...
   users list|get|create|enable|disable|unbind|ban|delete|topup|set-balance ...
   connectors list|start|stop|delete ...
-  routes list-mt|list-mo|delete-mt|delete-mo|test ...
+  routes list-mt|list-mo|add-mt|add-mo|delete-mt|delete-mo|test ...
   dlq list|replay|purge ...
   audit [--limit <n>]                    Show recent security and control-plane audit events
   <cmd> --help                           Show detailed flags for a command
@@ -1660,6 +1715,270 @@ fn format_user_detail(u: &User) -> String {
         .join(", ");
     table.add_row(["smpps_ip_allowlist", &allowlist]);
     table.render()
+}
+
+fn format_mt_route_kind(kind: &MtRouteKind) -> (&'static str, String) {
+    match kind {
+        MtRouteKind::Default(c) => ("Default", c.to_string()),
+        MtRouteKind::Static(c) => ("Static", c.to_string()),
+        MtRouteKind::RandomRoundrobin(cs) => (
+            "RandomRoundrobin",
+            cs.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "),
+        ),
+        MtRouteKind::Failover(cs) => (
+            "Failover",
+            cs.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "),
+        ),
+        MtRouteKind::Weighted(targets) => (
+            "Weighted",
+            format_weighted_targets(targets, |c| c.to_string()),
+        ),
+    }
+}
+
+fn format_mo_route_kind(kind: &MoRouteKind) -> (&'static str, String) {
+    match kind {
+        MoRouteKind::Default(c) => ("Default", format_mo_connector(c)),
+        MoRouteKind::Static(c) => ("Static", format_mo_connector(c)),
+        MoRouteKind::RandomRoundrobin(cs) => (
+            "RandomRoundrobin",
+            cs.iter()
+                .map(format_mo_connector)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        MoRouteKind::Failover(cs) => (
+            "Failover",
+            cs.iter()
+                .map(format_mo_connector)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        MoRouteKind::Weighted(targets) => (
+            "Weighted",
+            format_weighted_targets(targets, format_mo_connector),
+        ),
+    }
+}
+
+fn parse_cli_filter(raw: &str) -> Result<FilterDef> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("filter specification cannot be empty");
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('"') {
+        return serde_json::from_str(trimmed)
+            .with_context(|| format!("invalid FilterDef JSON '{trimmed}'"));
+    }
+    if trimmed.eq_ignore_ascii_case("transparent") {
+        return Ok(FilterDef::Transparent);
+    }
+    let Some((prefix, value)) = trimmed.split_once(':') else {
+        bail!(
+            "invalid filter '{trimmed}': expected '<kind>:<value>' (e.g. dst:^628, tag:otp, user:u1, prefix:62811,62812), 'transparent', or raw FilterDef JSON"
+        );
+    };
+    let val = value.trim();
+    match prefix.trim().to_ascii_lowercase().as_str() {
+        "dst" | "destination" | "destination_addr" => {
+            Ok(FilterDef::DestinationAddr(val.to_owned()))
+        }
+        "src" | "source" | "source_addr" => Ok(FilterDef::SourceAddr(val.to_owned())),
+        "msg" | "message" | "short_message" => Ok(FilterDef::ShortMessage(val.to_owned())),
+        "user" | "uid" => Ok(FilterDef::User(Uid::new(val)?)),
+        "group" | "gid" => Ok(FilterDef::Group(Gid::new(val)?)),
+        "cid" | "connector" => Ok(FilterDef::Connector(Cid::new(val)?)),
+        "tag" => Ok(FilterDef::Tag(CompactString::new(val))),
+        "prefix" | "prefix_list" => {
+            let prefixes: Vec<CompactString> = val
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(CompactString::new)
+                .collect();
+            if prefixes.is_empty() {
+                bail!("prefix filter requires at least one prefix");
+            }
+            Ok(FilterDef::PrefixList(prefixes))
+        }
+        other => bail!(
+            "unknown filter kind '{other}' (supported: dst, src, msg, user, group, cid, tag, prefix, transparent, or JSON)"
+        ),
+    }
+}
+
+fn parse_weighted_target_arg(raw: &str) -> Result<(&str, u32)> {
+    let trimmed = raw.trim();
+    let Some((conn, weight_str)) = trimmed.rsplit_once('=') else {
+        bail!(
+            "invalid weighted target '{trimmed}': expected '<connector>=<weight>' (e.g. carrier_a=70)"
+        );
+    };
+    let conn = conn.trim();
+    if conn.is_empty() {
+        bail!("invalid weighted target '{trimmed}': missing connector name");
+    }
+    let weight: u32 = weight_str.trim().parse().with_context(|| {
+        format!("invalid weight in target '{trimmed}' (expected unsigned integer)")
+    })?;
+    Ok((conn, weight))
+}
+
+fn parse_mo_connector_arg(raw: &str) -> Result<MoConnectorRef> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("http:")
+        .or_else(|| trimmed.strip_prefix("HTTP:"))
+    {
+        return Ok(MoConnectorRef::Http(Cid::new(rest.trim())?));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("smpps:")
+        .or_else(|| trimmed.strip_prefix("SMPPS:"))
+    {
+        let user = rest.trim();
+        if user.is_empty() {
+            bail!("invalid MO connector '{trimmed}': missing SMPPS username");
+        }
+        return Ok(MoConnectorRef::Smpps(CompactString::new(user)));
+    }
+    Ok(MoConnectorRef::Http(Cid::new(trimmed)?))
+}
+
+fn build_cli_mt_route(
+    order: u32,
+    kind: RouteKindArg,
+    connectors: &[String],
+    targets: &[String],
+    rate: f64,
+    filters: &[String],
+) -> Result<MtRoute> {
+    if !rate.is_finite() || rate < 0.0 {
+        bail!("invalid rate '{rate}': must be a finite non-negative number");
+    }
+    let parsed_filters: Vec<FilterDef> = filters
+        .iter()
+        .map(|f| parse_cli_filter(f))
+        .collect::<Result<_>>()?;
+    let route_kind = match kind {
+        RouteKindArg::Default => {
+            if connectors.len() != 1 || !targets.is_empty() {
+                bail!("--kind default requires exactly one --connector");
+            }
+            MtRouteKind::Default(Cid::new(&connectors[0])?)
+        }
+        RouteKindArg::Static => {
+            if connectors.len() != 1 || !targets.is_empty() {
+                bail!("--kind static requires exactly one --connector");
+            }
+            MtRouteKind::Static(Cid::new(&connectors[0])?)
+        }
+        RouteKindArg::Roundrobin => {
+            if connectors.is_empty() || !targets.is_empty() {
+                bail!("--kind roundrobin requires one or more --connector flags");
+            }
+            let cids: Vec<Cid> = connectors.iter().map(Cid::new).collect::<Result<_, _>>()?;
+            MtRouteKind::RandomRoundrobin(cids)
+        }
+        RouteKindArg::Failover => {
+            if connectors.is_empty() || !targets.is_empty() {
+                bail!("--kind failover requires one or more --connector flags");
+            }
+            let cids: Vec<Cid> = connectors.iter().map(Cid::new).collect::<Result<_, _>>()?;
+            MtRouteKind::Failover(cids)
+        }
+        RouteKindArg::Weighted => {
+            if targets.is_empty() || !connectors.is_empty() {
+                bail!(
+                    "--kind weighted requires one or more --target <cid>=<weight> flags (do not pass --connector)"
+                );
+            }
+            let mut weighted = Vec::with_capacity(targets.len());
+            for raw in targets {
+                let (cid_str, weight) = parse_weighted_target_arg(raw)?;
+                weighted.push(WeightedTarget::new(Cid::new(cid_str)?, weight));
+            }
+            MtRouteKind::Weighted(weighted)
+        }
+    };
+    let route = MtRoute {
+        order,
+        filters: parsed_filters,
+        kind: route_kind,
+        rate: Money::from_f64_rounded(rate),
+    };
+    route.validate()?;
+    Ok(route)
+}
+
+fn build_cli_mo_route(
+    order: u32,
+    kind: RouteKindArg,
+    connectors: &[String],
+    targets: &[String],
+    filters: &[String],
+) -> Result<MoRoute> {
+    let parsed_filters: Vec<FilterDef> = filters
+        .iter()
+        .map(|f| parse_cli_filter(f))
+        .collect::<Result<_>>()?;
+    let route_kind = match kind {
+        RouteKindArg::Default => {
+            if connectors.len() != 1 || !targets.is_empty() {
+                bail!("--kind default requires exactly one --connector");
+            }
+            MoRouteKind::Default(parse_mo_connector_arg(&connectors[0])?)
+        }
+        RouteKindArg::Static => {
+            if connectors.len() != 1 || !targets.is_empty() {
+                bail!("--kind static requires exactly one --connector");
+            }
+            MoRouteKind::Static(parse_mo_connector_arg(&connectors[0])?)
+        }
+        RouteKindArg::Roundrobin => {
+            if connectors.is_empty() || !targets.is_empty() {
+                bail!("--kind roundrobin requires one or more --connector flags");
+            }
+            let refs: Vec<MoConnectorRef> = connectors
+                .iter()
+                .map(|c| parse_mo_connector_arg(c))
+                .collect::<Result<_>>()?;
+            MoRouteKind::RandomRoundrobin(refs)
+        }
+        RouteKindArg::Failover => {
+            if connectors.is_empty() || !targets.is_empty() {
+                bail!("--kind failover requires one or more --connector flags");
+            }
+            let refs: Vec<MoConnectorRef> = connectors
+                .iter()
+                .map(|c| parse_mo_connector_arg(c))
+                .collect::<Result<_>>()?;
+            MoRouteKind::Failover(refs)
+        }
+        RouteKindArg::Weighted => {
+            if targets.is_empty() || !connectors.is_empty() {
+                bail!(
+                    "--kind weighted requires one or more --target <http:cid|smpps:user>=<weight> flags"
+                );
+            }
+            let mut weighted = Vec::with_capacity(targets.len());
+            for raw in targets {
+                let (conn_str, weight) = parse_weighted_target_arg(raw)?;
+                weighted.push(WeightedTarget::new(
+                    parse_mo_connector_arg(conn_str)?,
+                    weight,
+                ));
+            }
+            MoRouteKind::Weighted(weighted)
+        }
+    };
+    let route = MoRoute {
+        order,
+        filters: parsed_filters,
+        kind: route_kind,
+    };
+    route.validate()?;
+    Ok(route)
 }
 
 fn format_weighted_targets<T>(
@@ -2380,6 +2699,29 @@ mod tests {
                             }];
                             Json(routes).into_response()
                         },
+                    )
+                    .post(
+                        |State(st): State<MockState>,
+                         headers: HeaderMap,
+                         Json(route): Json<MtRoute>| async move {
+                            if let Err(r) = check_auth(&headers, &st.expected_token) {
+                                return r;
+                            }
+                            Json(route).into_response()
+                        },
+                    ),
+                )
+                .route(
+                    "/admin/routes/mo",
+                    post(
+                        |State(st): State<MockState>,
+                         headers: HeaderMap,
+                         Json(route): Json<MoRoute>| async move {
+                            if let Err(r) = check_auth(&headers, &st.expected_token) {
+                                return r;
+                            }
+                            Json(route).into_response()
+                        },
                     ),
                 )
                 .route(
@@ -2982,5 +3324,94 @@ exit
         assert!(out.contains("Weighted"));
         assert!(out.contains("carrier_a: w=70 (70.0% cfg, 100.0% live, up)"));
         assert!(out.contains("carrier_b: w=30 (30.0% cfg, 0.0% live, down)"));
+    }
+
+    #[tokio::test]
+    async fn e2e_routes_add_mt_and_add_mo_cli_and_weighted_targets() {
+        let parsed_mt = SmsgctlCli::try_parse_from([
+            "smsgctl",
+            "routes",
+            "add-mt",
+            "--order",
+            "20",
+            "--kind",
+            "weighted",
+            "--target",
+            "carrier_a=70",
+            "--target",
+            "carrier_b=30",
+            "--rate",
+            "0.015",
+            "--filter",
+            "dst:^628",
+            "--filter",
+            "tag:otp",
+        ])
+        .expect("parse routes add-mt");
+
+        let parsed_mo = SmsgctlCli::try_parse_from([
+            "smsgctl",
+            "routes",
+            "add-mo",
+            "--order",
+            "15",
+            "--kind",
+            "weighted",
+            "--target",
+            "http:hook_v1=90",
+            "--target",
+            "smpps:esme1=10",
+            "--filter",
+            "cid:carrier_a",
+        ])
+        .expect("parse routes add-mo");
+
+        let (base_url, _state) = spawn_mock_admin("route-token").await;
+        let client = AdminClient::new(
+            &base_url,
+            Some("route-token".to_owned()),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let mt_out = execute_command(&client, &parsed_mt.args.command, false)
+            .await
+            .expect("execute add-mt");
+        assert!(mt_out.contains("MT route 20 (Weighted) saved"));
+        assert!(mt_out.contains("carrier_a:70 (70.0%), carrier_b:30 (30.0%)"));
+
+        let mt_json_out = execute_command(&client, &parsed_mt.args.command, true)
+            .await
+            .expect("execute add-mt --json");
+        let mt_decoded: MtRoute = serde_json::from_str(&mt_json_out).expect("valid MtRoute json");
+        assert_eq!(mt_decoded.order, 20);
+        assert_eq!(mt_decoded.filters.len(), 2);
+        assert_eq!(
+            mt_decoded.kind,
+            MtRouteKind::Weighted(vec![
+                WeightedTarget::new(Cid::new("carrier_a").unwrap(), 70),
+                WeightedTarget::new(Cid::new("carrier_b").unwrap(), 30),
+            ])
+        );
+
+        let mo_out = execute_command(&client, &parsed_mo.args.command, false)
+            .await
+            .expect("execute add-mo");
+        assert!(mo_out.contains("MO route 15 (Weighted) saved"));
+        assert!(mo_out.contains("http:hook_v1:90 (90.0%), smpps:esme1:10 (10.0%)"));
+
+        // Invalid filter or missing weighted target returns descriptive error before HTTP call.
+        assert!(parse_cli_filter("unknown:abc").is_err());
+        assert!(
+            build_cli_mt_route(
+                20,
+                RouteKindArg::Weighted,
+                &[],
+                &["carrier_a=0".to_owned()],
+                0.01,
+                &[]
+            )
+            .is_err()
+        );
     }
 }
