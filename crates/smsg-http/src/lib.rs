@@ -2061,6 +2061,7 @@ mod tests {
                             "binds": 3,
                             "submit_throughput": 50.5,
                             "source_addr": "BRAND",
+                            "auto_detect_ton_npi": true,
                             "password": conn_pw
                         })
                         .to_string(),
@@ -2076,6 +2077,7 @@ mod tests {
         assert_eq!(c_patched.binds, 3);
         assert_eq!(c_patched.submit_throughput, 50.5);
         assert_eq!(c_patched.source_addr.as_deref(), Some("BRAND"));
+        assert!(c_patched.auto_detect_ton_npi);
         assert_eq!(c_patched.password.as_str(), conn_pw);
 
         // Invalid binds = 0 -> 400.

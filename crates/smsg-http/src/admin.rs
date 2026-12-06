@@ -1435,6 +1435,7 @@ struct PatchSmppConnectorInput {
     dlr_msgid_base: Option<DlrMsgIdBase>,
     custom_tlvs: Option<Vec<TlvRule>>,
     log_privacy: Option<bool>,
+    auto_detect_ton_npi: Option<bool>,
     enabled: Option<bool>,
 }
 
@@ -1676,6 +1677,10 @@ async fn patch_smpp_connector(
     if let Some(v) = input.log_privacy {
         cfg.log_privacy = v;
         updated_fields.push("log_privacy");
+    }
+    if let Some(v) = input.auto_detect_ton_npi {
+        cfg.auto_detect_ton_npi = v;
+        updated_fields.push("auto_detect_ton_npi");
     }
     if let Some(v) = input.enabled {
         cfg.enabled = v;
