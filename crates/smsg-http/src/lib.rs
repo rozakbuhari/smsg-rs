@@ -41,6 +41,21 @@ pub fn admin_router(
     admin::router(engine, admin_token, insecure_dev_admin)
 }
 
+/// Builds the Admin REST API router (`127.0.0.1:8991`) with optional CORS origin allowlist.
+pub fn admin_router_with_cors(
+    engine: Arc<GatewayEngine>,
+    admin_token: Option<String>,
+    insecure_dev_admin: bool,
+    cors_allowed_origins: &[String],
+) -> Router {
+    admin::router_with_cors(
+        engine,
+        admin_token,
+        insecure_dev_admin,
+        cors_allowed_origins,
+    )
+}
+
 /// Binds a `socket2` TCP listener with `SO_REUSEADDR`, `SO_REUSEPORT` (Unix), and `TCP_NODELAY`.
 pub fn bind_reuseport_listener(addr: SocketAddr) -> io::Result<TcpListener> {
     let domain = match addr {
@@ -1657,6 +1672,821 @@ mod tests {
         assert_eq!(mo_json["weights"][1]["available"], false);
         assert_eq!(mo_json["weights"][1]["configured_percent"], 40.0);
         assert_eq!(mo_json["weights"][1]["effective_percent"], 0.0);
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn admin_detailed_stats_users_connectors_and_smpps() {
+        use smsg_core::BindMode;
+        use std::sync::atomic::Ordering;
+
+        let (_dir, engine, smsc_h) = setup_engine(false, true).await;
+        let app = admin_router(engine.clone(), Some("stats-secret".into()), false);
+        let auth = "Bearer stats-secret";
+
+        // Seed per-user SMPP activity and global SMPP server timestamps.
+        let alice_stats = engine.smpp_registry.user_stats("alice");
+        alice_stats.inc_bound(BindMode::Transmitter);
+        alice_stats.inc_bound(BindMode::Transceiver);
+        alice_stats
+            .submit_sm_request_count
+            .store(15, Ordering::Relaxed);
+        alice_stats.submit_sm_count.store(14, Ordering::Relaxed);
+        alice_stats
+            .submit_sm_error_count
+            .store(1, Ordering::Relaxed);
+        alice_stats
+            .deliver_sm_request_count
+            .store(6, Ordering::Relaxed);
+        alice_stats.deliver_sm_count.store(5, Ordering::Relaxed);
+        alice_stats
+            .deliver_sm_error_count
+            .store(1, Ordering::Relaxed);
+        alice_stats
+            .throttled_error_count
+            .store(2, Ordering::Relaxed);
+        alice_stats.touch();
+
+        engine.smpp_stats.touch_received();
+        engine.smpp_stats.touch_sent();
+        engine
+            .smpp_stats
+            .last_received_elink_at_unix
+            .store(1_700_000_011, Ordering::Relaxed);
+        engine
+            .smpp_stats
+            .last_sent_elink_at_unix
+            .store(1_700_000_022, Ordering::Relaxed);
+
+        // 1. GET /admin/stats includes enriched smpp_connectors fields & smpps timestamps.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/stats")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let stats: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert!(
+            stats["smpps"]["last_received_pdu_at_unix"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(stats["smpps"]["last_sent_pdu_at_unix"].as_u64().unwrap() > 0);
+        assert_eq!(stats["smpps"]["last_received_elink_at_unix"], 1_700_000_011);
+        assert_eq!(stats["smpps"]["last_sent_elink_at_unix"], 1_700_000_022);
+
+        let conn_stats = &stats["smpp_connectors"]["smsc1"];
+        assert_eq!(conn_stats["is_bound"], true);
+        assert_eq!(conn_stats["throttled_error_count"], 0);
+        assert_eq!(conn_stats["timeout_count"], 0);
+        assert!(conn_stats["elink_count"].is_u64());
+        assert_eq!(conn_stats["data_sm_count"], 0);
+        assert!(conn_stats["effective_window"].as_u64().unwrap() > 0);
+        assert!(conn_stats["last_activity_unix"].as_u64().unwrap() > 0);
+        assert!(conn_stats["created_at_unix"].as_u64().unwrap() > 0);
+
+        // 2. GET /admin/stats/users merges config users + UserSmppStatsSnapshot + live quotas.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/stats/users")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let users_stats: Vec<serde_json::Value> = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(users_stats.len(), 1);
+        assert_eq!(users_stats[0]["uid"], "u1");
+        assert_eq!(users_stats[0]["system_id"], "alice");
+        assert_eq!(users_stats[0]["bound_tx"], 1);
+        assert_eq!(users_stats[0]["bound_rx"], 0);
+        assert_eq!(users_stats[0]["bound_trx"], 1);
+        assert_eq!(users_stats[0]["bound_total"], 2);
+        assert_eq!(users_stats[0]["submit_sm_request_count"], 15);
+        assert_eq!(users_stats[0]["submit_sm_count"], 14);
+        assert_eq!(users_stats[0]["submit_sm_error_count"], 1);
+        assert_eq!(users_stats[0]["deliver_sm_count"], 5);
+        assert_eq!(users_stats[0]["throttled_error_count"], 2);
+        assert!(users_stats[0]["last_activity_unix"].as_u64().unwrap() > 0);
+        assert_eq!(users_stats[0]["quotas"]["balance"], 10_000_000);
+        assert_eq!(users_stats[0]["quotas"]["submit_sm_count"], 100);
+
+        // 3. GET /admin/stats/users/{uid} (200 + 404).
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/stats/users/u1")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let one_user: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(one_user["uid"], "u1");
+        assert_eq!(one_user["bound_total"], 2);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/stats/users/missing_u")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        // 4. GET /admin/stats/connectors/{cid} (200 + 404).
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/stats/connectors/smsc1")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let one_conn: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(one_conn["cid"], "smsc1");
+        assert_eq!(one_conn["enabled"], true);
+        assert_eq!(one_conn["is_bound"], true);
+        assert!(one_conn["effective_window"].as_u64().unwrap() > 0);
+        assert_eq!(one_conn["sessions"].as_array().unwrap().len(), 1);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/stats/connectors/no_such_cid")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        // 5. GET /admin/stats/smpps.
+        let r = app
+            .oneshot(
+                Request::get("/admin/stats/smpps")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let smpps: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(smpps["last_received_elink_at_unix"], 1_700_000_011);
+        assert_eq!(smpps["last_sent_elink_at_unix"], 1_700_000_022);
+
+        if let Some(h) = smsc_h {
+            h.abort();
+        }
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn admin_gid_filter_partial_patch_single_gets_and_route_flush() {
+        use smsg_core::{HttpConnector, HttpMethod};
+        use smsg_engine::AuditEvent;
+
+        let (_dir, engine, _h) = setup_engine(false, false).await;
+
+        // Seed second group and second user for ?gid= filtering.
+        let g2 = Gid::new("g2").unwrap();
+        engine
+            .config_store
+            .upsert_group(&Group::new(g2.clone()))
+            .await
+            .unwrap();
+        let u2 = User::new(
+            Uid::new("u2").unwrap(),
+            g2,
+            "bob",
+            PasswordHash::from_legacy_md5_plain("bobpw"),
+        );
+        engine.config_store.upsert_user(&u2).await.unwrap();
+        engine
+            .config_store
+            .upsert_http_connector(&HttpConnector {
+                cid: Cid::new("hook1").unwrap(),
+                base_url: "http://127.0.0.1:18080/mo".into(),
+                method: HttpMethod::Post,
+            })
+            .await
+            .unwrap();
+        engine.reload_snapshot().await.unwrap();
+
+        let app = admin_router(engine.clone(), Some("crud-secret".into()), false);
+        let auth = "Bearer crud-secret";
+
+        // 1. GET /admin/users?gid=g1 returns only u1; ?gid=g2 returns only u2.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/users?gid=g1")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let g1_users: Vec<User> = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(g1_users.len(), 1);
+        assert_eq!(g1_users[0].uid.as_str(), "u1");
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/users?gid=g2")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let g2_users: Vec<User> = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(g2_users.len(), 1);
+        assert_eq!(g2_users[0].uid.as_str(), "u2");
+
+        // 2. PATCH /admin/users/{uid} partial update WITHOUT resending password.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/admin/users/u1")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "enabled": false,
+                            "mt": {
+                                "defaults": { "source_address": "ACME" },
+                                "value_filters": { "source_address": "^ACME$" },
+                                "authorizations": { "http_bulk": true },
+                                "quotas": { "balance": 25_000_000 }
+                            },
+                            "smpps": { "max_bindings": 4 }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let patched: User = serde_json::from_str(&body_str(r).await).unwrap();
+        assert!(!patched.enabled);
+        // Unspecified fields preserved:
+        assert_eq!(patched.gid.as_str(), "g1");
+        assert_eq!(patched.username.as_str(), "alice");
+        assert!(patched.password.verify("secret"), "password preserved");
+        assert!(patched.mt.authorizations.http_send);
+        assert!(patched.mt.authorizations.http_bulk);
+        assert_eq!(patched.mt.defaults.source_address.as_deref(), Some("ACME"));
+        assert_eq!(patched.mt.value_filters.source_address, "^ACME$");
+        assert_eq!(patched.mt.value_filters.destination_address, ".*");
+        assert_eq!(
+            patched.mt.quotas.balance,
+            Some(Money::from_micros(25_000_000))
+        );
+        assert_eq!(patched.mt.quotas.submit_sm_count, Some(100));
+        assert_eq!(patched.smpps.max_bindings, Some(4));
+        assert!(patched.smpps.bind);
+
+        // Live ledger was updated too.
+        assert_eq!(
+            engine
+                .ledger
+                .get_quotas(&Uid::new("u1").unwrap())
+                .unwrap()
+                .balance,
+            Some(Money::from_micros(25_000_000))
+        );
+
+        // PATCH password + clear nullable fields; audit must never leak password!
+        let new_pw = "NewUltraSecretPw!99";
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/admin/users/u1")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "password": new_pw,
+                            "mt": { "defaults": { "source_address": null } },
+                            "smpps": { "max_bindings": null }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let patched2: User = serde_json::from_str(&body_str(r).await).unwrap();
+        assert!(patched2.password.verify(new_pw));
+        assert!(patched2.mt.defaults.source_address.is_none());
+        assert!(patched2.smpps.max_bindings.is_none());
+        // Previously set value_filter still untouched:
+        assert_eq!(patched2.mt.value_filters.source_address, "^ACME$");
+
+        // Invalid regex in PATCH -> 400.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/admin/users/u1")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"mt":{"value_filters":{"destination_address":"[unclosed"}}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+        // 3. GET /admin/connectors/smpp/{cid} and PATCH /admin/connectors/smpp/{cid}.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/connectors/smpp/smsc1")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let c: SmppClientConfig = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(c.cid.as_str(), "smsc1");
+
+        let conn_pw = "CarrierSecretPass!77";
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/admin/connectors/smpp/smsc1")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "port": 2777,
+                            "binds": 3,
+                            "submit_throughput": 50.5,
+                            "source_addr": "BRAND",
+                            "password": conn_pw
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let c_patched: SmppClientConfig = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(c_patched.host, "127.0.0.1"); // untouched
+        assert_eq!(c_patched.port, 2777);
+        assert_eq!(c_patched.binds, 3);
+        assert_eq!(c_patched.submit_throughput, 50.5);
+        assert_eq!(c_patched.source_addr.as_deref(), Some("BRAND"));
+        assert_eq!(c_patched.password.as_str(), conn_pw);
+
+        // Invalid binds = 0 -> 400.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/admin/connectors/smpp/smsc1")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"binds":0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+        // 4. GET /admin/connectors/http/{cid} (200 + 404).
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/connectors/http/hook1")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let hc: HttpConnector = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(hc.cid.as_str(), "hook1");
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/connectors/http/nope")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        // 5. POST + GET /admin/filters/{fid} (200 + 404).
+        let r = app
+            .clone()
+            .oneshot(
+                Request::post("/admin/filters")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"fid":"f_otp","filter":{"Tag":"otp"}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/filters/f_otp")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let f_rec: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(f_rec["fid"], "f_otp");
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/filters/f_missing")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        // 6. GET /admin/routes/mt/{order} & DELETE /admin/routes/mt (flush).
+        let r = app
+            .clone()
+            .oneshot(
+                Request::post("/admin/routes/mt")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"order":10,"filters":[{"Tag":"otp"}],"kind":{"Static":"smsc1"},"rate":10000}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/routes/mt/10")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let mt_one: MtRoute = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(mt_one.order, 10);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/admin/routes/mt")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let mt_flush: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(mt_flush["flushed"], 2); // order 0 + order 10
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/routes/mt/10")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        // 7. GET /admin/routes/mo/{order} & DELETE /admin/routes/mo (flush).
+        for order in [0u32, 15u32] {
+            let body = if order == 0 {
+                r#"{"order":0,"filters":[],"kind":{"Default":{"Http":"hook1"}}}"#
+            } else {
+                r#"{"order":15,"filters":[],"kind":{"Static":{"Http":"hook1"}}}"#
+            };
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::post("/admin/routes/mo")
+                        .header(header::AUTHORIZATION, auth)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/routes/mo/15")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/admin/routes/mo")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let mo_flush: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(mo_flush["flushed"], 2);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/routes/mo/15")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        // 8. Verify audit log recorded patch & flush events without leaking secrets.
+        let r = app
+            .oneshot(
+                Request::get("/admin/audit?limit=50")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let raw_audit = body_str(r).await;
+        assert!(!raw_audit.contains(new_pw));
+        assert!(!raw_audit.contains(conn_pw));
+        assert!(!raw_audit.contains("$argon2"));
+        let events: Vec<AuditEvent> = serde_json::from_str(&raw_audit).unwrap();
+        let names: Vec<&str> = events.iter().map(|e| e.event.as_str()).collect();
+        assert!(names.contains(&"user.patch"));
+        assert!(names.contains(&"connector.smpp.patch"));
+        assert!(names.contains(&"route.mt.flush"));
+        assert!(names.contains(&"route.mo.flush"));
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn admin_cors_preflight_allowed_disallowed_and_disabled() {
+        let (_dir, engine, _h) = setup_engine(false, false).await;
+        let auth = "Bearer cors-token";
+
+        // 1. Default router (CORS disabled) emits no Access-Control-Allow-Origin.
+        let app_no_cors = admin_router(engine.clone(), Some("cors-token".into()), false);
+        let r = app_no_cors
+            .oneshot(
+                Request::get("/admin/stats")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::ORIGIN, "https://admin.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(
+            r.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+
+        // 2. Router with explicit allowed origin.
+        let origins = vec!["https://admin.example.com".to_owned()];
+        let app =
+            admin_router_with_cors(engine.clone(), Some("cors-token".into()), false, &origins);
+
+        // Preflight OPTIONS with allowed Origin succeeds (204) WITHOUT Authorization header!
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/admin/users")
+                    .header(header::ORIGIN, "https://admin.example.com")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "PATCH")
+                    .header(
+                        header::ACCESS_CONTROL_REQUEST_HEADERS,
+                        "Authorization, Content-Type",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            r.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "https://admin.example.com"
+        );
+        assert_eq!(
+            r.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .unwrap(),
+            "Authorization, Content-Type"
+        );
+        assert!(
+            r.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("PATCH")
+        );
+        assert_eq!(r.headers().get(header::VARY).unwrap(), "Origin");
+        assert!(
+            r.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .is_none()
+        );
+
+        // Preflight OPTIONS with disallowed Origin is rejected (403) and omits ACAO.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/admin/users")
+                    .header(header::ORIGIN, "https://evil.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert!(
+            r.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+        assert_eq!(r.headers().get(header::VARY).unwrap(), "Origin");
+
+        // GET with allowed Origin + valid token -> 200 + ACAO.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/stats")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::ORIGIN, "https://admin.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            r.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "https://admin.example.com"
+        );
+        assert_eq!(r.headers().get(header::VARY).unwrap(), "Origin");
+
+        // GET with allowed Origin + NO token -> 401 (Bearer auth still enforced) + ACAO.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/stats")
+                    .header(header::ORIGIN, "https://admin.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            r.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "https://admin.example.com"
+        );
+
+        // GET with disallowed Origin + valid token -> 200 without ACAO.
+        let r = app
+            .oneshot(
+                Request::get("/admin/stats")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::ORIGIN, "https://evil.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(
+            r.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+        assert_eq!(r.headers().get(header::VARY).unwrap(), "Origin");
+
+        // 3. Wildcard "*" origin emits "*" (never with credentials).
+        let wildcard = vec!["*".to_owned()];
+        let app_wild =
+            admin_router_with_cors(engine.clone(), Some("cors-token".into()), false, &wildcard);
+        let r = app_wild
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/admin/stats")
+                    .header(header::ORIGIN, "https://any-host.example.org")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            r.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "*"
+        );
+        assert!(
+            r.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .is_none()
+        );
 
         engine.shutdown().await;
     }

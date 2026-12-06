@@ -60,8 +60,12 @@ pub struct CtlArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum CtlCommand {
-    /// Show gateway runtime overview (HTTP, SMPP server, snapshot version, active connectors).
-    Stats,
+    /// Show gateway runtime overview (HTTP, SMPP server, snapshot version, active connectors)
+    /// or per-user SMPP statistics (`stats users [uid]`).
+    Stats {
+        #[command(subcommand)]
+        cmd: Option<StatsCommand>,
+    },
     /// Show cluster mode, node ID, snapshot version, and owned bind slots.
     Cluster,
     /// Manage user groups.
@@ -97,6 +101,15 @@ pub enum CtlCommand {
     },
     /// Start an interactive jcli-style admin shell.
     Shell,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StatsCommand {
+    /// Show per-user live SMPP statistics and quotas (optionally for a single user ID).
+    Users {
+        /// Optional user ID (`uid`) to inspect a single user.
+        uid: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -272,6 +285,18 @@ pub enum RoutesCommand {
     DeleteMt { order: u32 },
     /// Delete an MO route by order.
     DeleteMo { order: u32 },
+    /// Flush (delete) all MT routes (requires --yes).
+    FlushMt {
+        /// Confirm permanent deletion of all MT routes.
+        #[arg(long, default_value_t = false)]
+        yes: bool,
+    },
+    /// Flush (delete) all MO routes (requires --yes).
+    FlushMo {
+        /// Confirm permanent deletion of all MO routes.
+        #[arg(long, default_value_t = false)]
+        yes: bool,
+    },
     /// Dry-run route matching against the live compiled routing table.
     Test {
         #[arg(long, value_enum, default_value_t = RouteDirection::Mt)]
@@ -408,6 +433,51 @@ struct SmppConnectorStatsDto {
     deliver_sm_count: u64,
     #[serde(default)]
     in_flight: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UserStatsDto {
+    #[serde(default)]
+    uid: String,
+    #[serde(default)]
+    gid: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    quotas: MtQuotas,
+    #[serde(default)]
+    system_id: String,
+    #[serde(default)]
+    bound_tx: u64,
+    #[serde(default)]
+    bound_rx: u64,
+    #[serde(default)]
+    bound_trx: u64,
+    #[serde(default)]
+    bound_total: u64,
+    #[serde(default)]
+    submit_sm_request_count: u64,
+    #[serde(default)]
+    submit_sm_count: u64,
+    #[serde(default)]
+    submit_sm_error_count: u64,
+    #[serde(default)]
+    deliver_sm_request_count: u64,
+    #[serde(default)]
+    deliver_sm_count: u64,
+    #[serde(default)]
+    deliver_sm_error_count: u64,
+    #[serde(default)]
+    throttled_error_count: u64,
+    #[serde(default)]
+    last_activity_unix: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct FlushRoutesResponse {
+    flushed: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -743,15 +813,7 @@ pub async fn run_ctl(args: CtlArgs) -> Result<()> {
 /// Runs a single non-interactive `CtlCommand` and returns its rendered output string.
 pub async fn execute_command(client: &AdminClient, cmd: &CtlCommand, json: bool) -> Result<String> {
     match cmd {
-        CtlCommand::Stats => {
-            let val = client.get(&["admin", "stats"], &[]).await?;
-            if json {
-                return pretty_json(&val);
-            }
-            let stats: StatsResponse =
-                serde_json::from_value(val).context("failed to decode /admin/stats response")?;
-            Ok(format_stats(&stats))
-        }
+        CtlCommand::Stats { cmd } => execute_stats(client, cmd.as_ref(), json).await,
 
         CtlCommand::Cluster => {
             let val = client.get(&["admin", "cluster"], &[]).await?;
@@ -770,6 +832,42 @@ pub async fn execute_command(client: &AdminClient, cmd: &CtlCommand, json: bool)
         CtlCommand::Dlq { cmd } => execute_dlq(client, cmd, json).await,
         CtlCommand::Audit { limit } => execute_audit(client, *limit, json).await,
         CtlCommand::Shell => bail!("interactive shell must be started via run_ctl"),
+    }
+}
+
+async fn execute_stats(
+    client: &AdminClient,
+    cmd: Option<&StatsCommand>,
+    json: bool,
+) -> Result<String> {
+    match cmd {
+        None => {
+            let val = client.get(&["admin", "stats"], &[]).await?;
+            if json {
+                return pretty_json(&val);
+            }
+            let stats: StatsResponse =
+                serde_json::from_value(val).context("failed to decode /admin/stats response")?;
+            Ok(format_stats(&stats))
+        }
+        Some(StatsCommand::Users { uid: None }) => {
+            let val = client.get(&["admin", "stats", "users"], &[]).await?;
+            if json {
+                return pretty_json(&val);
+            }
+            let users: Vec<UserStatsDto> = serde_json::from_value(val)
+                .context("failed to decode /admin/stats/users response")?;
+            Ok(format_users_stats(&users))
+        }
+        Some(StatsCommand::Users { uid: Some(uid) }) => {
+            let val = client.get(&["admin", "stats", "users", uid], &[]).await?;
+            if json {
+                return pretty_json(&val);
+            }
+            let user: UserStatsDto = serde_json::from_value(val)
+                .context("failed to decode /admin/stats/users/{uid} response")?;
+            Ok(format_user_stats_detail(&user))
+        }
     }
 }
 
@@ -1203,6 +1301,34 @@ async fn execute_routes(client: &AdminClient, cmd: &RoutesCommand, json: bool) -
             }
             Ok(format!("MO route {order} deleted."))
         }
+        RoutesCommand::FlushMt { yes } => {
+            if !yes {
+                bail!(
+                    "refusing to flush all MT routes without confirmation; re-run with --yes to proceed"
+                );
+            }
+            let val = client.delete(&["admin", "routes", "mt"], &[]).await?;
+            if json {
+                return pretty_json(&val);
+            }
+            let resp: FlushRoutesResponse =
+                serde_json::from_value(val).context("failed to decode flush MT routes response")?;
+            Ok(format!("Flushed {} MT route(s).", resp.flushed))
+        }
+        RoutesCommand::FlushMo { yes } => {
+            if !yes {
+                bail!(
+                    "refusing to flush all MO routes without confirmation; re-run with --yes to proceed"
+                );
+            }
+            let val = client.delete(&["admin", "routes", "mo"], &[]).await?;
+            if json {
+                return pretty_json(&val);
+            }
+            let resp: FlushRoutesResponse =
+                serde_json::from_value(val).context("failed to decode flush MO routes response")?;
+            Ok(format!("Flushed {} MO route(s).", resp.flushed))
+        }
         RoutesCommand::Test {
             direction,
             username,
@@ -1367,12 +1493,12 @@ async fn execute_audit(client: &AdminClient, limit: Option<usize>, json: bool) -
 
 const SHELL_HELP: &str = "\
 Available commands:
-  stats                                  Show gateway runtime statistics
+  stats [users [uid]]                    Show gateway runtime statistics (or per-user stats)
   cluster                                Show cluster mode, node ID, and leased slots
   groups list|create|enable|disable|delete ...
   users list|get|create|enable|disable|unbind|ban|delete|topup|set-balance ...
   connectors list|start|stop|delete ...
-  routes list-mt|list-mo|add-mt|add-mo|delete-mt|delete-mo|test ...
+  routes list-mt|list-mo|add-mt|add-mo|delete-mt|delete-mo|flush-mt|flush-mo|test ...
   dlq list|replay|purge ...
   audit [--limit <n>]                    Show recent security and control-plane audit events
   <cmd> --help                           Show detailed flags for a command
@@ -1676,6 +1802,82 @@ fn format_stats(stats: &StatsResponse) -> String {
         table.render_with_empty("No active SMPP connectors.")
     );
     out
+}
+
+fn format_users_stats(users: &[UserStatsDto]) -> String {
+    let mut table = AsciiTable::new([
+        "UID",
+        "GID",
+        "USERNAME",
+        "ENABLED",
+        "BOUND(TX/RX/TRX)",
+        "SUBMIT_OK",
+        "SUBMIT_ERR",
+        "DELIVER",
+        "THROTTLED",
+        "BALANCE",
+        "SMS_COUNT",
+    ]);
+    for u in users {
+        table.add_row([
+            u.uid.clone(),
+            u.gid.clone(),
+            u.username.clone(),
+            yes_no(u.enabled).to_owned(),
+            format!(
+                "{} ({}/{}/{})",
+                u.bound_total, u.bound_tx, u.bound_rx, u.bound_trx
+            ),
+            u.submit_sm_count.to_string(),
+            u.submit_sm_error_count.to_string(),
+            u.deliver_sm_count.to_string(),
+            u.throttled_error_count.to_string(),
+            fmt_opt_money(u.quotas.balance),
+            fmt_opt_u64(u.quotas.submit_sm_count),
+        ]);
+    }
+    table.render_with_empty("No users configured.")
+}
+
+fn format_user_stats_detail(u: &UserStatsDto) -> String {
+    let mut table = AsciiTable::new(["FIELD", "VALUE"]);
+    table.add_row(["uid", u.uid.as_str()]);
+    table.add_row(["gid", u.gid.as_str()]);
+    table.add_row(["username", u.username.as_str()]);
+    table.add_row(["system_id", u.system_id.as_str()]);
+    table.add_row(["enabled", yes_no(u.enabled)]);
+    table.add_row(["bound_total", &u.bound_total.to_string()]);
+    table.add_row(["bound_tx", &u.bound_tx.to_string()]);
+    table.add_row(["bound_rx", &u.bound_rx.to_string()]);
+    table.add_row(["bound_trx", &u.bound_trx.to_string()]);
+    table.add_row([
+        "submit_sm_request_count",
+        &u.submit_sm_request_count.to_string(),
+    ]);
+    table.add_row(["submit_sm_count", &u.submit_sm_count.to_string()]);
+    table.add_row([
+        "submit_sm_error_count",
+        &u.submit_sm_error_count.to_string(),
+    ]);
+    table.add_row([
+        "deliver_sm_request_count",
+        &u.deliver_sm_request_count.to_string(),
+    ]);
+    table.add_row(["deliver_sm_count", &u.deliver_sm_count.to_string()]);
+    table.add_row([
+        "deliver_sm_error_count",
+        &u.deliver_sm_error_count.to_string(),
+    ]);
+    table.add_row([
+        "throttled_error_count",
+        &u.throttled_error_count.to_string(),
+    ]);
+    table.add_row(["last_activity_unix", &u.last_activity_unix.to_string()]);
+    table.add_row(["balance", &fmt_opt_money(u.quotas.balance)]);
+    table.add_row(["sms_count", &fmt_opt_u64(u.quotas.submit_sm_count)]);
+    table.add_row(["http_tps", &fmt_opt_f64(u.quotas.http_throughput)]);
+    table.add_row(["smpps_tps", &fmt_opt_f64(u.quotas.smpps_throughput)]);
+    table.render()
 }
 
 fn format_cluster(c: &ClusterResponse) -> String {
@@ -2209,7 +2411,7 @@ mod tests {
         assert_eq!(cli.args.token.as_deref(), Some("env-secret-token"));
         assert!(!cli.args.json);
         assert_eq!(cli.args.timeout_secs, 15);
-        assert!(matches!(cli.args.command, CtlCommand::Stats));
+        assert!(matches!(cli.args.command, CtlCommand::Stats { cmd: None }));
 
         // Explicit CLI flags override env vars and work after the subcommand (global = true).
         let cli2 = SmsgctlCli::try_parse_from([
@@ -2235,6 +2437,8 @@ mod tests {
     fn cli_parses_all_subcommands() {
         let cases: &[&[&str]] = &[
             &["smsgctl", "stats"],
+            &["smsgctl", "stats", "users"],
+            &["smsgctl", "stats", "users", "u1"],
             &["smsgctl", "cluster"],
             &["smsgctl", "groups", "list"],
             &["smsgctl", "groups", "create", "g1", "--disabled"],
@@ -2277,6 +2481,8 @@ mod tests {
             &["smsgctl", "routes", "list-mo"],
             &["smsgctl", "routes", "delete-mt", "10"],
             &["smsgctl", "routes", "delete-mo", "20"],
+            &["smsgctl", "routes", "flush-mt", "--yes"],
+            &["smsgctl", "routes", "flush-mo", "--yes"],
             &[
                 "smsgctl",
                 "routes",
@@ -2364,6 +2570,8 @@ mod tests {
         replayed_ids: Arc<Mutex<Vec<String>>>,
         created_groups: Arc<Mutex<Vec<(String, bool)>>>,
         created_users: Arc<Mutex<Vec<Value>>>,
+        flushed_mt: Arc<Mutex<usize>>,
+        flushed_mo: Arc<Mutex<usize>>,
     }
 
     fn check_auth(headers: &HeaderMap, expected: &str) -> Result<(), Response> {
@@ -2435,6 +2643,85 @@ mod tests {
                                         "in_flight": 3
                                     }
                                 }
+                            }))
+                            .into_response()
+                        },
+                    ),
+                )
+                .route(
+                    "/admin/stats/users",
+                    get(
+                        |State(st): State<MockState>, headers: HeaderMap| async move {
+                            if let Err(r) = check_auth(&headers, &st.expected_token) {
+                                return r;
+                            }
+                            Json(serde_json::json!([{
+                                "uid": "u1",
+                                "gid": "grp1",
+                                "username": "alice",
+                                "enabled": true,
+                                "quotas": {
+                                    "balance": 25_000_000,
+                                    "submit_sm_count": 500,
+                                    "http_throughput": 50.0,
+                                    "smpps_throughput": 100.0
+                                },
+                                "system_id": "alice",
+                                "bound_tx": 1,
+                                "bound_rx": 0,
+                                "bound_trx": 2,
+                                "bound_total": 3,
+                                "submit_sm_request_count": 120,
+                                "submit_sm_count": 118,
+                                "submit_sm_error_count": 2,
+                                "deliver_sm_request_count": 40,
+                                "deliver_sm_count": 40,
+                                "deliver_sm_error_count": 0,
+                                "throttled_error_count": 1,
+                                "last_activity_unix": 1700000123
+                            }]))
+                            .into_response()
+                        },
+                    ),
+                )
+                .route(
+                    "/admin/stats/users/{uid}",
+                    get(
+                        |State(st): State<MockState>,
+                         headers: HeaderMap,
+                         Path(uid): Path<String>| async move {
+                            if let Err(r) = check_auth(&headers, &st.expected_token) {
+                                return r;
+                            }
+                            if uid == "ghost" {
+                                return (
+                                    AxumStatus::NOT_FOUND,
+                                    Json(serde_json::json!({ "error": "User 'ghost' not found" })),
+                                )
+                                    .into_response();
+                            }
+                            Json(serde_json::json!({
+                                "uid": uid,
+                                "gid": "grp1",
+                                "username": "alice",
+                                "enabled": true,
+                                "quotas": {
+                                    "balance": 25_000_000,
+                                    "submit_sm_count": 500
+                                },
+                                "system_id": "alice",
+                                "bound_tx": 1,
+                                "bound_rx": 0,
+                                "bound_trx": 2,
+                                "bound_total": 3,
+                                "submit_sm_request_count": 120,
+                                "submit_sm_count": 118,
+                                "submit_sm_error_count": 2,
+                                "deliver_sm_request_count": 40,
+                                "deliver_sm_count": 40,
+                                "deliver_sm_error_count": 0,
+                                "throttled_error_count": 1,
+                                "last_activity_unix": 1700000123
                             }))
                             .into_response()
                         },
@@ -2743,6 +3030,15 @@ mod tests {
                             }
                             Json(route).into_response()
                         },
+                    )
+                    .delete(
+                        |State(st): State<MockState>, headers: HeaderMap| async move {
+                            if let Err(r) = check_auth(&headers, &st.expected_token) {
+                                return r;
+                            }
+                            *st.flushed_mt.lock().unwrap() += 1;
+                            Json(serde_json::json!({ "flushed": 3 })).into_response()
+                        },
                     ),
                 )
                 .route(
@@ -2755,6 +3051,15 @@ mod tests {
                                 return r;
                             }
                             Json(route).into_response()
+                        },
+                    )
+                    .delete(
+                        |State(st): State<MockState>, headers: HeaderMap| async move {
+                            if let Err(r) = check_auth(&headers, &st.expected_token) {
+                                return r;
+                            }
+                            *st.flushed_mo.lock().unwrap() += 1;
+                            Json(serde_json::json!({ "flushed": 2 })).into_response()
                         },
                     ),
                 )
@@ -2894,14 +3199,14 @@ mod tests {
         .unwrap();
 
         // 1. stats (table + json)
-        let stats_out = execute_command(&client, &CtlCommand::Stats, false)
+        let stats_out = execute_command(&client, &CtlCommand::Stats { cmd: None }, false)
             .await
             .expect("stats table");
         assert!(stats_out.contains("Snapshot Version : 7"));
         assert!(stats_out.contains("smsc1"));
         assert!(stats_out.contains("requests=42"));
 
-        let stats_json = execute_command(&client, &CtlCommand::Stats, true)
+        let stats_json = execute_command(&client, &CtlCommand::Stats { cmd: None }, true)
             .await
             .expect("stats json");
         let parsed: Value = serde_json::from_str(&stats_json).expect("valid json");
@@ -3201,7 +3506,7 @@ mod tests {
             Duration::from_secs(5),
         )
         .unwrap();
-        let err_401 = execute_command(&bad_client, &CtlCommand::Stats, false)
+        let err_401 = execute_command(&bad_client, &CtlCommand::Stats { cmd: None }, false)
             .await
             .expect_err("should fail 401");
         let msg_401 = err_401.to_string();
@@ -3463,5 +3768,80 @@ exit
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_stats_users_and_routes_flush_commands() {
+        let (base_url, state) = spawn_mock_admin("ops-token").await;
+        let client = AdminClient::new(
+            &base_url,
+            Some("ops-token".to_owned()),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        // 1. smsgctl stats users (table + json)
+        let parsed_all =
+            SmsgctlCli::try_parse_from(["smsgctl", "stats", "users"]).expect("parse stats users");
+        let table = execute_command(&client, &parsed_all.args.command, false)
+            .await
+            .expect("stats users table");
+        assert!(table.contains("alice"));
+        assert!(table.contains("3 (1/0/2)"));
+        assert!(table.contains("118"));
+        assert!(table.contains("25.00000"));
+
+        let json_out = execute_command(&client, &parsed_all.args.command, true)
+            .await
+            .expect("stats users json");
+        let arr: Vec<Value> = serde_json::from_str(&json_out).expect("valid json");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["uid"], "u1");
+        assert_eq!(arr[0]["bound_total"], 3);
+
+        // 2. smsgctl stats users <uid>
+        let parsed_one = SmsgctlCli::try_parse_from(["smsgctl", "stats", "users", "u1"])
+            .expect("parse stats users u1");
+        let detail = execute_command(&client, &parsed_one.args.command, false)
+            .await
+            .expect("stats users u1");
+        assert!(detail.contains("system_id"));
+        assert!(detail.contains("bound_trx"));
+        assert!(detail.contains("1700000123"));
+
+        // 3. smsgctl routes flush-mt requires --yes
+        let flush_mt_no_yes =
+            SmsgctlCli::try_parse_from(["smsgctl", "routes", "flush-mt"]).expect("parse flush-mt");
+        let err = execute_command(&client, &flush_mt_no_yes.args.command, false)
+            .await
+            .expect_err("flush-mt without --yes must fail");
+        assert!(err.to_string().contains("--yes"));
+        assert_eq!(*state.flushed_mt.lock().unwrap(), 0);
+
+        let flush_mt_yes = SmsgctlCli::try_parse_from(["smsgctl", "routes", "flush-mt", "--yes"])
+            .expect("parse flush-mt --yes");
+        let out = execute_command(&client, &flush_mt_yes.args.command, false)
+            .await
+            .expect("flush-mt --yes");
+        assert_eq!(out, "Flushed 3 MT route(s).");
+        assert_eq!(*state.flushed_mt.lock().unwrap(), 1);
+
+        // 4. smsgctl routes flush-mo requires --yes
+        let flush_mo_no_yes =
+            SmsgctlCli::try_parse_from(["smsgctl", "routes", "flush-mo"]).expect("parse flush-mo");
+        assert!(
+            execute_command(&client, &flush_mo_no_yes.args.command, false)
+                .await
+                .is_err()
+        );
+        assert_eq!(*state.flushed_mo.lock().unwrap(), 0);
+
+        let flush_mo_yes = SmsgctlCli::try_parse_from(["smsgctl", "routes", "flush-mo", "--yes"])
+            .expect("parse flush-mo --yes");
+        let out_mo = execute_command(&client, &flush_mo_yes.args.command, false)
+            .await
+            .expect("flush-mo --yes");
+        assert_eq!(out_mo, "Flushed 2 MO route(s).");
+        assert_eq!(*state.flushed_mo.lock().unwrap(), 1);
     }
 }

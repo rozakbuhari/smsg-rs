@@ -18,7 +18,8 @@ pub use session::client::{
 pub use session::server::{
     BindAuthResult, BindReservation, DeliverError, SessionInfo, SessionState, SmppServer,
     SmppServerConfig, SmppServerHandler, SmppServerRegistry, SmppServerStats,
-    SmppServerStatsSnapshot, SubmitSmOutcome, UserSmppStats, serve_connection,
+    SmppServerStatsSnapshot, SubmitSmOutcome, UserSmppStats, UserSmppStatsSnapshot,
+    serve_connection,
 };
 pub use session::tls::{
     ReloadableServerTls, TlsError, build_client_tls_config, build_client_tls_config_from_ca_pem,

@@ -243,6 +243,8 @@ pub struct AdminConfig {
     pub token: Option<String>,
     #[serde(default)]
     pub insecure_dev_admin: bool,
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
 }
 
 fn default_admin_bind() -> SocketAddr {
@@ -255,6 +257,7 @@ impl Default for AdminConfig {
             bind: default_admin_bind(),
             token: None,
             insecure_dev_admin: false,
+            cors_allowed_origins: Vec::new(),
         }
     }
 }

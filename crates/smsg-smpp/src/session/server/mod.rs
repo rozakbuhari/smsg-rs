@@ -4,7 +4,7 @@ pub mod stats;
 
 pub use registry::{BindReservation, DeliverError, SmppServerRegistry};
 pub use session::{SessionState, serve_connection};
-pub use stats::{SmppServerStats, SmppServerStatsSnapshot, UserSmppStats};
+pub use stats::{SmppServerStats, SmppServerStatsSnapshot, UserSmppStats, UserSmppStatsSnapshot};
 
 use crate::codec::DEFAULT_MAX_FRAME;
 use crate::pdu::{BindRequest, DataSm, SubmitSm};

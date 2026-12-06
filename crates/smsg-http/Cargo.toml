@@ -13,6 +13,7 @@ chrono.workspace = true
 compact_str.workspace = true
 hex.workspace = true
 http.workspace = true
+ipnet.workspace = true
 metrics.workspace = true
 reqwest.workspace = true
 serde.workspace = true

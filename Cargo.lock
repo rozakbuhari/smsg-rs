@@ -3538,6 +3538,7 @@ dependencies = [
  "compact_str",
  "hex",
  "http",
+ "ipnet",
  "metrics",
  "reqwest 0.12.28",
  "serde",

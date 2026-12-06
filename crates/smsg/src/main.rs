@@ -11,7 +11,7 @@ use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 use smsg_core::PasswordHash;
 use smsg_engine::GatewayEngine;
-use smsg_http::{admin_router, bind_reuseport_listener, legacy_router, rest_router};
+use smsg_http::{admin_router_with_cors, bind_reuseport_listener, legacy_router, rest_router};
 use smsg_sim::{
     EsmeLoadConfig, GrpcLoadConfig, HttpLoadConfig, SmscSimConfig, SmscSimulator, WebhookSink,
     run_esme_load, run_grpc_load, run_http_load,
@@ -452,10 +452,11 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
     // 3. Admin REST API (127.0.0.1:8991)
     let admin_listener = bind_reuseport_listener(app_cfg.admin.bind)
         .with_context(|| format!("failed to bind Admin HTTP {}", app_cfg.admin.bind))?;
-    let admin_app = admin_router(
+    let admin_app = admin_router_with_cors(
         engine.clone(),
         app_cfg.effective_admin_token(),
         app_cfg.admin.insecure_dev_admin,
+        &app_cfg.admin.cors_allowed_origins,
     );
     let admin_cancel = cancel.clone();
     let admin_addr = admin_listener.local_addr()?;

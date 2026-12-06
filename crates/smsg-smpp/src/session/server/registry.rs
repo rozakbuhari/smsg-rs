@@ -1,5 +1,5 @@
 use crate::pdu::DeliverSm;
-use crate::session::server::stats::UserSmppStats;
+use crate::session::server::stats::{UserSmppStats, UserSmppStatsSnapshot};
 use crate::status::CommandStatus;
 use compact_str::CompactString;
 use parking_lot::RwLock;
@@ -171,6 +171,20 @@ impl SmppServerRegistry {
         self.get_or_create_bucket(system_id).stats.clone()
     }
 
+    pub fn user_stats_snapshot(&self, system_id: &str) -> Option<UserSmppStatsSnapshot> {
+        self.users
+            .read(system_id, |k, b| b.stats.snapshot(k.as_str()))
+    }
+
+    pub fn all_user_stats_snapshots(&self) -> Vec<UserSmppStatsSnapshot> {
+        let mut out = Vec::new();
+        self.users.scan(|k, b| {
+            out.push(b.stats.snapshot(k.as_str()));
+        });
+        out.sort_by(|a, b| a.system_id.cmp(&b.system_id));
+        out
+    }
+
     pub fn active_bind_count(&self, system_id: &str) -> usize {
         self.users
             .read(system_id, |_, b| b.sessions.read().len())
@@ -286,5 +300,40 @@ impl SmppServerRegistry {
             }
         }
         kicked
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_user_stats_snapshots_and_missing_lookup() {
+        let reg = SmppServerRegistry::new();
+        assert!(reg.user_stats_snapshot("nobody").is_none());
+        assert!(reg.all_user_stats_snapshots().is_empty());
+
+        let bob = reg.user_stats("bob");
+        bob.inc_bound(BindMode::Transceiver);
+        bob.submit_sm_count.store(7, Ordering::Relaxed);
+
+        let alice = reg.user_stats("alice");
+        alice.inc_bound(BindMode::Transmitter);
+        alice.throttled_error_count.store(2, Ordering::Relaxed);
+
+        let alice_snap = reg
+            .user_stats_snapshot("alice")
+            .expect("alice snapshot present");
+        assert_eq!(alice_snap.system_id, "alice");
+        assert_eq!(alice_snap.bound_tx, 1);
+        assert_eq!(alice_snap.bound_total, 1);
+        assert_eq!(alice_snap.throttled_error_count, 2);
+
+        let all = reg.all_user_stats_snapshots();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].system_id, "alice");
+        assert_eq!(all[1].system_id, "bob");
+        assert_eq!(all[1].bound_trx, 1);
+        assert_eq!(all[1].submit_sm_count, 7);
     }
 }

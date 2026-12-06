@@ -1,25 +1,29 @@
 use axum::Router;
 use axum::extract::{ConnectInfo, Extension, Path, Query, Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, post};
 use chrono::Utc;
 use compact_str::CompactString;
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use smsg_core::{
-    Cid, Fid, Gid, Group, HttpConnector, MoConnectorRef, MtCredential, PasswordHash,
-    SmppClientConfig, SmppsCredential, Uid, User, validate_username,
+    BindMode, Cid, DlrMsgIdBase, Fid, Gid, Group, HttpConnector, MoConnectorRef, Money,
+    MtCredential, MtQuotas, PasswordHash, SmppClientConfig, SmppsCredential, TlvRule, Uid, User,
+    validate_username,
 };
 use smsg_engine::{AuditEvent, GatewayEngine};
 use smsg_router::{
     FilterContext, FilterDef, InterceptorRule, MoRoute, MoRouteKind, MtRoute, MtRouteKind,
     WeightedTarget, select_mo_connector, select_mt_connector, weight_share_percent,
 };
+use smsg_smpp::UserSmppStatsSnapshot;
 use smsg_store::{
     ConfigStore, FilterRecord, InterceptorDirection, InterceptorRecord, Ledger, MessageLog,
     MoRouteRecord, MtRouteRecord, QuotaOp,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use subtle::ConstantTimeEq;
@@ -31,11 +35,60 @@ pub struct AdminState {
     pub insecure_dev_admin: bool,
 }
 
-/// Builds the Admin REST API router (`127.0.0.1:8991`) with constant-time Bearer token auth.
+#[derive(Clone)]
+struct CorsState {
+    allowed_origins: Arc<Vec<String>>,
+    allow_any: bool,
+}
+
+impl CorsState {
+    fn from_origins(origins: &[String]) -> Option<Self> {
+        let cleaned: Vec<String> = origins
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            return None;
+        }
+        let allow_any = cleaned.iter().any(|o| o == "*");
+        Some(Self {
+            allowed_origins: Arc::new(cleaned),
+            allow_any,
+        })
+    }
+
+    fn resolve_origin(&self, origin: &str) -> Option<HeaderValue> {
+        if self.allowed_origins.iter().any(|o| o == origin) {
+            HeaderValue::from_str(origin).ok()
+        } else if self.allow_any {
+            Some(HeaderValue::from_static("*"))
+        } else {
+            None
+        }
+    }
+}
+
+const CORS_ALLOW_METHODS: &str = "GET, POST, PATCH, PUT, DELETE, OPTIONS";
+const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type";
+
+/// Builds the Admin REST API router (`127.0.0.1:8991`) with constant-time Bearer token auth
+/// and CORS disabled.
 pub fn router(
     engine: Arc<GatewayEngine>,
     admin_token: Option<String>,
     insecure_dev_admin: bool,
+) -> Router {
+    router_with_cors(engine, admin_token, insecure_dev_admin, &[])
+}
+
+/// Builds the Admin REST API router (`127.0.0.1:8991`) with constant-time Bearer token auth
+/// and optional CORS origin allowlist.
+pub fn router_with_cors(
+    engine: Arc<GatewayEngine>,
+    admin_token: Option<String>,
+    insecure_dev_admin: bool,
+    cors_allowed_origins: &[String],
 ) -> Router {
     let state = AdminState {
         engine,
@@ -51,7 +104,10 @@ pub fn router(
         .route("/admin/groups/{gid}", delete(delete_group))
         // Users
         .route("/admin/users", get(list_users).post(upsert_user))
-        .route("/admin/users/{uid}", get(get_user).delete(delete_user))
+        .route(
+            "/admin/users/{uid}",
+            get(get_user).patch(patch_user).delete(delete_user),
+        )
         .route("/admin/users/{uid}/enable", post(enable_user))
         .route("/admin/users/{uid}/disable", post(disable_user))
         .route("/admin/users/{uid}/unbind", post(unbind_user))
@@ -70,21 +126,45 @@ pub fn router(
             "/admin/connectors/smpp/{cid}/stop",
             post(stop_smpp_connector),
         )
-        .route("/admin/connectors/smpp/{cid}", delete(delete_smpp_connector))
+        .route(
+            "/admin/connectors/smpp/{cid}",
+            get(get_smpp_connector)
+                .patch(patch_smpp_connector)
+                .delete(delete_smpp_connector),
+        )
         // HTTP Connectors
         .route(
             "/admin/connectors/http",
             get(list_http_connectors).post(upsert_http_connector),
         )
-        .route("/admin/connectors/http/{cid}", delete(delete_http_connector))
+        .route(
+            "/admin/connectors/http/{cid}",
+            get(get_http_connector).delete(delete_http_connector),
+        )
         // Filters
         .route("/admin/filters", get(list_filters).post(upsert_filter))
-        .route("/admin/filters/{fid}", delete(delete_filter))
+        .route("/admin/filters/{fid}", get(get_filter).delete(delete_filter))
         // Routes
-        .route("/admin/routes/mt", get(list_mt_routes).post(upsert_mt_route))
-        .route("/admin/routes/mt/{order}", delete(delete_mt_route))
-        .route("/admin/routes/mo", get(list_mo_routes).post(upsert_mo_route))
-        .route("/admin/routes/mo/{order}", delete(delete_mo_route))
+        .route(
+            "/admin/routes/mt",
+            get(list_mt_routes)
+                .post(upsert_mt_route)
+                .delete(flush_mt_routes),
+        )
+        .route(
+            "/admin/routes/mt/{order}",
+            get(get_mt_route).delete(delete_mt_route),
+        )
+        .route(
+            "/admin/routes/mo",
+            get(list_mo_routes)
+                .post(upsert_mo_route)
+                .delete(flush_mo_routes),
+        )
+        .route(
+            "/admin/routes/mo/{order}",
+            get(get_mo_route).delete(delete_mo_route),
+        )
         .route("/admin/routes/test", post(test_route))
         // Interceptors
         .route(
@@ -109,10 +189,88 @@ pub fn router(
         .route("/admin/dlq", get(list_dlq).delete(purge_dlq))
         .route("/admin/dlq/{id}/replay", post(replay_dlq))
         .route("/admin/stats", get(get_stats))
+        .route("/admin/stats/users", get(get_users_stats))
+        .route("/admin/stats/users/{uid}", get(get_user_stats))
+        .route("/admin/stats/connectors/{cid}", get(get_connector_stats))
+        .route("/admin/stats/smpps", get(get_smpps_stats))
         .layer(middleware::from_fn_with_state(state.clone(), bearer_auth_mw))
         .with_state(state);
 
-    crate::ui::router().merge(api_router)
+    let app = crate::ui::router().merge(api_router);
+    if let Some(cors) = CorsState::from_origins(cors_allowed_origins) {
+        app.layer(middleware::from_fn_with_state(cors, cors_mw))
+    } else {
+        app
+    }
+}
+
+async fn cors_mw(State(cors): State<CorsState>, req: Request, next: Next) -> Response {
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+
+    if req.method() == Method::OPTIONS
+        && let Some(ref orig) = origin
+    {
+        if let Some(allow_origin) = cors.resolve_origin(orig) {
+            let mut resp = StatusCode::NO_CONTENT.into_response();
+            let headers = resp.headers_mut();
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin);
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static(CORS_ALLOW_METHODS),
+            );
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static(CORS_ALLOW_HEADERS),
+            );
+            headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+            return resp;
+        }
+        let mut resp = StatusCode::FORBIDDEN.into_response();
+        resp.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Origin"));
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    if let Some(existing) = headers.get(header::VARY).and_then(|v| v.to_str().ok()) {
+        if !existing
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case("origin"))
+            && let Ok(val) = HeaderValue::from_str(&format!("{existing}, Origin"))
+        {
+            headers.insert(header::VARY, val);
+        }
+    } else {
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    }
+
+    if let Some(ref orig) = origin
+        && let Some(allow_origin) = cors.resolve_origin(orig)
+    {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin);
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static(CORS_ALLOW_METHODS),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static(CORS_ALLOW_HEADERS),
+        );
+    }
+    resp
+}
+
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone)]
@@ -455,9 +613,105 @@ struct UserInput {
     smpps: SmppsCredential,
 }
 
-async fn list_users(State(state): State<AdminState>) -> Response {
+#[derive(Deserialize)]
+struct ListUsersQuery {
+    gid: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct PatchMtAuthorizations {
+    http_send: Option<bool>,
+    http_bulk: Option<bool>,
+    http_balance: Option<bool>,
+    http_rate: Option<bool>,
+    smpps_send: Option<bool>,
+    http_long_content: Option<bool>,
+    set_dlr_level: Option<bool>,
+    http_set_dlr_method: Option<bool>,
+    set_source_address: Option<bool>,
+    set_priority: Option<bool>,
+    set_validity_period: Option<bool>,
+    set_hex_content: Option<bool>,
+    set_schedule_delivery_time: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct PatchMtValueFilters {
+    destination_address: Option<String>,
+    source_address: Option<String>,
+    priority: Option<String>,
+    validity_period: Option<String>,
+    content: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct PatchMtDefaults {
+    #[serde(default, deserialize_with = "deserialize_some")]
+    source_address: Option<Option<CompactString>>,
+}
+
+#[derive(Deserialize, Default)]
+struct PatchMtQuotas {
+    #[serde(default, deserialize_with = "deserialize_some")]
+    balance: Option<Option<Money>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    early_decrement_percent: Option<Option<u8>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    submit_sm_count: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    http_throughput: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    smpps_throughput: Option<Option<f64>>,
+}
+
+#[derive(Deserialize, Default)]
+struct PatchMtCredential {
+    authorizations: Option<PatchMtAuthorizations>,
+    value_filters: Option<PatchMtValueFilters>,
+    defaults: Option<PatchMtDefaults>,
+    quotas: Option<PatchMtQuotas>,
+}
+
+#[derive(Deserialize, Default)]
+struct PatchSmppsCredential {
+    bind: Option<bool>,
+    ip_allowlist: Option<Vec<IpNet>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    max_bindings: Option<Option<u32>>,
+}
+
+#[derive(Deserialize, Default)]
+struct PatchUserInput {
+    gid: Option<String>,
+    username: Option<String>,
+    password: Option<PasswordInput>,
+    enabled: Option<bool>,
+    mt: Option<PatchMtCredential>,
+    smpps: Option<PatchSmppsCredential>,
+}
+
+async fn list_users(
+    State(state): State<AdminState>,
+    Query(query): Query<ListUsersQuery>,
+) -> Response {
+    let filter_gid = match query
+        .gid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match Gid::new(raw) {
+            Ok(g) => Some(g),
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => None,
+    };
+
     match state.engine.config_store.list_users().await {
         Ok(mut users) => {
+            if let Some(ref gid) = filter_gid {
+                users.retain(|u| &u.gid == gid);
+            }
             for user in &mut users {
                 if let Some(live_quotas) = state.engine.ledger.get_quotas(&user.uid) {
                     user.mt.quotas = live_quotas;
@@ -577,6 +831,300 @@ async fn upsert_user(
             "gid={} username={} enabled={}",
             user.gid, user.username, user.enabled
         )),
+    );
+    ok_json(user)
+}
+
+async fn patch_user(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Path(raw_uid): Path<String>,
+    Json(input): Json<PatchUserInput>,
+) -> Response {
+    let uid = match Uid::new(raw_uid) {
+        Ok(u) => u,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let mut user = match state.engine.config_store.get_user(&uid).await {
+        Ok(Some(u)) => u,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, format!("User '{uid}' not found")),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    // Preserve live quotas from the in-memory ledger unless explicitly modified below.
+    if let Some(live_quotas) = state.engine.ledger.get_quotas(&uid) {
+        user.mt.quotas = live_quotas;
+    }
+
+    let mut updated_fields: Vec<&'static str> = Vec::new();
+
+    if let Some(raw_gid) = input.gid {
+        match Gid::new(raw_gid) {
+            Ok(g) => {
+                user.gid = g;
+                updated_fields.push("gid");
+            }
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        }
+    }
+
+    if let Some(raw_username) = input.username {
+        match validate_username(&raw_username) {
+            Ok(u) => {
+                if u != user.username {
+                    match state
+                        .engine
+                        .config_store
+                        .get_user_by_username(u.as_str())
+                        .await
+                    {
+                        Ok(Some(existing)) if existing.uid != uid => {
+                            return err_resp(
+                                StatusCode::CONFLICT,
+                                format!("Username '{u}' is already in use"),
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+                        }
+                    }
+                }
+                user.username = u;
+                updated_fields.push("username");
+            }
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        }
+    }
+
+    if let Some(pw_input) = input.password {
+        let password = match pw_input {
+            PasswordInput::Hash(h) => h,
+            PasswordInput::Plain(plain) => {
+                match tokio::task::spawn_blocking(move || PasswordHash::hash_argon2(&plain)).await {
+                    Ok(Ok(hash)) => hash,
+                    Ok(Err(e)) => {
+                        return err_resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("password hash error: {e}"),
+                        );
+                    }
+                    Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                }
+            }
+        };
+        user.password = password;
+        updated_fields.push("password");
+    }
+
+    let mut unban_after_validation = false;
+    if let Some(enabled) = input.enabled {
+        user.enabled = enabled;
+        if enabled {
+            unban_after_validation = true;
+        }
+        updated_fields.push("enabled");
+    }
+
+    let mut quota_ops: Vec<QuotaOp> = Vec::new();
+    if let Some(mt) = input.mt {
+        if let Some(auth) = mt.authorizations {
+            let a = &mut user.mt.authorizations;
+            if let Some(v) = auth.http_send {
+                a.http_send = v;
+            }
+            if let Some(v) = auth.http_bulk {
+                a.http_bulk = v;
+            }
+            if let Some(v) = auth.http_balance {
+                a.http_balance = v;
+            }
+            if let Some(v) = auth.http_rate {
+                a.http_rate = v;
+            }
+            if let Some(v) = auth.smpps_send {
+                a.smpps_send = v;
+            }
+            if let Some(v) = auth.http_long_content {
+                a.http_long_content = v;
+            }
+            if let Some(v) = auth.set_dlr_level {
+                a.set_dlr_level = v;
+            }
+            if let Some(v) = auth.http_set_dlr_method {
+                a.http_set_dlr_method = v;
+            }
+            if let Some(v) = auth.set_source_address {
+                a.set_source_address = v;
+            }
+            if let Some(v) = auth.set_priority {
+                a.set_priority = v;
+            }
+            if let Some(v) = auth.set_validity_period {
+                a.set_validity_period = v;
+            }
+            if let Some(v) = auth.set_hex_content {
+                a.set_hex_content = v;
+            }
+            if let Some(v) = auth.set_schedule_delivery_time {
+                a.set_schedule_delivery_time = v;
+            }
+            updated_fields.push("mt.authorizations");
+        }
+
+        if let Some(vf) = mt.value_filters {
+            let cur = &mut user.mt.value_filters;
+            if let Some(v) = vf.destination_address {
+                cur.destination_address = v;
+            }
+            if let Some(v) = vf.source_address {
+                cur.source_address = v;
+            }
+            if let Some(v) = vf.priority {
+                cur.priority = v;
+            }
+            if let Some(v) = vf.validity_period {
+                cur.validity_period = v;
+            }
+            if let Some(v) = vf.content {
+                cur.content = v;
+            }
+            if let Err(e) = cur.compile() {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid mt.value_filters regex: {e}"),
+                );
+            }
+            updated_fields.push("mt.value_filters");
+        }
+
+        if let Some(defs) = mt.defaults {
+            if let Some(src) = defs.source_address {
+                user.mt.defaults.source_address = src;
+            }
+            updated_fields.push("mt.defaults");
+        }
+
+        if let Some(q) = mt.quotas {
+            if let Some(bal) = q.balance {
+                quota_ops.push(QuotaOp::SetBalance(bal));
+            }
+            if let Some(pct) = q.early_decrement_percent {
+                if let Some(v) = pct
+                    && (v == 0 || v > 100)
+                {
+                    return err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "mt.quotas.early_decrement_percent must be within 1..=100",
+                    );
+                }
+                quota_ops.push(QuotaOp::SetEarlyPercent(pct));
+            }
+            if let Some(cnt) = q.submit_sm_count {
+                quota_ops.push(QuotaOp::SetSmsCount(cnt));
+            }
+            if let Some(tps) = q.http_throughput {
+                if let Some(v) = tps
+                    && (!v.is_finite() || v < 0.0)
+                {
+                    return err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "mt.quotas.http_throughput must be finite and non-negative",
+                    );
+                }
+                quota_ops.push(QuotaOp::SetHttpThroughput(tps));
+            }
+            if let Some(tps) = q.smpps_throughput {
+                if let Some(v) = tps
+                    && (!v.is_finite() || v < 0.0)
+                {
+                    return err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "mt.quotas.smpps_throughput must be finite and non-negative",
+                    );
+                }
+                quota_ops.push(QuotaOp::SetSmppsThroughput(tps));
+            }
+            updated_fields.push("mt.quotas");
+        }
+    }
+
+    if let Some(smpps) = input.smpps {
+        if let Some(bind) = smpps.bind {
+            user.smpps.bind = bind;
+        }
+        if let Some(allowlist) = smpps.ip_allowlist {
+            user.smpps.ip_allowlist = allowlist;
+        }
+        if let Some(max_bindings) = smpps.max_bindings {
+            user.smpps.max_bindings = max_bindings;
+        }
+        updated_fields.push("smpps");
+    }
+
+    for op in quota_ops {
+        match state.engine.ledger.apply_quota_change(&uid, op).await {
+            Ok(q) => user.mt.quotas = q,
+            Err(e) => {
+                record_audit(
+                    &state,
+                    audit_ctx.as_deref(),
+                    "user.patch",
+                    "user",
+                    uid.as_str(),
+                    "error",
+                    Some(e.to_string()),
+                );
+                return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
+        }
+    }
+
+    if unban_after_validation {
+        state.engine.smpp_registry.unban_user(uid.as_str());
+    }
+
+    user.auth_epoch = user.auth_epoch.saturating_add(1);
+
+    if let Err(e) = state.engine.config_store.upsert_user(&user).await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "user.patch",
+            "user",
+            uid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if let Err(e) = state.engine.reload_snapshot().await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "user.patch",
+            "user",
+            uid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
+        return err_resp(StatusCode::BAD_REQUEST, e.to_string());
+    }
+
+    // Never include plaintext password or password hash in audit detail.
+    let detail = if updated_fields.is_empty() {
+        Some("fields=none".to_owned())
+    } else {
+        Some(format!("fields={}", updated_fields.join(",")))
+    };
+    record_audit(
+        &state,
+        audit_ctx.as_deref(),
+        "user.patch",
+        "user",
+        uid.as_str(),
+        "ok",
+        detail,
     );
     ok_json(user)
 }
@@ -830,11 +1378,350 @@ async fn delete_user(
 
 // ── SMPP Connectors ──────────────────────────────────────────────────────────
 
+#[derive(Deserialize, Default)]
+struct PatchSmppTlsConfig {
+    enabled: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    ca_path: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    cert_path: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    key_path: Option<Option<String>>,
+    danger_accept_invalid_certs: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct PatchSmppConnectorInput {
+    host: Option<String>,
+    port: Option<u16>,
+    binds: Option<u16>,
+    max_window: Option<u16>,
+    tls: Option<PatchSmppTlsConfig>,
+    bind_mode: Option<BindMode>,
+    username: Option<CompactString>,
+    password: Option<CompactString>,
+    system_type: Option<CompactString>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    addr_range: Option<Option<CompactString>>,
+    bind_ton: Option<u8>,
+    bind_npi: Option<u8>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    source_addr: Option<Option<CompactString>>,
+    source_addr_ton: Option<u8>,
+    source_addr_npi: Option<u8>,
+    dest_addr_ton: Option<u8>,
+    dest_addr_npi: Option<u8>,
+    service_type: Option<CompactString>,
+    esm_class: Option<u8>,
+    protocol_id: Option<u8>,
+    priority_flag: Option<u8>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    validity_period: Option<Option<CompactString>>,
+    replace_if_present_flag: Option<u8>,
+    sm_default_msg_id: Option<u8>,
+    data_coding: Option<u8>,
+    bind_timeout_secs: Option<u64>,
+    enquire_link_interval_secs: Option<u64>,
+    inactivity_timeout_secs: Option<u64>,
+    response_timeout_secs: Option<u64>,
+    pdu_read_timeout_secs: Option<u64>,
+    reconnect_on_loss: Option<bool>,
+    reconnect_on_loss_delay_secs: Option<u64>,
+    reconnect_on_failure: Option<bool>,
+    reconnect_on_failure_delay_secs: Option<u64>,
+    submit_throughput: Option<f64>,
+    requeue_delay_secs: Option<u64>,
+    dlr_expiry_secs: Option<u64>,
+    dlr_msgid_base: Option<DlrMsgIdBase>,
+    custom_tlvs: Option<Vec<TlvRule>>,
+    log_privacy: Option<bool>,
+    enabled: Option<bool>,
+}
+
 async fn list_smpp_connectors(State(state): State<AdminState>) -> Response {
     match state.engine.config_store.list_smpp_connectors().await {
         Ok(list) => ok_json(list),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+async fn get_smpp_connector(
+    State(state): State<AdminState>,
+    Path(raw_cid): Path<String>,
+) -> Response {
+    let cid = match Cid::new(raw_cid) {
+        Ok(c) => c,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    match state.engine.config_store.get_smpp_connector(&cid).await {
+        Ok(Some(cfg)) => ok_json(cfg),
+        Ok(None) => err_resp(
+            StatusCode::NOT_FOUND,
+            format!("Connector '{cid}' not found"),
+        ),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn patch_smpp_connector(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Path(raw_cid): Path<String>,
+    Json(input): Json<PatchSmppConnectorInput>,
+) -> Response {
+    let cid = match Cid::new(raw_cid) {
+        Ok(c) => c,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let mut cfg = match state.engine.config_store.get_smpp_connector(&cid).await {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                format!("Connector '{cid}' not found"),
+            );
+        }
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let mut updated_fields: Vec<&'static str> = Vec::new();
+    if let Some(v) = input.host {
+        if v.trim().is_empty() {
+            return err_resp(StatusCode::BAD_REQUEST, "host cannot be empty");
+        }
+        cfg.host = v;
+        updated_fields.push("host");
+    }
+    if let Some(v) = input.port {
+        if v == 0 {
+            return err_resp(StatusCode::BAD_REQUEST, "port must be non-zero");
+        }
+        cfg.port = v;
+        updated_fields.push("port");
+    }
+    if let Some(v) = input.binds {
+        if v == 0 {
+            return err_resp(StatusCode::BAD_REQUEST, "binds must be >= 1");
+        }
+        cfg.binds = v;
+        updated_fields.push("binds");
+    }
+    if let Some(v) = input.max_window {
+        if v == 0 {
+            return err_resp(StatusCode::BAD_REQUEST, "max_window must be >= 1");
+        }
+        cfg.max_window = v;
+        updated_fields.push("max_window");
+    }
+    if let Some(tls) = input.tls {
+        if let Some(v) = tls.enabled {
+            cfg.tls.enabled = v;
+        }
+        if let Some(v) = tls.ca_path {
+            cfg.tls.ca_path = v;
+        }
+        if let Some(v) = tls.cert_path {
+            cfg.tls.cert_path = v;
+        }
+        if let Some(v) = tls.key_path {
+            cfg.tls.key_path = v;
+        }
+        if let Some(v) = tls.danger_accept_invalid_certs {
+            cfg.tls.danger_accept_invalid_certs = v;
+        }
+        updated_fields.push("tls");
+    }
+    if let Some(v) = input.bind_mode {
+        cfg.bind_mode = v;
+        updated_fields.push("bind_mode");
+    }
+    if let Some(v) = input.username {
+        cfg.username = v;
+        updated_fields.push("username");
+    }
+    if let Some(v) = input.password {
+        cfg.password = v;
+        updated_fields.push("password");
+    }
+    if let Some(v) = input.system_type {
+        cfg.system_type = v;
+        updated_fields.push("system_type");
+    }
+    if let Some(v) = input.addr_range {
+        cfg.addr_range = v;
+        updated_fields.push("addr_range");
+    }
+    if let Some(v) = input.bind_ton {
+        cfg.bind_ton = v;
+        updated_fields.push("bind_ton");
+    }
+    if let Some(v) = input.bind_npi {
+        cfg.bind_npi = v;
+        updated_fields.push("bind_npi");
+    }
+    if let Some(v) = input.source_addr {
+        cfg.source_addr = v;
+        updated_fields.push("source_addr");
+    }
+    if let Some(v) = input.source_addr_ton {
+        cfg.source_addr_ton = v;
+        updated_fields.push("source_addr_ton");
+    }
+    if let Some(v) = input.source_addr_npi {
+        cfg.source_addr_npi = v;
+        updated_fields.push("source_addr_npi");
+    }
+    if let Some(v) = input.dest_addr_ton {
+        cfg.dest_addr_ton = v;
+        updated_fields.push("dest_addr_ton");
+    }
+    if let Some(v) = input.dest_addr_npi {
+        cfg.dest_addr_npi = v;
+        updated_fields.push("dest_addr_npi");
+    }
+    if let Some(v) = input.service_type {
+        cfg.service_type = v;
+        updated_fields.push("service_type");
+    }
+    if let Some(v) = input.esm_class {
+        cfg.esm_class = v;
+        updated_fields.push("esm_class");
+    }
+    if let Some(v) = input.protocol_id {
+        cfg.protocol_id = v;
+        updated_fields.push("protocol_id");
+    }
+    if let Some(v) = input.priority_flag {
+        cfg.priority_flag = v;
+        updated_fields.push("priority_flag");
+    }
+    if let Some(v) = input.validity_period {
+        cfg.validity_period = v;
+        updated_fields.push("validity_period");
+    }
+    if let Some(v) = input.replace_if_present_flag {
+        cfg.replace_if_present_flag = v;
+        updated_fields.push("replace_if_present_flag");
+    }
+    if let Some(v) = input.sm_default_msg_id {
+        cfg.sm_default_msg_id = v;
+        updated_fields.push("sm_default_msg_id");
+    }
+    if let Some(v) = input.data_coding {
+        cfg.data_coding = v;
+        updated_fields.push("data_coding");
+    }
+    if let Some(v) = input.bind_timeout_secs {
+        cfg.bind_timeout_secs = v;
+        updated_fields.push("bind_timeout_secs");
+    }
+    if let Some(v) = input.enquire_link_interval_secs {
+        cfg.enquire_link_interval_secs = v;
+        updated_fields.push("enquire_link_interval_secs");
+    }
+    if let Some(v) = input.inactivity_timeout_secs {
+        cfg.inactivity_timeout_secs = v;
+        updated_fields.push("inactivity_timeout_secs");
+    }
+    if let Some(v) = input.response_timeout_secs {
+        cfg.response_timeout_secs = v;
+        updated_fields.push("response_timeout_secs");
+    }
+    if let Some(v) = input.pdu_read_timeout_secs {
+        cfg.pdu_read_timeout_secs = v;
+        updated_fields.push("pdu_read_timeout_secs");
+    }
+    if let Some(v) = input.reconnect_on_loss {
+        cfg.reconnect_on_loss = v;
+        updated_fields.push("reconnect_on_loss");
+    }
+    if let Some(v) = input.reconnect_on_loss_delay_secs {
+        cfg.reconnect_on_loss_delay_secs = v;
+        updated_fields.push("reconnect_on_loss_delay_secs");
+    }
+    if let Some(v) = input.reconnect_on_failure {
+        cfg.reconnect_on_failure = v;
+        updated_fields.push("reconnect_on_failure");
+    }
+    if let Some(v) = input.reconnect_on_failure_delay_secs {
+        cfg.reconnect_on_failure_delay_secs = v;
+        updated_fields.push("reconnect_on_failure_delay_secs");
+    }
+    if let Some(v) = input.submit_throughput {
+        if !v.is_finite() || v < 0.0 {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "submit_throughput must be finite and non-negative",
+            );
+        }
+        cfg.submit_throughput = v;
+        updated_fields.push("submit_throughput");
+    }
+    if let Some(v) = input.requeue_delay_secs {
+        cfg.requeue_delay_secs = v;
+        updated_fields.push("requeue_delay_secs");
+    }
+    if let Some(v) = input.dlr_expiry_secs {
+        cfg.dlr_expiry_secs = v;
+        updated_fields.push("dlr_expiry_secs");
+    }
+    if let Some(v) = input.dlr_msgid_base {
+        cfg.dlr_msgid_base = v;
+        updated_fields.push("dlr_msgid_base");
+    }
+    if let Some(v) = input.custom_tlvs {
+        cfg.custom_tlvs = v;
+        updated_fields.push("custom_tlvs");
+    }
+    if let Some(v) = input.log_privacy {
+        cfg.log_privacy = v;
+        updated_fields.push("log_privacy");
+    }
+    if let Some(v) = input.enabled {
+        cfg.enabled = v;
+        updated_fields.push("enabled");
+    }
+
+    if let Err(e) = state.engine.config_store.upsert_smpp_connector(&cfg).await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "connector.smpp.patch",
+            "smpp_connector",
+            cid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if let Err(e) = state.engine.reload_snapshot().await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "connector.smpp.patch",
+            "smpp_connector",
+            cid.as_str(),
+            "error",
+            Some(e.to_string()),
+        );
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    // Never log connector password in audit detail.
+    let detail = if updated_fields.is_empty() {
+        Some("fields=none".to_owned())
+    } else {
+        Some(format!("fields={}", updated_fields.join(",")))
+    };
+    record_audit(
+        &state,
+        audit_ctx.as_deref(),
+        "connector.smpp.patch",
+        "smpp_connector",
+        cid.as_str(),
+        "ok",
+        detail,
+    );
+    ok_json(cfg)
 }
 
 async fn upsert_smpp_connector(
@@ -1013,6 +1900,24 @@ async fn list_http_connectors(State(state): State<AdminState>) -> Response {
     }
 }
 
+async fn get_http_connector(
+    State(state): State<AdminState>,
+    Path(raw_cid): Path<String>,
+) -> Response {
+    let cid = match Cid::new(raw_cid) {
+        Ok(c) => c,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    match state.engine.config_store.get_http_connector(&cid).await {
+        Ok(Some(cfg)) => ok_json(cfg),
+        Ok(None) => err_resp(
+            StatusCode::NOT_FOUND,
+            format!("HTTP connector '{cid}' not found"),
+        ),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 async fn upsert_http_connector(
     State(state): State<AdminState>,
     audit_ctx: Option<Extension<AuditContext>>,
@@ -1110,6 +2015,20 @@ struct FilterInput {
 async fn list_filters(State(state): State<AdminState>) -> Response {
     match state.engine.config_store.list_filters().await {
         Ok(list) => ok_json(list),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn get_filter(State(state): State<AdminState>, Path(raw_fid): Path<String>) -> Response {
+    let fid = match Fid::new(raw_fid) {
+        Ok(f) => f,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    match state.engine.config_store.list_filters().await {
+        Ok(list) => match list.into_iter().find(|r| r.fid == fid) {
+            Some(rec) => ok_json(rec),
+            None => err_resp(StatusCode::NOT_FOUND, format!("Filter '{fid}' not found")),
+        },
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -1222,6 +2141,70 @@ async fn list_mt_routes(State(state): State<AdminState>) -> Response {
     }
 }
 
+async fn get_mt_route(State(state): State<AdminState>, Path(order): Path<u32>) -> Response {
+    match state.engine.config_store.list_mt_routes().await {
+        Ok(recs) => match recs.into_iter().find(|r| r.order == order) {
+            Some(rec) => match serde_json::from_str::<MtRoute>(&rec.payload_json) {
+                Ok(route) => ok_json(route),
+                Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            },
+            None => err_resp(StatusCode::NOT_FOUND, format!("MT route {order} not found")),
+        },
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn flush_mt_routes(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+) -> Response {
+    let recs = match state.engine.config_store.list_mt_routes().await {
+        Ok(r) => r,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let mut flushed = 0usize;
+    for rec in recs {
+        match state.engine.config_store.delete_mt_route(rec.order).await {
+            Ok(true) => flushed += 1,
+            Ok(false) => {}
+            Err(e) => {
+                record_audit(
+                    &state,
+                    audit_ctx.as_deref(),
+                    "route.mt.flush",
+                    "mt_route",
+                    "*",
+                    "error",
+                    Some(e.to_string()),
+                );
+                return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
+        }
+    }
+    if let Err(e) = state.engine.reload_snapshot().await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "route.mt.flush",
+            "mt_route",
+            "*",
+            "error",
+            Some(e.to_string()),
+        );
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    record_audit(
+        &state,
+        audit_ctx.as_deref(),
+        "route.mt.flush",
+        "mt_route",
+        "*",
+        "ok",
+        Some(format!("flushed={flushed}")),
+    );
+    ok_json(serde_json::json!({ "flushed": flushed }))
+}
+
 async fn upsert_mt_route(
     State(state): State<AdminState>,
     audit_ctx: Option<Extension<AuditContext>>,
@@ -1321,6 +2304,70 @@ async fn list_mo_routes(State(state): State<AdminState>) -> Response {
         }
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+async fn get_mo_route(State(state): State<AdminState>, Path(order): Path<u32>) -> Response {
+    match state.engine.config_store.list_mo_routes().await {
+        Ok(recs) => match recs.into_iter().find(|r| r.order == order) {
+            Some(rec) => match serde_json::from_str::<MoRoute>(&rec.payload_json) {
+                Ok(route) => ok_json(route),
+                Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            },
+            None => err_resp(StatusCode::NOT_FOUND, format!("MO route {order} not found")),
+        },
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn flush_mo_routes(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+) -> Response {
+    let recs = match state.engine.config_store.list_mo_routes().await {
+        Ok(r) => r,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let mut flushed = 0usize;
+    for rec in recs {
+        match state.engine.config_store.delete_mo_route(rec.order).await {
+            Ok(true) => flushed += 1,
+            Ok(false) => {}
+            Err(e) => {
+                record_audit(
+                    &state,
+                    audit_ctx.as_deref(),
+                    "route.mo.flush",
+                    "mo_route",
+                    "*",
+                    "error",
+                    Some(e.to_string()),
+                );
+                return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
+        }
+    }
+    if let Err(e) = state.engine.reload_snapshot().await {
+        record_audit(
+            &state,
+            audit_ctx.as_deref(),
+            "route.mo.flush",
+            "mo_route",
+            "*",
+            "error",
+            Some(e.to_string()),
+        );
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    record_audit(
+        &state,
+        audit_ctx.as_deref(),
+        "route.mo.flush",
+        "mo_route",
+        "*",
+        "ok",
+        Some(format!("flushed={flushed}")),
+    );
+    ok_json(serde_json::json!({ "flushed": flushed }))
 }
 
 async fn upsert_mo_route(
@@ -1594,6 +2641,122 @@ async fn list_audit_events(
 
 // ── Stats ────────────────────────────────────────────────────────────────────
 
+#[derive(Serialize)]
+struct UserStatsResponse {
+    uid: Uid,
+    gid: Gid,
+    username: CompactString,
+    enabled: bool,
+    quotas: MtQuotas,
+    #[serde(flatten)]
+    smpps: UserSmppStatsSnapshot,
+}
+
+fn build_connector_stats_summary(
+    state: &AdminState,
+    cid: &Cid,
+    include_sessions: bool,
+) -> serde_json::Value {
+    let stats_list = state.engine.connectors.connector_stats(cid);
+    let mut submit_req = 0u64;
+    let mut submit_ok = 0u64;
+    let mut submit_err = 0u64;
+    let mut deliver = 0u64;
+    let mut data_sm = 0u64;
+    let mut bound = 0u64;
+    let mut disconnected = 0u64;
+    let mut in_flight = 0u64;
+    let mut effective_window = 0u64;
+    let mut elink = 0u64;
+    let mut throttled = 0u64;
+    let mut timeout = 0u64;
+    let mut last_activity_unix = 0u64;
+    let mut created_at_unix = 0u64;
+
+    let mut sessions = Vec::new();
+    for (idx, st) in stats_list.iter().enumerate() {
+        let s_submit_req = st.submit_sm_request_count.load(Ordering::Relaxed);
+        let s_submit_ok = st.submit_sm_count.load(Ordering::Relaxed);
+        let s_submit_err = st.submit_sm_error_count.load(Ordering::Relaxed);
+        let s_deliver = st.deliver_sm_count.load(Ordering::Relaxed);
+        let s_data_sm = st.data_sm_count.load(Ordering::Relaxed);
+        let s_bound = st.bound_count.load(Ordering::Relaxed);
+        let s_disconnected = st.disconnected_count.load(Ordering::Relaxed);
+        let s_in_flight = st.in_flight.load(Ordering::Relaxed);
+        let s_effective_window = st.effective_window.load(Ordering::Relaxed);
+        let s_elink = st.elink_count.load(Ordering::Relaxed);
+        let s_throttled = st.throttled_error_count.load(Ordering::Relaxed);
+        let s_timeout = st.timeout_count.load(Ordering::Relaxed);
+        let s_last_act = st.last_activity_unix.load(Ordering::Relaxed);
+        let s_created = st.created_at_unix;
+
+        submit_req += s_submit_req;
+        submit_ok += s_submit_ok;
+        submit_err += s_submit_err;
+        deliver += s_deliver;
+        data_sm += s_data_sm;
+        bound += s_bound;
+        disconnected += s_disconnected;
+        in_flight += s_in_flight;
+        effective_window += s_effective_window;
+        elink += s_elink;
+        throttled += s_throttled;
+        timeout += s_timeout;
+        if s_last_act > last_activity_unix {
+            last_activity_unix = s_last_act;
+        }
+        if s_created > 0 && (created_at_unix == 0 || s_created < created_at_unix) {
+            created_at_unix = s_created;
+        }
+
+        if include_sessions {
+            sessions.push(serde_json::json!({
+                "slot": idx,
+                "state": format!("{:?}", st.state()),
+                "is_bound": st.state().is_bound(),
+                "bound_count": s_bound,
+                "disconnected_count": s_disconnected,
+                "submit_sm_request_count": s_submit_req,
+                "submit_sm_count": s_submit_ok,
+                "submit_sm_error_count": s_submit_err,
+                "deliver_sm_count": s_deliver,
+                "data_sm_count": s_data_sm,
+                "elink_count": s_elink,
+                "throttled_error_count": s_throttled,
+                "timeout_count": s_timeout,
+                "in_flight": s_in_flight,
+                "effective_window": s_effective_window,
+                "last_activity_unix": s_last_act,
+                "created_at_unix": s_created,
+            }));
+        }
+    }
+
+    let mut obj = serde_json::json!({
+        "is_bound": state.engine.connectors.is_bound(cid),
+        "binds": stats_list.len(),
+        "bound_count": bound,
+        "disconnected_count": disconnected,
+        "submit_sm_request_count": submit_req,
+        "submit_sm_count": submit_ok,
+        "submit_sm_error_count": submit_err,
+        "deliver_sm_count": deliver,
+        "data_sm_count": data_sm,
+        "elink_count": elink,
+        "throttled_error_count": throttled,
+        "timeout_count": timeout,
+        "in_flight": in_flight,
+        "effective_window": effective_window,
+        "last_activity_unix": last_activity_unix,
+        "created_at_unix": created_at_unix,
+    });
+    if include_sessions && let Some(map) = obj.as_object_mut() {
+        map.insert("cid".to_owned(), serde_json::json!(cid));
+        map.insert("sessions".to_owned(), serde_json::Value::Array(sessions));
+    }
+    obj
+}
+
 async fn get_stats(State(state): State<AdminState>) -> Response {
     let hs = &state.engine.http_stats;
     let http_json = serde_json::json!({
@@ -1614,36 +2777,9 @@ async fn get_stats(State(state): State<AdminState>) -> Response {
     let snapshot = state.engine.snapshots.load_full();
     let mut connectors = serde_json::Map::new();
     for cid in snapshot.smpp_connectors.keys() {
-        let stats_list = state.engine.connectors.connector_stats(cid);
-        let mut submit_req = 0u64;
-        let mut submit_ok = 0u64;
-        let mut submit_err = 0u64;
-        let mut deliver = 0u64;
-        let mut bound = 0u64;
-        let mut disconnected = 0u64;
-        let mut in_flight = 0u64;
-        for st in &stats_list {
-            submit_req += st.submit_sm_request_count.load(Ordering::Relaxed);
-            submit_ok += st.submit_sm_count.load(Ordering::Relaxed);
-            submit_err += st.submit_sm_error_count.load(Ordering::Relaxed);
-            deliver += st.deliver_sm_count.load(Ordering::Relaxed);
-            bound += st.bound_count.load(Ordering::Relaxed);
-            disconnected += st.disconnected_count.load(Ordering::Relaxed);
-            in_flight += st.in_flight.load(Ordering::Relaxed);
-        }
         connectors.insert(
             cid.to_string(),
-            serde_json::json!({
-                "is_bound": state.engine.connectors.is_bound(cid),
-                "binds": stats_list.len(),
-                "bound_count": bound,
-                "disconnected_count": disconnected,
-                "submit_sm_request_count": submit_req,
-                "submit_sm_count": submit_ok,
-                "submit_sm_error_count": submit_err,
-                "deliver_sm_count": deliver,
-                "in_flight": in_flight,
-            }),
+            build_connector_stats_summary(&state, cid, false),
         );
     }
 
@@ -1653,6 +2789,105 @@ async fn get_stats(State(state): State<AdminState>) -> Response {
         "smpps": smpps_json,
         "smpp_connectors": connectors,
     }))
+}
+
+async fn get_users_stats(State(state): State<AdminState>) -> Response {
+    let users = match state.engine.config_store.list_users().await {
+        Ok(list) => list,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let mut smpp_by_sys: HashMap<String, UserSmppStatsSnapshot> = state
+        .engine
+        .smpp_registry
+        .all_user_stats_snapshots()
+        .into_iter()
+        .map(|s| (s.system_id.clone(), s))
+        .collect();
+
+    let views: Vec<UserStatsResponse> = users
+        .into_iter()
+        .map(|user| {
+            let quotas = state
+                .engine
+                .ledger
+                .get_quotas(&user.uid)
+                .unwrap_or(user.mt.quotas);
+            let smpps = smpp_by_sys
+                .remove(user.username.as_str())
+                .unwrap_or_else(|| UserSmppStatsSnapshot::empty(user.username.as_str()));
+            UserStatsResponse {
+                uid: user.uid,
+                gid: user.gid,
+                username: user.username,
+                enabled: user.enabled,
+                quotas,
+                smpps,
+            }
+        })
+        .collect();
+
+    ok_json(views)
+}
+
+async fn get_user_stats(State(state): State<AdminState>, Path(raw_uid): Path<String>) -> Response {
+    let uid = match Uid::new(raw_uid) {
+        Ok(u) => u,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let user = match state.engine.config_store.get_user(&uid).await {
+        Ok(Some(u)) => u,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, format!("User '{uid}' not found")),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let quotas = state
+        .engine
+        .ledger
+        .get_quotas(&user.uid)
+        .unwrap_or(user.mt.quotas);
+    let smpps = state
+        .engine
+        .smpp_registry
+        .user_stats_snapshot(user.username.as_str())
+        .unwrap_or_else(|| UserSmppStatsSnapshot::empty(user.username.as_str()));
+
+    ok_json(UserStatsResponse {
+        uid: user.uid,
+        gid: user.gid,
+        username: user.username,
+        enabled: user.enabled,
+        quotas,
+        smpps,
+    })
+}
+
+async fn get_connector_stats(
+    State(state): State<AdminState>,
+    Path(raw_cid): Path<String>,
+) -> Response {
+    let cid = match Cid::new(raw_cid) {
+        Ok(c) => c,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let cfg = match state.engine.config_store.get_smpp_connector(&cid).await {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                format!("Connector '{cid}' not found"),
+            );
+        }
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let mut summary = build_connector_stats_summary(&state, &cid, true);
+    if let Some(map) = summary.as_object_mut() {
+        map.insert("enabled".to_owned(), serde_json::json!(cfg.enabled));
+    }
+    ok_json(summary)
+}
+
+async fn get_smpps_stats(State(state): State<AdminState>) -> Response {
+    ok_json(state.engine.smpp_stats.snapshot())
 }
 
 // ── Cluster Info ─────────────────────────────────────────────────────────────

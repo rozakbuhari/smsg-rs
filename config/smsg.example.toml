@@ -27,6 +27,9 @@ bind = "127.0.0.1:8991"
 # Set token here or via SMSG_ADMIN_TOKEN environment variable.
 token = "change-me-to-a-strong-random-token"
 insecure_dev_admin = false
+# Optional CORS allowed origins for external dashboards (disabled when empty).
+# Example: cors_allowed_origins = ["https://admin.example.com"]
+cors_allowed_origins = []
 
 # Optional active-active cluster configuration (set mode = "cluster" above):
 # [cluster]
