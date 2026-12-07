@@ -12,13 +12,13 @@ use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 use smsg_core::PasswordHash;
 use smsg_engine::GatewayEngine;
 use smsg_grpc::{
-    GrpcServerConfig, bind_reuseport_listener as bind_grpc_reuseport_listener,
+    GrpcServerConfig, ReloadableGrpcTls, bind_reuseport_listener as bind_grpc_reuseport_listener,
     serve_grpc_listener_with_config,
 };
 use smsg_http::{
-    HttpServerOptions, bind_reuseport_listener, build_admin_router_with_options,
-    build_legacy_router_with_options, build_metrics_router, build_rest_router_with_options,
-    load_tls_server_config, serve_http,
+    DEFAULT_TLS_WATCH_INTERVAL, HttpServerOptions, ReloadableHttpTls, TlsReloadRegistry,
+    bind_reuseport_listener, build_admin_router_with_options, build_legacy_router_with_options,
+    build_metrics_router, build_rest_router_with_options, serve_http, serve_http_reloadable,
 };
 use smsg_sim::{
     EsmeBindMode, EsmeLoadConfig, EsmeStreamEvent, GrpcLoadConfig, HttpLoadConfig,
@@ -28,9 +28,10 @@ use smsg_sim::{
 use smsg_smpp::{ReloadableServerTls, SmppServer};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -537,6 +538,7 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
 
     let cancel = CancellationToken::new();
     let trusted_proxies = app_cfg.parsed_trusted_proxies()?;
+    let tls_registry = Arc::new(TlsReloadRegistry::new());
 
     // 1. Legacy HTTP (:1401)
     let legacy_listener = bind_reuseport_listener(app_cfg.http.legacy_bind)
@@ -547,11 +549,15 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
         ..HttpServerOptions::default()
     };
     let legacy_app = build_legacy_router_with_options(engine.clone(), legacy_opts);
-    let legacy_tls = app_cfg.http.legacy_tls_config()?;
-    if let Some(ref tls) = legacy_tls {
-        load_tls_server_config(tls)
-            .context("failed to load Legacy HTTP TLS certificate/private key")?;
-    }
+    let legacy_tls = match app_cfg.http.legacy_tls_config()? {
+        Some(ref cfg) => {
+            let reloadable = ReloadableHttpTls::from_config(cfg)
+                .context("failed to load Legacy HTTP TLS certificate/private key")?;
+            tls_registry.register_http("legacy_http", cfg, reloadable.clone());
+            Some(reloadable)
+        }
+        None => None,
+    };
     let legacy_cancel = cancel.clone();
     let legacy_addr = legacy_listener.local_addr()?;
     info!(
@@ -561,13 +567,11 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
         "Legacy HTTP API listening"
     );
     let legacy_task = tokio::spawn(async move {
-        if let Err(err) = serve_http(
-            legacy_listener,
-            legacy_app,
-            legacy_tls.as_ref(),
-            async move { legacy_cancel.cancelled().await },
-        )
-        .await
+        if let Err(err) =
+            serve_http_reloadable(legacy_listener, legacy_app, legacy_tls, async move {
+                legacy_cancel.cancelled().await
+            })
+            .await
         {
             error!(error = %err, "Legacy HTTP server error");
         }
@@ -581,16 +585,20 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
         ..HttpServerOptions::default()
     };
     let rest_app = build_rest_router_with_options(engine.clone(), rest_opts);
-    let rest_tls = app_cfg.http.rest_tls_config()?;
-    if let Some(ref tls) = rest_tls {
-        load_tls_server_config(tls)
-            .context("failed to load REST/v2 HTTP TLS certificate/private key")?;
-    }
+    let rest_tls = match app_cfg.http.rest_tls_config()? {
+        Some(ref cfg) => {
+            let reloadable = ReloadableHttpTls::from_config(cfg)
+                .context("failed to load REST/v2 HTTP TLS certificate/private key")?;
+            tls_registry.register_http("rest_http", cfg, reloadable.clone());
+            Some(reloadable)
+        }
+        None => None,
+    };
     let rest_cancel = cancel.clone();
     let rest_addr = rest_listener.local_addr()?;
     info!(%rest_addr, tls = rest_tls.is_some(), "REST + v2 HTTP API listening");
     let rest_task = tokio::spawn(async move {
-        if let Err(err) = serve_http(rest_listener, rest_app, rest_tls.as_ref(), async move {
+        if let Err(err) = serve_http_reloadable(rest_listener, rest_app, rest_tls, async move {
             rest_cancel.cancelled().await
         })
         .await
@@ -605,6 +613,7 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
     let admin_opts = HttpServerOptions {
         trusted_proxies: trusted_proxies.clone(),
         cors_allowed_origins: app_cfg.admin.cors_allowed_origins.clone(),
+        tls_reload_registry: Some(tls_registry.clone()),
         ..HttpServerOptions::default()
     };
     let admin_app = build_admin_router_with_options(
@@ -613,11 +622,15 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
         app_cfg.admin.insecure_dev_admin,
         admin_opts,
     );
-    let admin_tls = app_cfg.admin.tls_config()?;
-    if let Some(ref tls) = admin_tls {
-        load_tls_server_config(tls)
-            .context("failed to load Admin HTTP TLS certificate/private key")?;
-    }
+    let admin_tls = match app_cfg.admin.tls_config()? {
+        Some(ref cfg) => {
+            let reloadable = ReloadableHttpTls::from_config(cfg)
+                .context("failed to load Admin HTTP TLS certificate/private key")?;
+            tls_registry.register_http("admin_http", cfg, reloadable.clone());
+            Some(reloadable)
+        }
+        None => None,
+    };
     let admin_cancel = cancel.clone();
     let admin_addr = admin_listener.local_addr()?;
     info!(
@@ -627,7 +640,7 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
         "Admin REST API listening"
     );
     let admin_task = tokio::spawn(async move {
-        if let Err(err) = serve_http(admin_listener, admin_app, admin_tls.as_ref(), async move {
+        if let Err(err) = serve_http_reloadable(admin_listener, admin_app, admin_tls, async move {
             admin_cancel.cancelled().await
         })
         .await
@@ -688,6 +701,17 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
             .context("tls_bind requires key_path")?;
         let tls = ReloadableServerTls::from_files(cert_path, key_path)
             .context("failed to load SMPP server TLS certificates")?;
+        let tls_for_reload = tls.clone();
+        tls_registry.register(
+            "smpp_tls",
+            cert_path.clone(),
+            key_path.clone(),
+            move |cert, key| {
+                tls_for_reload
+                    .reload_from_files(cert, key)
+                    .map_err(|e| e.to_string())
+            },
+        );
         let tls_server = SmppServer::new(
             smpp_cfg,
             engine.smpp_handler(),
@@ -713,8 +737,28 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
         let grpc_listener = bind_grpc_reuseport_listener(grpc_addr)
             .with_context(|| format!("failed to bind gRPC v2 {grpc_addr}"))?;
         let grpc_tls = app_cfg.grpc.tls_config()?;
+        let grpc_reloadable_tls = match grpc_tls {
+            Some(ref cfg) => {
+                let reloadable = ReloadableGrpcTls::from_config(cfg)
+                    .context("failed to load gRPC v2 TLS certificate/private key")?;
+                let tls_for_reload = reloadable.clone();
+                tls_registry.register(
+                    "grpc",
+                    cfg.cert_pem_path.clone(),
+                    cfg.key_pem_path.clone(),
+                    move |cert, key| {
+                        tls_for_reload
+                            .reload_from_files(cert, key)
+                            .map_err(|e| e.to_string())
+                    },
+                );
+                Some(reloadable)
+            }
+            None => None,
+        };
         let grpc_cfg = GrpcServerConfig {
-            tls: grpc_tls,
+            tls: None,
+            reloadable_tls: grpc_reloadable_tls,
             trusted_proxies,
             ..GrpcServerConfig::default()
         };
@@ -723,7 +767,7 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
         let local_grpc_addr = grpc_listener.local_addr()?;
         info!(
             grpc_addr = %local_grpc_addr,
-            tls = grpc_cfg.tls.is_some(),
+            tls = grpc_cfg.reloadable_tls.is_some(),
             "gRPC v2 API listening"
         );
         Some(tokio::spawn(async move {
@@ -738,9 +782,80 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
         None
     };
 
+    // 7. TLS certificate hot-reload: Unix SIGHUP handler + periodic file watcher (30s)
+    #[cfg(unix)]
+    let sighup_task = {
+        let reg = tls_registry.clone();
+        let sig_cancel = cancel.clone();
+        Some(tokio::spawn(async move {
+            let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            else {
+                warn!("failed to install SIGHUP handler for TLS certificate reload");
+                return;
+            };
+            loop {
+                tokio::select! {
+                    _ = sig_cancel.cancelled() => break,
+                    maybe = sig.recv() => {
+                        if maybe.is_none() {
+                            break;
+                        }
+                        if reg.is_empty() {
+                            info!("SIGHUP received: no TLS listeners configured");
+                            continue;
+                        }
+                        let reg_clone = reg.clone();
+                        match tokio::task::spawn_blocking(move || reg_clone.reload_all()).await {
+                            Ok(summary) if summary.failed == 0 => {
+                                info!(
+                                    total = summary.total,
+                                    reloaded = summary.reloaded,
+                                    "SIGHUP TLS certificate hot-reload succeeded"
+                                );
+                            }
+                            Ok(summary) => {
+                                warn!(
+                                    total = summary.total,
+                                    reloaded = summary.reloaded,
+                                    failed = summary.failed,
+                                    listeners = ?summary.listeners,
+                                    "SIGHUP TLS certificate hot-reload completed with errors; previous certs kept active for failed listeners"
+                                );
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "SIGHUP TLS reload task join error");
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+    };
+    #[cfg(not(unix))]
+    let sighup_task: Option<tokio::task::JoinHandle<()>> = None;
+
+    let tls_watcher_task = if !tls_registry.is_empty() {
+        info!(
+            listeners = tls_registry.len(),
+            interval_secs = DEFAULT_TLS_WATCH_INTERVAL.as_secs(),
+            "TLS certificate hot-reload watcher enabled"
+        );
+        Some(tls_registry.spawn_watcher(DEFAULT_TLS_WATCH_INTERVAL, cancel.clone()))
+    } else {
+        None
+    };
+
     wait_for_shutdown_signal().await;
     info!("shutdown signal received; draining servers and engine");
     cancel.cancel();
+
+    if let Some(t) = sighup_task {
+        let _ = t.await;
+    }
+    if let Some(t) = tls_watcher_task {
+        let _ = t.await;
+    }
 
     let _ = legacy_task.await;
     let _ = rest_task.await;

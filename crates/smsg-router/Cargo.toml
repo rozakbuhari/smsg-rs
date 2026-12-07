@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-aho-corasick.workspace = true
 arc-swap.workspace = true
 bytes.workspace = true
 chrono.workspace = true

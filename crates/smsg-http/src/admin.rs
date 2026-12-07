@@ -2,6 +2,7 @@
 mod admin_logs;
 
 use crate::proxy::{TrustedProxies, extract_client_ip};
+use crate::tls::{TlsReloadRegistry, TlsReloadSummary};
 use crate::{HttpExtraStats, HttpServerOptions, http_extra_stats, readyz_response};
 use axum::Router;
 use axum::extract::{ConnectInfo, Extension, Path, Query, Request, State};
@@ -19,7 +20,8 @@ use sha2::{Digest, Sha256};
 use smsg_core::{
     BindMode, Cid, DlrMsgIdBase, Fid, Gid, Group, HttpConnector, MoConnectorRef, Money,
     MtCredential, MtQuotas, PasswordHash, RedactedSmppClientConfig, RedactedUser, SmppClientConfig,
-    SmppsCredential, TlvRule, Uid, User, validate_username,
+    SmppsCredential, TlvRule, Uid, User, deserialize_opt_smpp_interface_version,
+    validate_smpp_interface_version, validate_username,
 };
 use smsg_engine::{AuditEvent, GatewayEngine};
 use smsg_router::{
@@ -134,6 +136,7 @@ pub struct AdminState {
     extra_stats: Arc<HttpExtraStats>,
     trusted_proxies: TrustedProxies,
     auth_limiter: Arc<AdminAuthRateLimiter>,
+    tls_reload_registry: Option<Arc<TlsReloadRegistry>>,
 }
 
 fn sha256_token(token: &str) -> [u8; 32] {
@@ -232,6 +235,7 @@ pub fn router_with_options(
         auth_limiter: Arc::new(AdminAuthRateLimiter::new(
             options.admin_auth_max_failures_per_min,
         )),
+        tls_reload_registry: options.tls_reload_registry.clone(),
     };
 
     let api_router = Router::new()
@@ -338,6 +342,7 @@ pub fn router_with_options(
         .route("/admin/stats/users/{uid}", get(get_user_stats))
         .route("/admin/stats/connectors/{cid}", get(get_connector_stats))
         .route("/admin/stats/smpps", get(get_smpps_stats))
+        .route("/admin/tls/reload", post(reload_tls_certs))
         .layer(middleware::from_fn_with_state(state.clone(), bearer_auth_mw))
         .with_state(state);
 
@@ -424,6 +429,15 @@ where
     D: serde::Deserializer<'de>,
 {
     Deserialize::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_some_interface_version<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<u8>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_opt_smpp_interface_version(deserializer).map(Some)
 }
 
 #[derive(Clone)]
@@ -1621,6 +1635,8 @@ struct PatchSmppConnectorInput {
     auto_detect_ton_npi: Option<bool>,
     send_more_messages_to_send: Option<bool>,
     apply_ton_npi_on_unknown: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_some_interface_version")]
+    interface_version: Option<Option<u8>>,
     enabled: Option<bool>,
 }
 
@@ -1883,6 +1899,15 @@ async fn patch_smpp_connector(
         cfg.apply_ton_npi_on_unknown = v;
         updated_fields.push("apply_ton_npi_on_unknown");
     }
+    if let Some(v) = input.interface_version {
+        if let Some(ver) = v
+            && let Err(e) = validate_smpp_interface_version(ver)
+        {
+            return err_resp(StatusCode::BAD_REQUEST, e);
+        }
+        cfg.interface_version = v;
+        updated_fields.push("interface_version");
+    }
     if let Some(v) = input.enabled {
         cfg.enabled = v;
         updated_fields.push("enabled");
@@ -1989,6 +2014,11 @@ async fn save_smpp_connector_inner(
 ) -> Response {
     if let Err(e) = Cid::new(cfg.cid.as_str()) {
         return err_resp(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    if let Some(ver) = cfg.interface_version
+        && let Err(e) = validate_smpp_interface_version(ver)
+    {
+        return err_resp(StatusCode::BAD_REQUEST, e);
     }
     // Preserve existing stored password when omitted or empty on update.
     if cfg.password.is_empty()
@@ -3085,6 +3115,55 @@ async fn get_stats(State(state): State<AdminState>) -> Response {
         "smpps": smpps_json,
         "smpp_connectors": connectors,
     }))
+}
+
+async fn reload_tls_certs(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+) -> Response {
+    let summary = match state.tls_reload_registry.clone() {
+        Some(registry) => match tokio::task::spawn_blocking(move || registry.reload_all()).await {
+            Ok(summary) => summary,
+            Err(err) => {
+                record_audit(
+                    &state,
+                    audit_ctx.as_deref(),
+                    "tls.reload",
+                    "tls",
+                    "all",
+                    "error",
+                    Some(format!("join_error={err}")),
+                );
+                return err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("TLS reload task failed: {err}"),
+                );
+            }
+        },
+        None => TlsReloadSummary::from_results(Vec::new()),
+    };
+
+    let outcome = if summary.failed == 0 { "ok" } else { "error" };
+    let detail = Some(format!(
+        "total={} reloaded={} failed={}",
+        summary.total, summary.reloaded, summary.failed
+    ));
+    record_audit(
+        &state,
+        audit_ctx.as_deref(),
+        "tls.reload",
+        "tls",
+        "all",
+        outcome,
+        detail,
+    );
+
+    let status = if summary.failed == 0 {
+        StatusCode::OK
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (status, Json(summary)).into_response()
 }
 
 async fn get_users_stats(State(state): State<AdminState>) -> Response {

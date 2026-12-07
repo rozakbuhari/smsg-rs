@@ -1,0 +1,104 @@
+name: Carrier Interop Quirk (SMPP / DLR / Encoding)
+description: Report a real-world SMPP carrier or ESME interoperability quirk (PDU hex, TLVs, data_coding, DLR format)
+title: "[Interop]: "
+labels: ["carrier-interop", "smpp"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Real-world SMSCs frequently bend the SMPP v3.4/v5.0 specs. Sharing a **sanitized** hex dump helps us add clean, regression-tested handling in `smsg-smpp` and `smsg-sms`.
+
+        **IMPORTANT:** Redact real MSISDNs/phone numbers, passwords, system IDs, and private SMS content from all hex dumps and logs before posting!
+
+  - type: input
+    id: version
+    attributes:
+      label: smsg-rs Version
+      placeholder: "e.g. smsg 0.5.3"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: direction
+    attributes:
+      label: Traffic Direction / Role
+      options:
+        - Outbound to Upstream Carrier SMSC (smsg SMPP Client)
+        - Inbound from Downstream ESME (smsg SMPP Server)
+        - Delivery Receipt (DLR) Parsing / Correlation
+        - Mobile Originated (MO) Delivery / Reassembly
+    validations:
+      required: true
+
+  - type: input
+    id: peer_software
+    attributes:
+      label: Carrier / SMSC / ESME Software (if known)
+      description: Optional — e.g. Huawei, Ericsson, Comverse, Kannel, Jasmin, Cloudhopper, SMPPsim, or "unknown MNO SMSC"
+      placeholder: "e.g. Unknown MNO SMSC / Cloudhopper ESME"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: interface_version
+    attributes:
+      label: Negotiated SMPP interface_version
+      options:
+        - "0x34 (SMPP v3.4)"
+        - "0x50 (SMPP v5.0)"
+        - "Other / Unknown"
+    validations:
+      required: true
+
+  - type: input
+    id: coding_and_esm
+    attributes:
+      label: data_coding, esm_class & TON/NPI
+      description: Values observed on the wire (hex or decimal)
+      placeholder: "e.g. data_coding=0x00, esm_class=0x04, src=(5,0), dst=(1,1)"
+    validations:
+      required: false
+
+  - type: input
+    id: tlvs
+    attributes:
+      label: Relevant Optional TLVs
+      description: Any standard or vendor TLV tags involved (e.g. 0x0424 message_payload, 0x0426 more_messages_to_send, 0x0501 USSD, 0x1400-0x1403 DLT)
+      placeholder: "e.g. 0x0426 rejected with ESME_ROPTPARNOTALLWD (0x000000C3)"
+    validations:
+      required: false
+
+  - type: textarea
+    id: dlr_format
+    attributes:
+      label: DLR Text / TLV Format & ID Base (if DLR-related)
+      description: Include the sanitized receipt payload (e.g. `id:... sub:001 dlvrd:001 ... stat:DELIVRD err:000`), whether `submit_sm_resp` vs `deliver_sm` uses hex/decimal IDs (`dlr_msgid_base`), or TLV-only receipt fields.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: pdu_hex
+    attributes:
+      label: Sanitized Raw PDU Hex Dump
+      description: Paste Wireshark / tcpdump hex bytes (spaces/colons OK) with passwords, MSISDNs, and private bodies zeroed or replaced.
+      placeholder: "0000003c 00000004 00000000 00000001 ..."
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: observed_vs_expected
+    attributes:
+      label: Observed Behavior vs. Expected Behavior
+      description: Include exact SMPP `command_status` codes, smsg log messages, and current connector flags (`auto_detect_ton_npi`, `apply_ton_npi_on_unknown`, `send_more_messages_to_send`, `interface_version`, `dlr_msgid_base`).
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: sanitized_confirm
+    attributes:
+      label: Sanitization Check
+      options:
+        - label: I have removed or anonymized real phone numbers, credentials, and private message bodies from the hex dump and logs above.
+          required: true

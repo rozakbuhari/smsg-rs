@@ -12,7 +12,7 @@ A complete reference topology lives in `deploy/docker-compose.cluster.yml`:
 - **3-node NATS JetStream cluster** (`nats-1`, `nats-2`, `nats-3`, `nats:2.11-alpine -js`, token-authenticated via `NATS_TOKEN`)
 - **PostgreSQL 17** (`postgres:17-alpine`)
 - **2 active-active `smsg` nodes** (`smsg-1`, `smsg-2`) configured via `deploy/config/smsg-cluster.toml` (with `SMSG_POSTGRES_URL`, `SMSG_ADMIN_TOKEN`, and `SMSG_NATS_TOKEN` injected via environment variables)
-- **HAProxy 3.1** (`deploy/haproxy/haproxy.cfg`) load balancing `:1401` (Legacy HTTP, blocking `/metrics` externally and logging `%HP` path without query strings), `:1402` (REST/v2), `:2775` (SMPP TCP `leastconn`), and `:50051` (gRPC `h2`)
+- **HAProxy 3.1** (`deploy/haproxy/haproxy.cfg`) load balancing `:1401` (Legacy HTTP, blocking `/metrics` externally and logging `%HP` path without query strings), `:1402` (REST/v2), `:2775` (SMPP TCP `leastconn`; note SMPP PROXY protocol v2 is planned for `v0.7.0`), and `:50051` (gRPC `h2`)
 - **Prometheus** (`deploy/prometheus/prometheus.yml`) scraping `:1401/metrics` internally, bound to `127.0.0.1:9090` on the host
 
 ```bash
@@ -79,7 +79,12 @@ helm upgrade --install smsg deploy/helm/smsg-rs \
   --set smppTls.certManager.dnsNames[0]=smpp.example.com
 ```
 
-**Certificate Rotation:** `smsg-rs` also supports hot-reloading TLS certificates natively without pod restarts (and the chart mounts the TLS Secret as a directory rather than `subPath`, allowing kubelet to propagate rotated `tls.crt`/`tls.key` files in place). If your cluster runs [Stakater Reloader](https://github.com/stakater/Reloader) and you prefer automatic rolling restarts on Secret updates, set `--set smppTls.reloaderAnnotation=true` to add `secret.reloader.stakater.com/reload` to the Deployment.
+**Certificate Rotation:** `smsg-rs` supports zero-downtime TLS certificate hot-reload across all configured native TLS listeners (`legacy_http`, `rest_http`, `admin_http`, `smpp_tls`, and `grpc`) via three mechanisms:
+1. **Automatic file watching (30 s interval):** A background watcher polls configured cert/key files on disk (following symlinks with metadata + SHA-256 content fingerprinting) and reloads them automatically when updated (the Helm chart mounts the TLS Secret as a directory rather than `subPath`, so kubelet propagates rotated `tls.crt`/`tls.key` files in place without pod restarts).
+2. **Admin API:** Call `POST /admin/tls/reload` (with Bearer auth) to trigger an immediate reload and inspect the JSON summary (`status`, `total`, `reloaded`, `failed`, and per-listener `listeners` results).
+3. **Unix signal:** Send `SIGHUP` (`kill -HUP <pid>` or `systemctl reload smsg`) for non-fatal reload on bare-metal/VM deployments.
+
+If a rotated certificate or key fails validation, `smsg-rs` logs the error and keeps the previously loaded certificates active. If your cluster runs [Stakater Reloader](https://github.com/stakater/Reloader) and you prefer automatic rolling restarts on Secret updates, set `--set smppTls.reloaderAnnotation=true` to add `secret.reloader.stakater.com/reload` to the Deployment.
 
 ---
 
@@ -98,7 +103,7 @@ helm upgrade --install smsg deploy/helm/smsg-rs \
 ### PostgreSQL
 - PostgreSQL is **off the hot ingress path** — nodes lease credit chunks (`credit_lease_chunk`, default `100.0` in cluster configs) and flush/renew asynchronously every `lease_renew_secs` (default `5 s`).
 - Use streaming replication (e.g. CloudNativePG / Patroni / RDS Multi-AZ) for config and billing durability.
-- Tables initialized automatically: `groups`, `users`, `smpp_connectors`, `http_connectors`, `filters`, `mt_routes`, `mo_routes`, `mt_interceptors`, `mo_interceptors`, `cluster_meta`, `user_quotas`, `credit_leases`, `settled_bills`.
+- Tables initialized automatically: `groups`, `users`, `smpp_connectors`, `http_connectors`, `filters`, `mt_routes`, `mo_routes`, `mt_interceptors`, `mo_interceptors`, `cluster_meta`, `user_quotas`, `credit_leases`, `settled_bills` (indexed via `idx_settled_bills_created_at` with automatic hourly batched 7-day pruning, matching standalone SQLite), and `submit_log` (when `[cdr].store_enabled = true`).
 
 ### Verified Cluster Performance Characteristics
 From `bench/RESULTS.md` and `README.md` (2-node cluster on 4 + 4 gateway vCPUs, 8 SMSC binds):
@@ -173,16 +178,17 @@ If a gateway node crashes without graceful shutdown (`SIGKILL` / host power loss
 3. **Leased user credits**: Peer nodes run `ClusterLedger::reap_expired_leases()` periodically, returning unspent credit from expired `credit_leases` rows back to `user_quotas` after `credit_lease_ttl_secs` (60 s default).
 
 ### Inspecting & Replaying Dead-Letter Queue (`SMSG_DLQ`)
-Messages that exceed carrier retries or encounter permanent rejection are published to the NATS JetStream `SMSG_DLQ` stream (`smsg.dlq.<cid>`):
+Messages that exceed carrier retries or encounter permanent rejection are published to the NATS JetStream `SMSG_DLQ` stream (`smsg.dlq.<cid>`). Use `smsgctl` (or the `/admin/dlq` API and embedded `/ui` **DLQ** tab) to inspect, replay, or purge entries safely:
 
 ```bash
-# Inspect DLQ stream depth and subjects with the NATS CLI
+# Preferred: inspect, replay, or purge DLQ records via smsgctl
+smsgctl dlq list --limit 50
+smsgctl dlq replay <dlq-id>
+smsgctl dlq purge --yes
+
+# Low-level NATS CLI inspection (optional, for JetStream stream diagnostics)
 nats stream info SMSG_DLQ
 nats stream view SMSG_DLQ --last 20
-
-# Move or replay DLQ messages for a specific connector back to SMSG_MT after fixing carrier issues
-# (republish payloads from `smsg.dlq.<cid>` to `smsg.mt.<cid>.<priority>` or drain via a consumer)
-nats consumer add SMSG_DLQ dlq-inspector --pull --ack explicit --filter "smsg.dlq.carrier_a"
 ```
 
 Always confirm the root cause (e.g. expired credentials, invalid sender ID, or carrier outage) before replaying DLQ traffic so replayed messages do not loop back into `SMSG_DLQ`.

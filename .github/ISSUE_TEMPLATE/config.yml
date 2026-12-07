@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private Advisory)
+    url: https://github.com/rozakbuhari/smsg-rs/security/advisories/new
+    about: Please do NOT report security issues publicly. Open a private GitHub Security Advisory instead.
+  - name: Public Roadmap
+    url: https://github.com/rozakbuhari/smsg-rs/blob/main/ROADMAP.md
+    about: Check planned milestones (v0.6.0 through v1.0.0 and v1.1+) before opening a feature request.
+  - name: Documentation
+    url: https://github.com/rozakbuhari/smsg-rs/tree/main/docs
+    about: Architecture, API Reference, Jasmin Migration Guide, Cluster HA Runbook, and AWS EC2 Deployment Guide.

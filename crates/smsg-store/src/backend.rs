@@ -307,6 +307,13 @@ impl AnyLedger {
             Self::Cluster(c) => c.release_all_leases().await,
         }
     }
+
+    pub async fn prune_settled_bills(&self) -> StoreResult<u64> {
+        match self {
+            Self::Standalone(_) => Ok(0),
+            Self::Cluster(c) => c.prune_settled_bills().await,
+        }
+    }
 }
 
 impl Ledger for AnyLedger {

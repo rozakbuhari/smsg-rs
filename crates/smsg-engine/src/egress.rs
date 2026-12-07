@@ -288,8 +288,10 @@ impl ConnectorManager {
         let mo_dispatch = self.mo_dispatch_ctx.read().clone();
 
         for bind_idx in 0..bind_count {
-            let (handle, mut inbound_rx, session_join) =
-                SmppClientSession::spawn(cfg.clone(), 1024);
+            let interface_version = cfg.effective_interface_version();
+            let (session, handle, mut inbound_rx) = SmppClientSession::new(cfg.clone(), 1024);
+            let session = session.with_interface_version(interface_version);
+            let session_join = tokio::spawn(session.run_forever());
             handles.push(handle);
             session_tasks.push(session_join);
 
@@ -494,7 +496,10 @@ impl ConnectorManager {
         let esme_router = self.cluster_esme_router.read().clone();
         let mo_dispatch = self.mo_dispatch_ctx.read().clone();
 
-        let (handle, mut inbound_rx, session_task) = SmppClientSession::spawn(cfg.clone(), 1024);
+        let interface_version = cfg.effective_interface_version();
+        let (session, handle, mut inbound_rx) = SmppClientSession::new(cfg.clone(), 1024);
+        let session = session.with_interface_version(interface_version);
+        let session_task = tokio::spawn(session.run_forever());
 
         // Inbound DLR/MO dispatcher for this leased slot.
         let cid_in = cid.clone();

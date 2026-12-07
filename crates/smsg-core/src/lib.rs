@@ -12,9 +12,11 @@ pub use auth::{AuthCache, AuthSuccess, DEFAULT_LOCKOUT_DURATION, MAX_LOCKOUT_MUL
 pub use connector::{
     AddressValidationError, BindMode, CustomTlv, DlrMsgIdBase, HttpConnector, HttpMethod,
     MAX_ALPHANUMERIC_SENDER_SEPTETS, MAX_SMPP_ADDR_OCTETS, MoConnectorRef,
-    RedactedSmppClientConfig, SmppClientConfig, SmppTlsConfig, TlvRule, TlvValueType,
+    RedactedSmppClientConfig, SMPP_INTERFACE_VERSION_3_4, SMPP_INTERFACE_VERSION_5_0,
+    SmppClientConfig, SmppTlsConfig, TlvRule, TlvValueType, deserialize_opt_smpp_interface_version,
     detect_and_normalize_ton_npi, detect_ton_npi, gsm7_septet_len, normalize_wire_address,
-    resolve_address_ton_npi, strip_e164_plus, validate_smpp_address,
+    parse_smpp_interface_version_str, resolve_address_ton_npi, strip_e164_plus,
+    validate_smpp_address, validate_smpp_interface_version,
 };
 pub use error::{GatewayError, smpp_status};
 pub use group::Group;
@@ -382,5 +384,66 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(25)).await;
         cache.prune_failure_limiter();
         assert_eq!(cache.failure_limiter_len(), 0);
+    }
+
+    #[test]
+    fn smpp_client_config_interface_version_serde_and_validation() {
+        let mut cfg = SmppClientConfig::new(Cid::new("smpp_v5").unwrap(), "127.0.0.1", 2775);
+        assert_eq!(cfg.interface_version, None);
+        assert_eq!(
+            cfg.effective_interface_version(),
+            SMPP_INTERFACE_VERSION_3_4
+        );
+
+        // Omitted interface_version deserializes as None -> effective 0x34
+        let raw_default = serde_json::to_value(&cfg).unwrap();
+        assert!(raw_default.get("interface_version").is_none());
+        let decoded_default: SmppClientConfig = serde_json::from_value(raw_default).unwrap();
+        assert_eq!(decoded_default.interface_version, None);
+        assert_eq!(decoded_default.effective_interface_version(), 0x34);
+
+        // Explicit 0x50 (80) and 0x34 (52) integers + string forms accepted
+        for (input, expected) in [
+            (serde_json::json!(0x50), Some(0x50)),
+            (serde_json::json!(80), Some(0x50)),
+            (serde_json::json!("5.0"), Some(0x50)),
+            (serde_json::json!("0x50"), Some(0x50)),
+            (serde_json::json!(0x34), Some(0x34)),
+            (serde_json::json!(52), Some(0x34)),
+            (serde_json::json!("3.4"), Some(0x34)),
+            (serde_json::json!(null), None),
+        ] {
+            let mut v = serde_json::to_value(&cfg).unwrap();
+            v["interface_version"] = input.clone();
+            let decoded: SmppClientConfig =
+                serde_json::from_value(v).unwrap_or_else(|e| panic!("failed for {input}: {e}"));
+            assert_eq!(decoded.interface_version, expected);
+        }
+
+        // Invalid values rejected
+        for bad in [
+            serde_json::json!(0),
+            serde_json::json!(0x33),
+            serde_json::json!(99),
+            serde_json::json!(-1),
+            serde_json::json!(300),
+            serde_json::json!("4.0"),
+            serde_json::json!("invalid"),
+        ] {
+            let mut v = serde_json::to_value(&cfg).unwrap();
+            v["interface_version"] = bad.clone();
+            assert!(
+                serde_json::from_value::<SmppClientConfig>(v).is_err(),
+                "expected invalid interface_version {bad} to fail"
+            );
+        }
+
+        // RedactedSmppClientConfig preserves interface_version
+        cfg.interface_version = Some(SMPP_INTERFACE_VERSION_5_0);
+        assert_eq!(cfg.redacted().interface_version, Some(0x50));
+        assert_eq!(
+            RedactedSmppClientConfig::from(cfg).interface_version,
+            Some(0x50)
+        );
     }
 }

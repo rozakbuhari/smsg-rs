@@ -185,12 +185,41 @@ When configured, the Admin router handles `OPTIONS` preflight requests (`204 No 
 | **Interceptors** | `GET/POST /admin/interceptors/mt`, `DELETE /admin/interceptors/mt/{order}`, `GET/POST /admin/interceptors/mo`, `DELETE /admin/interceptors/mo/{order}` |
 | **CDR Logs & Analytics** | `GET /admin/logs`, `GET /admin/analytics/summary`, `GET /admin/analytics/daily` |
 | **Live Stats** | `GET /admin/stats`, `GET /admin/stats/users`, `GET /admin/stats/users/{uid}`, `GET /admin/stats/connectors/{cid}`, `GET /admin/stats/smpps` |
-| **Operations** | `GET /admin/audit`, `GET /admin/cluster`, `GET/DELETE /admin/dlq`, `POST /admin/dlq/{id}/replay` |
+| **Operations** | `GET /admin/audit`, `GET /admin/cluster`, `GET/DELETE /admin/dlq`, `POST /admin/dlq/{id}/replay`, `POST /admin/tls/reload` |
 
 ### Partial `PATCH` Semantics & Credential Redaction
 - **Credential redaction**: `GET /admin/users{,/:uid}` omits stored password hashes, and `GET /admin/connectors/smpp{,/:cid}` redacts carrier `password` to a boolean `password_set` indicator (never returning plaintext carrier passwords to the API or Web UI).
 - `PATCH /admin/users/{uid}` updates only the supplied top-level/nested fields (`gid`, `username`, `password`, `enabled`, `mt.{authorizations,value_filters,defaults,quotas}`, `smpps.{bind,ip_allowlist,max_bindings}`) while preserving live in-memory ledger quotas unless `mt.quotas` fields are explicitly sent. Sending explicit `null` for an optional field (e.g. `{"mt": {"quotas": {"submit_sm_count": null}}}`) clears it to unlimited.
-- `PATCH /admin/connectors/smpp/{cid}` updates any subset of `SmppClientConfig` fields — including `host`, `port`, `binds`, `max_window`, `tls`, `submit_throughput`, `auto_detect_ton_npi`, `apply_ton_npi_on_unknown` (default `true`, applies connector TON/NPI defaults when an ESME sends `(0, 0)` UNKNOWN), `send_more_messages_to_send` (default `true`, set `false` to omit optional `0x0426` TLV on multipart submits for carriers returning `ESME_ROPTPARNOTALLWD`), `log_privacy`, `enabled`, timeouts, and TON/NPI defaults — and reloads the live snapshot.
+- `PATCH /admin/connectors/smpp/{cid}` updates any subset of `SmppClientConfig` fields — including `host`, `port`, `binds`, `max_window`, `interface_version` (`0x34` / `52` / `"3.4"` for SMPP v3.4 [default when omitted or `null`] or `0x50` / `80` / `"5.0"` for SMPP v5.0; serializes as integer `52` or `80`, invalid values rejected with `4xx`), `tls`, `submit_throughput`, `auto_detect_ton_npi`, `apply_ton_npi_on_unknown` (default `true`, applies connector TON/NPI defaults when an ESME sends `(0, 0)` UNKNOWN), `send_more_messages_to_send` (default `true`, set `false` to omit optional `0x0426` TLV on multipart submits for carriers returning `ESME_ROPTPARNOTALLWD`), `log_privacy`, `enabled`, timeouts, and TON/NPI defaults — and reloads the live snapshot.
+
+### Live TLS Certificate Hot-Reload (`POST /admin/tls/reload`)
+All configured native `rustls` TLS listeners (`legacy_http`, `rest_http`, `admin_http`, `smpp_tls`, and `grpc`) support zero-downtime certificate reloads without restarting `smsg`:
+- **Admin API:** `POST /admin/tls/reload` (Bearer-authenticated, audited as `tls.reload`) re-reads each configured listener's PEM certificate and private key from disk. Returns `200 OK` when `failed == 0`, or `500 Internal Server Error` if any listener fails (healthy listeners still reload while failed listeners keep their previously active certificates).
+  ```json
+  {
+    "status": "ok",
+    "total": 2,
+    "reloaded": 2,
+    "failed": 0,
+    "listeners": [
+      {
+        "listener": "admin_http",
+        "cert_path": "/etc/smsg/tls/admin.crt",
+        "key_path": "/etc/smsg/tls/admin.key",
+        "reloaded": true
+      },
+      {
+        "listener": "smpp_tls",
+        "cert_path": "/etc/smsg/tls/smpp.crt",
+        "key_path": "/etc/smsg/tls/smpp.key",
+        "reloaded": true
+      }
+    ]
+  }
+  ```
+  - `status` is `"ok"` (`failed == 0`), `"partial_error"` (some reloaded, some failed), or `"error"` (all attempted listeners failed). Each entry in `listeners` includes an optional `"error"` string (omitted when reload succeeds).
+- **Unix signal:** Send `SIGHUP` to the `smsg` process (`kill -HUP <pid>` or `systemctl reload smsg`) to trigger the same non-fatal reload across all TLS listeners.
+- **Automatic file watcher:** A lightweight background watcher polls configured cert/key files every 30 seconds (following symlinks with metadata + SHA-256 content fingerprinting) and automatically reloads changed certificates on disk (supporting in-place Kubernetes Secret / `cert-manager` rotations without pod restarts).
 
 ### `QuotaThreshold` Filter
 `FilterDef::QuotaThreshold` matches an MT message when the submitting user's live ledger quotas satisfy every specified upper bound (`<=`):
@@ -313,6 +342,14 @@ curl -s "http://127.0.0.1:8991/admin/analytics/summary?gid=default&from=2026-12-
 curl -s "http://127.0.0.1:8991/admin/analytics/daily?uid=u1&from=2026-12-01&to=2026-12-07" \
   -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
 
+# Hot-reload TLS certificates across all configured native TLS listeners
+curl -s -X POST http://127.0.0.1:8991/admin/tls/reload \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
+
+# Trigger live TLS certificate hot-reload across all configured TLS listeners
+curl -s -X POST http://127.0.0.1:8991/admin/tls/reload \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
+
 # Fetch live engine, per-user, per-connector (with per-session details), and SMPP server stats
 curl -s http://127.0.0.1:8991/admin/stats \
   -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
@@ -328,12 +365,13 @@ curl -s http://127.0.0.1:8991/admin/stats/smpps \
 
 ---
 
-## 6. SMPP Server (`:2775` / TLS `:2776`)
+## 6. SMPP Server (`:2775` / TLS `:2776`) & Upstream Connectors
 
-- **Versions**: SMPP v3.4 (`0x34`) and v5.0 (`0x50`).
+- **Versions**: SMPP v3.4 (`0x34`) and v5.0 (`0x50`), excluding cell broadcast (`broadcast_sm*`). Upstream SMPP client connectors default to `interface_version = 0x34` (`52`) and can be configured to `0x50` (`80`) per connector via `POST`/`PATCH /admin/connectors/smpp` (or `[bootstrap.smpp_connectors]`).
 - **Binds**: `bind_transceiver`, `bind_transmitter`, `bind_receiver`; enforced against `user.smpps.bind`, `user.smpps.ip_allowlist` (IPv4-mapped IPv6 normalized), and `user.smpps.max_bindings`.
-- **Operations**: Full pipelined `submit_sm`, `data_sm`, `enquire_link`, `unbind`; outbound `deliver_sm` / `data_sm` for DLRs and MO messages.
-- **TLS**: Enable optional SMPP-over-TLS by setting `smpp_server.tls_bind`, `cert_path`, and `key_path` in `smsg.toml`.
+- **Operations**: Full pipelined `submit_sm`, `data_sm`, `enquire_link`, `unbind`; outbound `deliver_sm` / `data_sm` for DLRs and MO messages. (`QuerySm` and `SubmitMulti` on the SMPP server are planned for `v0.7.0`.)
+- **TLS**: Enable optional SMPP-over-TLS by setting `smpp_server.tls_bind`, `cert_path`, and `key_path` in `smsg.toml` (supports live hot-reload via `POST /admin/tls/reload`, `SIGHUP`, and automatic file-mtime watching).
+- **Proxy Client IPs**: SMPP PROXY protocol v2 is planned for `v0.7.0` (not yet implemented in `v0.5.x`).
 - **Quick smoke test** using the built-in ESME load generator:
   ```bash
   smsg sim esme \
@@ -356,5 +394,5 @@ curl -s http://127.0.0.1:8991/admin/stats/smpps \
 - **Permanent Failure Refunds (`[compat].refund_on_permanent_failure`)**:
   - Defaults to `true`: upfront charges and `submit_sm_count` decrements are automatically refunded when an upstream carrier permanently rejects a message (e.g. `ESME_RINVDSTADR`), validity expires, or a message is dead-lettered. Set `refund_on_permanent_failure = false` only if legacy Jasmin no-refund billing behavior is required.
 - **Native TLS & NATS Auth/TLS**:
-  - All server listeners support native `rustls` TLS via PEM certificate/key paths in `smsg.toml` (`[http]`, `[admin]`, `[grpc]`, and `[smpp_server]`).
+  - All server listeners support native `rustls` TLS via PEM certificate/key paths in `smsg.toml` (`[http]`, `[admin]`, `[grpc]`, and `[smpp_server]`), with zero-downtime certificate hot-reload via `POST /admin/tls/reload`, Unix `SIGHUP`, and automatic periodic file-mtime watching.
   - Cluster NATS connections support structured auth and TLS under `[cluster]` (`nats_token` / `SMSG_NATS_TOKEN`, `nats_username`/`nats_password`, `nats_creds_path`, `nats_tls_enabled`, `nats_tls_ca_cert`) instead of embedding credentials in `nats_urls`. See [config/smsg.example.toml](../config/smsg.example.toml).

@@ -1993,6 +1993,111 @@ async fn cluster_attempts_offset_and_nats_client_config_validation() {
 }
 
 #[tokio::test]
+async fn nats_creds_file_validation_and_connect_options() {
+    use crate::{NatsClientConfig, StoreError, build_nats_connect_options};
+
+    // Synthetic TestUser JWT + NKey user seed fixture (non-secret test vector).
+    const VALID_CREDS: &str = "\
+-----BEGIN NATS USER JWT-----
+eyJ0eXAiOiJKV1QiLCJhbGciOiJlZDI1NTE5LW5rZXkifQ.eyJqdGkiOiJMN1dBT1hJU0tPSUZNM1QyNEhMQ09ENzJRT1czQkNVWEdETjRKVU1SSUtHTlQ3RzdZVFRRIiwiaWF0IjoxNjUxNzkwOTgyLCJpc3MiOiJBRFRRUzdaQ0ZWSk5XNTcyNkdPWVhXNVRTQ1pGTklRU0hLMlpHWVVCQ0Q1RDc3T1ROTE9PS1pPWiIsIm5hbWUiOiJUZXN0VXNlciIsInN1YiI6IlVBRkhHNkZVRDJVVTRTREZWQUZVTDVMREZPMlhNNFdZTTc2VU5YVFBKWUpLN0VFTVlSQkhUMlZFIiwibmF0cyI6eyJwdWIiOnt9LCJzdWIiOnt9LCJzdWJzIjotMSwiZGF0YSI6LTEsInBheWxvYWQiOi0xLCJ0eXBlIjoidXNlciIsInZlcnNpb24iOjJ9fQ.bp2-Jsy33l4ayF7Ku1MNdJby4WiMKUrG-rSVYGBusAtV3xP4EdCa-zhSNUaBVIL3uYPPCQYCEoM1pCUdOnoJBg
+------END NATS USER JWT------
+
+-----BEGIN USER NKEY SEED-----
+SUACH75SWCM5D2JMJM6EKLR2WDARVGZT4QC6LX3AGHSWOMVAKERABBBRWM
+------END USER NKEY SEED------
+";
+
+    let dir = tempdir().unwrap();
+
+    // 1. Valid `.creds` file with trailing newline succeeds.
+    let valid_path = dir.path().join("valid.creds");
+    std::fs::write(&valid_path, VALID_CREDS).unwrap();
+    build_nats_connect_options(&NatsClientConfig {
+        creds_path: Some(valid_path.clone()),
+        tls_enabled: true,
+        ..Default::default()
+    })
+    .await
+    .expect("valid .creds file must construct ConnectOptions");
+
+    // 2. Valid `.creds` file WITHOUT trailing newline still succeeds.
+    let no_nl_path = dir.path().join("no_newline.creds");
+    std::fs::write(&no_nl_path, VALID_CREDS.trim_end()).unwrap();
+    build_nats_connect_options(&NatsClientConfig {
+        creds_path: Some(no_nl_path),
+        ..Default::default()
+    })
+    .await
+    .expect("valid .creds file without trailing newline must succeed");
+
+    // 3. Missing `.creds` file returns StoreError::Nats.
+    let missing_err = build_nats_connect_options(&NatsClientConfig {
+        creds_path: Some(dir.path().join("does-not-exist.creds")),
+        ..Default::default()
+    })
+    .await
+    .expect_err("missing .creds file must fail");
+    assert!(
+        matches!(missing_err, StoreError::Nats(_)),
+        "expected StoreError::Nats, got {missing_err:?}"
+    );
+
+    // 4. Malformed `.creds` file missing NKEY SEED block returns StoreError::Cluster.
+    let no_seed_path = dir.path().join("missing_seed.creds");
+    std::fs::write(
+        &no_seed_path,
+        "-----BEGIN NATS USER JWT-----\neyJ0eXAiOiJKV1QifQ.e30.sig\n------END NATS USER JWT------\n",
+    )
+    .unwrap();
+    let no_seed_err = build_nats_connect_options(&NatsClientConfig {
+        creds_path: Some(no_seed_path),
+        ..Default::default()
+    })
+    .await
+    .expect_err("creds missing NKEY SEED must fail");
+    assert!(
+        matches!(no_seed_err, StoreError::Cluster(_)),
+        "expected StoreError::Cluster, got {no_seed_err:?}"
+    );
+
+    // 5. Malformed `.creds` file missing JWT block returns StoreError::Cluster.
+    let no_jwt_path = dir.path().join("missing_jwt.creds");
+    std::fs::write(
+        &no_jwt_path,
+        "-----BEGIN USER NKEY SEED-----\nSUACH75SWCM5D2JMJM6EKLR2WDARVGZT4QC6LX3AGHSWOMVAKERABBBRWM\n------END USER NKEY SEED------\n",
+    )
+    .unwrap();
+    let no_jwt_err = build_nats_connect_options(&NatsClientConfig {
+        creds_path: Some(no_jwt_path),
+        ..Default::default()
+    })
+    .await
+    .expect_err("creds missing JWT must fail");
+    assert!(
+        matches!(no_jwt_err, StoreError::Cluster(_)),
+        "expected StoreError::Cluster, got {no_jwt_err:?}"
+    );
+
+    // 6. `.creds` file with valid headers but corrupted NKey seed returns StoreError::Cluster.
+    let bad_seed_path = dir.path().join("bad_seed.creds");
+    std::fs::write(
+        &bad_seed_path,
+        "-----BEGIN NATS USER JWT-----\neyJ0eXAiOiJKV1QifQ.e30.sig\n------END NATS USER JWT------\n\n-----BEGIN USER NKEY SEED-----\nNOT_A_VALID_NKEY_SEED_CHECKSUM\n------END USER NKEY SEED------\n",
+    )
+    .unwrap();
+    let bad_seed_err = build_nats_connect_options(&NatsClientConfig {
+        creds_path: Some(bad_seed_path),
+        ..Default::default()
+    })
+    .await
+    .expect_err("creds with invalid NKey seed must fail");
+    assert!(
+        matches!(bad_seed_err, StoreError::Cluster(_)),
+        "expected StoreError::Cluster, got {bad_seed_err:?}"
+    );
+}
+
+#[tokio::test]
 async fn standalone_sqlite_schema_migrates_legacy_user_quotas_without_lease_seq() {
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 

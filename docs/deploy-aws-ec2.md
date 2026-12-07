@@ -2,7 +2,7 @@
 
 This guide covers production deployment of **`smsg-rs`** on **AWS EC2** in two topologies:
 
-1. **[Standalone Mode](#part-1--standalone-deployment-single-ec2-instance)** — Single static binary on one EC2 instance using local `fjall` WAL + SQLite (zero external databases or brokers; up to **120k–254k msg/s** durable on 8 vCPU).
+1. **[Standalone Mode](#part-1--standalone-deployment-single-ec2-instance)** — Single static binary on one EC2 instance using local `fjall` WAL + SQLite (zero external databases or brokers; **~120k msg/s** sustained 0-backlog parity and up to **254k msg/s** durable WAL ingest burst on 8 vCPU).
 2. **[Active-Active Cluster Mode](#part-2--active-active-multi-az-cluster-on-aws-ec2)** — Multi-AZ horizontally scalable cluster backed by a **3-node NATS JetStream R3** cluster and **Amazon RDS PostgreSQL Multi-AZ** behind an **AWS Network Load Balancer (NLB)** (zero single point of failure, zero-`ESME_RALYBND` rolling deploys, automatic bind rebalancing).
 
 ---
@@ -139,7 +139,7 @@ rest_bind = "0.0.0.0:1402"
 
 [smpp_server]
 bind = "0.0.0.0:2775"
-# Enable TLS 1.2/1.3 for external ESMEs (certificates hot-reload automatically):
+# Enable TLS 1.2/1.3 for external ESMEs (hot-reloads via file-mtime watching, SIGHUP, or POST /admin/tls/reload):
 # tls_bind = "0.0.0.0:2776"
 # cert_path = "/etc/smsg/tls/fullchain.pem"
 # key_path = "/etc/smsg/tls/privkey.pem"
@@ -313,7 +313,7 @@ CREATE ROLE smsg WITH LOGIN PASSWORD 'REPLACE_WITH_STRONG_PASSWORD';
 CREATE DATABASE smsg OWNER smsg;
 ```
 
-> `smsg-rs` automatically creates and migrates its PostgreSQL tables (`groups`, `users`, `smpp_connectors`, `http_connectors`, `filters`, `mt_routes`, `mo_routes`, `mt_interceptors`, `mo_interceptors`, `cluster_meta`, `user_quotas`, `credit_leases`) idempotently on startup.
+> `smsg-rs` automatically creates its PostgreSQL tables (`groups`, `users`, `smpp_connectors`, `http_connectors`, `filters`, `mt_routes`, `mo_routes`, `mt_interceptors`, `mo_interceptors`, `cluster_meta`, `user_quotas`, `credit_leases`, `settled_bills` with 7-day automatic pruning, and optional `submit_log` when `[cdr].store_enabled = true`) idempotently on startup.
 
 ### 2.4 Step 2 — Deploy the 3-Node NATS 2.11 JetStream R3 Cluster
 
@@ -503,7 +503,7 @@ Create an **AWS Network Load Balancer** spanning the same Availability Zones (in
 | `443` (or `1401`) | TLS (ACM cert) or TCP | `1401` | HTTP `GET /ping` on `:1401` (200 OK, interval `10s`, healthy `2`, unhealthy `2`) | Legacy HTTP API |
 | `8443` (or `1402`) | TLS (ACM cert) or TCP | `1402` | HTTP `GET /ping` on `:1401` | REST `/secure/*` & `/v2/messages` |
 | `50051` | TLS (ALPN `h2`) or TCP | `50051` | HTTP `GET /ping` on `:1401` | gRPC v2 streaming (`StreamSubmit`) |
-| `2775` / `2776` | TCP (or TLS passthrough to `:2776`) | `2775` / `2776` | HTTP `GET /ping` on `:1401` | Persistent SMPP ESME TCP connections (NLB default idle timeout 350s matches `inactivity_timeout_secs = 300` + `enquire_link_interval_secs = 30`) |
+| `2775` / `2776` | TCP (or TLS passthrough to `:2776`) | `2775` / `2776` | HTTP `GET /ping` on `:1401` | Persistent SMPP ESME TCP connections (keep NLB **client IP preservation** enabled so `smpps.ip_allowlist` sees real ESME IPs—SMPP PROXY protocol v2 is planned for `v0.7.0`; NLB default idle timeout 350s matches `inactivity_timeout_secs = 300` + `enquire_link_interval_secs = 30`) |
 
 > **Tip:** Using **HTTP `GET /ping` on port `1401`** as the health check for all 4 target groups avoids generating spurious unauthenticated TCP connection churn on the SMPP server (`:2775`) and gRPC (`:50051`) ports.
 

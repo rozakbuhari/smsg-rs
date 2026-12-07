@@ -44,6 +44,7 @@ enum CarrierDlrQuirk {
 /// can inject carrier-specific quirky DLRs, and can inject inbound USSD/MO `DeliverSm` PDUs.
 struct QuirkyCarrierSmsc {
     addr: SocketAddr,
+    received_binds: Arc<Mutex<Vec<BindRequest>>>,
     received_submits: Arc<Mutex<Vec<SubmitSm>>>,
     mo_tx: mpsc::UnboundedSender<DeliverSm>,
     task: tokio::task::JoinHandle<()>,
@@ -53,6 +54,8 @@ impl QuirkyCarrierSmsc {
     async fn start(dlr_mode: CarrierDlrQuirk) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind smsc");
         let addr = listener.local_addr().expect("smsc addr");
+        let received_binds = Arc::new(Mutex::new(Vec::new()));
+        let recorded_binds = received_binds.clone();
         let received_submits = Arc::new(Mutex::new(Vec::new()));
         let recorded = received_submits.clone();
         let (mo_tx, mut mo_rx) = mpsc::unbounded_channel::<DeliverSm>();
@@ -93,6 +96,9 @@ impl QuirkyCarrierSmsc {
                         while let Ok(Some(pdu)) = codec.decode(&mut rbuf) {
                             match pdu.header.command_id {
                                 CommandId::BindTransceiver | CommandId::BindTransmitter | CommandId::BindReceiver => {
+                                    if let PduBody::BindRequest(ref bind_req) = pdu.body {
+                                        recorded_binds.lock().push(bind_req.clone());
+                                    }
                                     let resp_cmd = match pdu.header.command_id {
                                         CommandId::BindTransceiver => CommandId::BindTransceiverResp,
                                         CommandId::BindTransmitter => CommandId::BindTransmitterResp,
@@ -205,10 +211,15 @@ impl QuirkyCarrierSmsc {
 
         Self {
             addr,
+            received_binds,
             received_submits,
             mo_tx,
             task,
         }
+    }
+
+    fn binds(&self) -> Vec<BindRequest> {
+        self.received_binds.lock().clone()
     }
 
     fn shutdown(self) {
@@ -541,4 +552,54 @@ async fn e2e_vendor_message_payload_quirky_dlr_correlates_to_esme() {
 #[tokio::test]
 async fn e2e_vendor_resp_hex_dlr_dec_base_conversion_correlates_to_esme() {
     run_quirky_dlr_e2e(CarrierDlrQuirk::RespHexDlrDec, DlrMsgIdBase::RespHexDlrDec).await;
+}
+
+#[tokio::test]
+async fn e2e_upstream_smpp_client_negotiates_v50_and_defaults_to_v34() {
+    let dir = tempdir().unwrap();
+    let carrier_v5 = QuirkyCarrierSmsc::start(CarrierDlrQuirk::None).await;
+    let carrier_v34 = QuirkyCarrierSmsc::start(CarrierDlrQuirk::None).await;
+
+    let engine = GatewayEngine::open(dir.path(), EngineConfig::default())
+        .await
+        .unwrap();
+
+    // 1. Upstream connector explicitly configured for SMPP v5.0 (0x50).
+    let cid_v5 = common::upsert_smpp_connector(&engine, "smsc_v50", carrier_v5.addr, |c| {
+        c.binds = 1;
+        c.interface_version = Some(0x50);
+    })
+    .await;
+
+    // 2. Upstream connector with interface_version omitted (None) -> defaults to SMPP v3.4 (0x34).
+    let cid_v34 = common::upsert_smpp_connector(&engine, "smsc_v34", carrier_v34.addr, |c| {
+        c.binds = 1;
+        assert_eq!(c.interface_version, None);
+    })
+    .await;
+
+    engine.reload_snapshot().await.unwrap();
+
+    common::wait_until(Duration::from_secs(5), || {
+        engine.connectors.can_submit(&cid_v5) && engine.connectors.can_submit(&cid_v34)
+    })
+    .await;
+
+    let binds_v5 = carrier_v5.binds();
+    assert_eq!(binds_v5.len(), 1);
+    assert_eq!(
+        binds_v5[0].interface_version, 0x50,
+        "upstream connector configured with interface_version = Some(0x50) must bind as SMPP v5.0"
+    );
+
+    let binds_v34 = carrier_v34.binds();
+    assert_eq!(binds_v34.len(), 1);
+    assert_eq!(
+        binds_v34[0].interface_version, 0x34,
+        "upstream connector with interface_version omitted must default to SMPP v3.4 (0x34)"
+    );
+
+    engine.shutdown().await;
+    carrier_v5.shutdown();
+    carrier_v34.shutdown();
 }

@@ -16,8 +16,8 @@ use smsg_grpc::proto::{
     BalanceRequest, PingRequest, RateRequest, SubmitBatchRequest, SubmitRequest,
 };
 use smsg_grpc::{
-    GrpcServerConfig, GrpcTlsConfig, bind_reuseport_listener, serve_grpc_listener,
-    serve_grpc_listener_with_config,
+    GrpcServerConfig, GrpcTlsConfig, ReloadableGrpcTls, bind_reuseport_listener,
+    serve_grpc_listener, serve_grpc_listener_with_config,
 };
 use smsg_router::{FilterDef, MtRoute, MtRouteKind};
 use smsg_store::{CdrStore, ConfigStore, MtRouteRecord, SubmitLogQuery};
@@ -1222,4 +1222,135 @@ async fn grpc_tls_missing_cert_file_returns_error() {
         "unexpected error: {err}"
     );
     engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_tls_hot_reload_swaps_cert_without_restart() {
+    let cert_dir = TempDir::new().expect("cert tempdir");
+    let cert_path = cert_dir.path().join("grpc.crt");
+    let key_path = cert_dir.path().join("grpc.key");
+
+    let cert1 = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert2 = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert1_pem = cert1.cert.pem();
+    let cert2_pem = cert2.cert.pem();
+
+    std::fs::write(&cert_path, &cert1_pem).unwrap();
+    std::fs::write(&key_path, cert1.key_pair.serialize_pem()).unwrap();
+
+    let reloadable = ReloadableGrpcTls::from_files(&cert_path, &key_path).unwrap();
+    let grpc_cfg = GrpcServerConfig {
+        reloadable_tls: Some(reloadable.clone()),
+        ..Default::default()
+    };
+    let harness = TestHarness::start_with_grpc_config(grpc_cfg).await;
+    let endpoint_url = format!("https://127.0.0.1:{}", harness.addr.port());
+
+    // 1. Existing client trusting cert1 connects and pings successfully.
+    let channel1 = Endpoint::from_shared(endpoint_url.clone())
+        .unwrap()
+        .tls_config(
+            ClientTlsConfig::new()
+                .ca_certificate(Certificate::from_pem(&cert1_pem))
+                .domain_name("localhost"),
+        )
+        .unwrap()
+        .connect()
+        .await
+        .expect("cert1 gRPC connect");
+    let mut client1 = SmsgGatewayClient::new(channel1);
+    assert_eq!(
+        client1
+            .ping(PingRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .message,
+        "Jasmin/PONG"
+    );
+
+    // 2. Swap cert1 -> cert2 on disk and hot-reload without restarting the listener.
+    std::fs::write(&cert_path, &cert2_pem).unwrap();
+    std::fs::write(&key_path, cert2.key_pair.serialize_pem()).unwrap();
+    reloadable
+        .reload_from_files(&cert_path, &key_path)
+        .expect("hot-reload gRPC TLS cert2");
+
+    // Existing HTTP/2 connection remains functional.
+    assert_eq!(
+        client1
+            .ping(PingRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .message,
+        "Jasmin/PONG"
+    );
+
+    // New TLS connection trusting cert2 succeeds.
+    let channel2 = Endpoint::from_shared(endpoint_url.clone())
+        .unwrap()
+        .tls_config(
+            ClientTlsConfig::new()
+                .ca_certificate(Certificate::from_pem(&cert2_pem))
+                .domain_name("localhost"),
+        )
+        .unwrap()
+        .connect()
+        .await
+        .expect("cert2 gRPC connect after reload");
+    let mut client2 = SmsgGatewayClient::new(channel2);
+    assert_eq!(
+        client2
+            .ping(PingRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .message,
+        "Jasmin/PONG"
+    );
+
+    // New TLS connection trusting only old cert1 must fail verification.
+    let stale_connect = Endpoint::from_shared(endpoint_url.clone())
+        .unwrap()
+        .tls_config(
+            ClientTlsConfig::new()
+                .ca_certificate(Certificate::from_pem(&cert1_pem))
+                .domain_name("localhost"),
+        )
+        .unwrap()
+        .connect()
+        .await;
+    assert!(
+        stale_connect.is_err(),
+        "new gRPC TLS connection trusting only old cert1 must fail after reload"
+    );
+
+    // Corrupt cert on disk returns Err and keeps cert2 active.
+    std::fs::write(&cert_path, b"not a pem").unwrap();
+    assert!(reloadable.reload_from_files(&cert_path, &key_path).is_err());
+
+    let channel2b = Endpoint::from_shared(endpoint_url)
+        .unwrap()
+        .tls_config(
+            ClientTlsConfig::new()
+                .ca_certificate(Certificate::from_pem(&cert2_pem))
+                .domain_name("localhost"),
+        )
+        .unwrap()
+        .connect()
+        .await
+        .expect("cert2 must remain active after failed gRPC reload");
+    let mut client2b = SmsgGatewayClient::new(channel2b);
+    assert_eq!(
+        client2b
+            .ping(PingRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .message,
+        "Jasmin/PONG"
+    );
+
+    harness.shutdown().await;
 }

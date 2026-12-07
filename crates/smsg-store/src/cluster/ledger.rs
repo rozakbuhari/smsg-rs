@@ -17,7 +17,30 @@ use uuid::Uuid;
 
 const DEFAULT_SMS_LEASE_CHUNK: i64 = 1_000;
 
-const PG_LEDGER_SCHEMA_STATEMENTS: &[&str] = &[
+/// Retention window for PostgreSQL `settled_bills` deduplication rows (7 days),
+/// matching [`crate::StandaloneLedger`]'s SQLite retention.
+pub const SETTLED_BILLS_RETENTION_DAYS: i64 = 7;
+
+/// Default retention duration (7 days) for PostgreSQL `settled_bills` rows.
+pub const SETTLED_BILLS_RETENTION: Duration =
+    Duration::from_secs((SETTLED_BILLS_RETENTION_DAYS as u64) * 24 * 3600);
+
+/// Maximum rows deleted per batch when pruning `settled_bills` to avoid long locks or WAL spikes.
+pub const SETTLED_BILLS_PRUNE_BATCH_SIZE: i64 = 10_000;
+
+/// Maximum batches executed in a single `prune_settled_bills*` call so a large backlog drains
+/// smoothly across periodic housekeeping ticks without monopolizing PostgreSQL.
+const SETTLED_BILLS_PRUNE_MAX_BATCHES_PER_RUN: usize = 50;
+
+pub(crate) const PRUNE_SETTLED_BILLS_BATCH_SQL: &str = "DELETE FROM settled_bills
+     WHERE ctid IN (
+         SELECT ctid
+         FROM settled_bills
+         WHERE created_at < now() - ($1 * INTERVAL '1 second')
+         LIMIT $2
+     )";
+
+pub(crate) const PG_LEDGER_SCHEMA_STATEMENTS: &[&str] = &[
     r#"CREATE TABLE IF NOT EXISTS user_quotas (
         uid TEXT PRIMARY KEY NOT NULL,
         balance_micros BIGINT,
@@ -48,6 +71,7 @@ const PG_LEDGER_SCHEMA_STATEMENTS: &[&str] = &[
         created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
         PRIMARY KEY (parent_msg_id, part_no)
     )"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_settled_bills_created_at ON settled_bills (created_at)"#,
 ];
 
 /// Ensures the PostgreSQL ledger tables (`user_quotas`, `credit_leases`, `settled_bills`) exist.
@@ -557,6 +581,36 @@ impl ClusterLedger {
 
         tx.commit().await?;
         Ok(reaped)
+    }
+
+    /// Prunes `settled_bills` deduplication rows older than [`SETTLED_BILLS_RETENTION`] (7 days)
+    /// in bounded batches using `idx_settled_bills_created_at` to prevent unbounded table growth.
+    /// Returns the total number of rows deleted in this run.
+    pub async fn prune_settled_bills(&self) -> StoreResult<u64> {
+        self.prune_settled_bills_older_than(SETTLED_BILLS_RETENTION)
+            .await
+    }
+
+    /// Prunes `settled_bills` deduplication rows older than `retention` in bounded batches of
+    /// [`SETTLED_BILLS_PRUNE_BATCH_SIZE`]. Returns the total number of rows deleted in this run.
+    pub async fn prune_settled_bills_older_than(&self, retention: Duration) -> StoreResult<u64> {
+        let retention_secs = retention.as_secs_f64().max(0.0);
+        let mut total_deleted: u64 = 0;
+
+        for _ in 0..SETTLED_BILLS_PRUNE_MAX_BATCHES_PER_RUN {
+            let res = sqlx::query(PRUNE_SETTLED_BILLS_BATCH_SQL)
+                .bind(retention_secs)
+                .bind(SETTLED_BILLS_PRUNE_BATCH_SIZE)
+                .execute(&self.pool)
+                .await?;
+            let deleted = res.rows_affected();
+            total_deleted = total_deleted.saturating_add(deleted);
+            if deleted < SETTLED_BILLS_PRUNE_BATCH_SIZE as u64 {
+                break;
+            }
+        }
+
+        Ok(total_deleted)
     }
 
     /// Flushes local `spent` deltas, returns all unspent `(granted - spent)` back to `user_quotas`,
@@ -1301,5 +1355,103 @@ impl Ledger for ClusterLedger {
 
     fn get_quotas(&self, uid: &Uid) -> Option<MtQuotas> {
         self.users.read().get(uid).map(|e| e.effective_quotas())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pg_ledger_schema_includes_settled_bills_created_at_index_after_table() {
+        let table_pos = PG_LEDGER_SCHEMA_STATEMENTS
+            .iter()
+            .position(|s| s.contains("CREATE TABLE IF NOT EXISTS settled_bills"))
+            .expect("settled_bills table DDL must exist");
+        let idx_pos = PG_LEDGER_SCHEMA_STATEMENTS
+            .iter()
+            .position(|s| {
+                s.contains(
+                    "CREATE INDEX IF NOT EXISTS idx_settled_bills_created_at ON settled_bills (created_at)",
+                )
+            })
+            .expect("idx_settled_bills_created_at DDL must exist");
+        assert!(
+            idx_pos > table_pos,
+            "idx_settled_bills_created_at must be created after settled_bills table"
+        );
+    }
+
+    #[test]
+    fn settled_bills_pruning_constants_and_batched_sql_are_valid() {
+        assert_eq!(SETTLED_BILLS_RETENTION_DAYS, 7);
+        assert_eq!(SETTLED_BILLS_RETENTION, Duration::from_secs(7 * 24 * 3600));
+        const { assert!(SETTLED_BILLS_PRUNE_BATCH_SIZE > 0) };
+        assert!(PRUNE_SETTLED_BILLS_BATCH_SQL.contains("DELETE FROM settled_bills"));
+        assert!(
+            PRUNE_SETTLED_BILLS_BATCH_SQL
+                .contains("created_at < now() - ($1 * INTERVAL '1 second')")
+        );
+        assert!(PRUNE_SETTLED_BILLS_BATCH_SQL.contains("LIMIT $2"));
+    }
+
+    #[tokio::test]
+    async fn pg_settled_bills_pruning_live_if_postgres_configured() {
+        let Ok(pg_url) = std::env::var("SMSG_TEST_POSTGRES_URL") else {
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&pg_url)
+            .await
+            .expect("connect to SMSG_TEST_POSTGRES_URL");
+
+        let ledger = ClusterLedger::new(
+            pool.clone(),
+            CompactString::from("test-prune-node"),
+            Money::from_micros(10_000_000),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("init ClusterLedger");
+
+        let old_id = Uuid::now_v7();
+        let fresh_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO settled_bills (parent_msg_id, part_no, uid, amount_micros, created_at)
+             VALUES ($1, 1, 'prune_u', 100, now() - INTERVAL '8 days'),
+                    ($2, 1, 'prune_u', 100, now() - INTERVAL '1 hour')",
+        )
+        .bind(old_id)
+        .bind(fresh_id)
+        .execute(&pool)
+        .await
+        .expect("seed settled_bills rows");
+
+        let deleted = ledger
+            .prune_settled_bills()
+            .await
+            .expect("prune_settled_bills must succeed");
+        assert!(deleted >= 1, "expected old settled_bills row to be pruned");
+
+        let old_exists: Option<Uuid> =
+            sqlx::query_scalar("SELECT parent_msg_id FROM settled_bills WHERE parent_msg_id = $1")
+                .bind(old_id)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        let fresh_exists: Option<Uuid> =
+            sqlx::query_scalar("SELECT parent_msg_id FROM settled_bills WHERE parent_msg_id = $1")
+                .bind(fresh_id)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert!(old_exists.is_none(), "8-day-old row must be deleted");
+        assert_eq!(fresh_exists, Some(fresh_id), "recent row must be retained");
+
+        let _ = sqlx::query("DELETE FROM settled_bills WHERE parent_msg_id = $1")
+            .bind(fresh_id)
+            .execute(&pool)
+            .await;
     }
 }
