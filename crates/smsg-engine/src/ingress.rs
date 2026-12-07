@@ -14,13 +14,14 @@ use parking_lot::RwLock;
 use smallvec::SmallVec;
 use smsg_core::{
     AuthCache, CustomTlv, DlrLevel, GatewayError, HttpMethod, Money, MtQuotas, PasswordHash,
-    PduParamLocks, RoutableMt, TraceContext, Uid, User,
+    PduParamLocks, RoutableMt, TraceContext, Uid, User, normalize_wire_address,
+    resolve_address_ton_npi, validate_smpp_address,
 };
 use smsg_router::{
-    FilterContext, GatewaySnapshot, SnapshotStore, calculate_bill, select_mt_connector,
+    FilterContext, GatewaySnapshot, SnapshotStore, calculate_bill, eval_filter, select_mt_connector,
 };
-use smsg_smpp::SmppTime;
-use smsg_sms::{SmsSegment, encode_text, split_sms, validate_data_coding};
+use smsg_smpp::{SmppTime, Tlv, validate_tlvs};
+use smsg_sms::{SmsSegment, decode_text, encode_text, split_sms, validate_data_coding};
 use smsg_store::{
     AnyConfigStore, AnyLedger, AnyMessageLog, ChargeReservation, ChargeSpec, ConfigStore,
     DlrOrigin, FastCharge, IngressEnvelope, Ledger, MessageLog, MtPart,
@@ -141,7 +142,18 @@ pub struct UserRateLimiters {
 
 impl UserRateLimiters {
     pub fn check(&self, uid: &Uid, source: MtSource, tps: f64) -> Result<(), GatewayError> {
-        if tps <= 0.0 || !tps.is_finite() {
+        self.check_n(uid, source, tps, 1)
+    }
+
+    /// Charges `n` segments against the user's GCRA throughput limiter (`jookies/jasmin#708`).
+    pub fn check_n(
+        &self,
+        uid: &Uid,
+        source: MtSource,
+        tps: f64,
+        n: u32,
+    ) -> Result<(), GatewayError> {
+        if n == 0 || tps <= 0.0 || !tps.is_finite() {
             return Ok(());
         }
         let bits = tps.to_bits();
@@ -167,9 +179,17 @@ impl UserRateLimiters {
             }
         };
 
-        limiter
-            .check()
-            .map_err(|_| GatewayError::ThroughputExceeded)
+        if n == 1 {
+            limiter
+                .check()
+                .map_err(|_| GatewayError::ThroughputExceeded)
+        } else {
+            let nz = NonZeroU32::new(n).expect("n > 1 is non-zero");
+            match limiter.check_n(nz) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) | Err(_) => Err(GatewayError::ThroughputExceeded),
+            }
+        }
     }
 }
 
@@ -184,11 +204,16 @@ fn build_gcra_limiter(tps: f64) -> Option<DirectRateLimiter> {
     Some(RateLimiter::direct(quota))
 }
 
-static SAR_REF_SEQ: AtomicU16 = AtomicU16::new(1);
+static SAR_REF_SEQ: AtomicU16 = AtomicU16::new(0);
 
-fn next_sar_ref() -> u16 {
-    let v = SAR_REF_SEQ.fetch_add(1, Ordering::Relaxed);
-    if v == 0 { 1 } else { v }
+/// Returns the next concatenation reference number, guaranteeing that the low byte
+/// (used by 8-bit UDH concat `05 00 03`) is ALWAYS in `1..=255` (never `0x00`) and
+/// the full 16-bit value is never `0x0000`.
+pub(crate) fn next_sar_ref() -> u16 {
+    let seq = SAR_REF_SEQ.fetch_add(1, Ordering::Relaxed);
+    let hi = (seq / 255) & 0xFF;
+    let lo = (seq % 255) + 1;
+    (hi << 8) | lo
 }
 
 /// Context bundle passed into the 9-step MT ingress pipeline.
@@ -236,14 +261,6 @@ async fn execute_submit_mt_inner(
 
     // ── Step 2: Normalize & encode ──
     let norm = normalize_and_encode(source, &req)?;
-    if let Some((ref dlr_url, _, _)) = norm.http_dlr {
-        crate::security::validate_webhook_url(
-            dlr_url,
-            ctx.config.allow_private_webhooks,
-            &ctx.config.allowed_webhook_cidrs,
-        )
-        .await?;
-    }
 
     // ── Step 3: Initial split ──
     let sar_ref = req.sar_ref.unwrap_or_else(next_sar_ref);
@@ -252,7 +269,7 @@ async fn execute_submit_mt_inner(
     // ── Step 4: Validate MtCredential authorizations & CompiledValueFilters + user defaults ──
     let source_addr = validate_credentials_and_filters(source, &req, &norm, user, &snapshot)?;
 
-    // ── Step 5: Per-user GCRA throughput check ──
+    // ── Step 5: Per-user GCRA throughput check (charged per SMS segment, jookies/jasmin#708) ──
     let quotas = ctx
         .ledger
         .get_quotas(&user.uid)
@@ -262,7 +279,19 @@ async fn execute_submit_mt_inner(
         MtSource::Smpps => quotas.smpps_throughput,
     };
     if let Some(tps) = limit_tps {
-        ctx.rate_limiters.check(&user.uid, source, tps)?;
+        let seg_count = segments.len().clamp(1, u32::MAX as usize) as u32;
+        ctx.rate_limiters
+            .check_n(&user.uid, source, tps, seg_count)?;
+    }
+
+    // ── Step 5b: Validate outbound webhook URL AFTER auth, authz, and rate-limiting ──
+    if let Some((ref dlr_url, _, _)) = norm.http_dlr {
+        crate::security::validate_webhook_url(
+            dlr_url,
+            ctx.config.allow_private_webhooks,
+            &ctx.config.allowed_webhook_cidrs,
+        )
+        .await?;
     }
 
     // ── Step 6: Optional MT Webhook Interceptor ──
@@ -294,6 +323,7 @@ async fn execute_submit_mt_inner(
         datetime: now,
     };
 
+    let mut interceptor_mutated_body = false;
     if let Some(rule) = snapshot
         .mt_interceptors
         .resolve(&FilterContext::from_mt(&routable).with_quotas(&quotas))
@@ -324,6 +354,7 @@ async fn execute_submit_mt_inner(
                 mutated_body_or_coding,
             } => {
                 if mutated_body_or_coding {
+                    interceptor_mutated_body = true;
                     segments = split_sms(
                         routable.short_message.clone(),
                         routable.data_coding,
@@ -338,19 +369,101 @@ async fn execute_submit_mt_inner(
         }
     }
 
-    // ── Step 7: Route resolution + apply connector defaults & request overrides skipping locked_params ──
-    let route = snapshot
+    // ── Step 7: Route resolution (with lower-order fallthrough on unbound connectors,
+    //    jookies/jasmin#1219) + apply connector defaults & request overrides skipping locked_params ──
+    let route_ctx = FilterContext::from_mt(&routable).with_quotas(&quotas);
+    let first_route = snapshot
         .mt_routes
-        .resolve(&FilterContext::from_mt(&routable).with_quotas(&quotas))
+        .resolve(&route_ctx)
         .ok_or(GatewayError::RouteNotFound)?;
-    let cid = select_mt_connector(route, |c| ctx.connectors.is_bound(c))
-        .ok_or(GatewayError::ConnectorNotFound)?;
+    let (route, cid) = if let Some(cid) =
+        select_mt_connector(first_route, |c| ctx.connectors.is_bound(c))
+    {
+        (first_route, cid)
+    } else {
+        let mut fallback = None;
+        let mut past_first = false;
+        for candidate in snapshot.mt_routes.routes() {
+            if !past_first {
+                if std::ptr::eq(candidate, first_route) {
+                    past_first = true;
+                }
+                continue;
+            }
+            if candidate.filters.iter().all(|f| eval_filter(f, &route_ctx))
+                && let Some(cid) = select_mt_connector(candidate, |c| ctx.connectors.is_bound(c))
+            {
+                fallback = Some((candidate, cid));
+                break;
+            }
+        }
+        fallback.ok_or(GatewayError::ConnectorNotFound)?
+    };
     let conn_cfg = snapshot
         .smpp_connectors
         .get(&cid)
         .ok_or(GatewayError::ConnectorNotFound)?;
 
-    apply_connector_defaults_and_overrides(&mut routable, conn_cfg, &req, source);
+    // Apply connector default data_coding on HTTP requests when not explicitly specified or mutated by interceptor.
+    if source == MtSource::Http
+        && req.coding.is_none()
+        && !interceptor_mutated_body
+        && conn_cfg.data_coding != routable.data_coding
+    {
+        validate_data_coding(conn_cfg.data_coding)
+            .map_err(|e| GatewayError::Validation(e.to_string()))?;
+        routable.data_coding = conn_cfg.data_coding;
+        if !interceptor_mutated_body
+            && req.hex_content.is_none()
+            && req.raw_short_message.is_none()
+            && let Some(ref text) = req.content
+        {
+            routable.short_message = encode_text(text, conn_cfg.data_coding)
+                .map_err(|e| GatewayError::InvalidContent(e.to_string()))?;
+            segments = split_sms(
+                routable.short_message.clone(),
+                routable.data_coding,
+                ctx.config.long_content_split,
+                sar_ref,
+                routable.esm_class,
+                routable.registered_delivery,
+                ctx.config.long_content_max_parts,
+            );
+            if segments.len() > 1 && !user.mt.authorizations.http_long_content {
+                return Err(GatewayError::Authorization(
+                    "Not allowed to send long content".into(),
+                ));
+            }
+        }
+    }
+
+    apply_connector_defaults_and_overrides(
+        &mut routable,
+        conn_cfg,
+        &req,
+        source,
+        interceptor_mutated_body,
+    );
+
+    // Validate final wire addresses (20-octet cap, NUL rejection, 11-septet GSM-7 TON=5) and C-strings.
+    validate_final_routable_fields(&routable)?;
+
+    // Convert integer-minute validity_period (e.g. "2880", "60") to 16-char SMPP relative time
+    // before storing/transmitting (`jookies/jasmin#623`).
+    routable.validity_period = normalize_validity_period(routable.validity_period)?;
+
+    // Validate outbound custom TLVs against connector TLV rules (`conn_cfg.custom_tlvs`).
+    if !conn_cfg.custom_tlvs.is_empty() {
+        let mut wire_tlvs = Vec::with_capacity(routable.custom_tlvs.len());
+        for custom in &routable.custom_tlvs {
+            let wire = Tlv::from_custom(custom).map_err(|e| {
+                GatewayError::Validation(format!("invalid custom TLV 0x{:04X}: {e}", custom.tag))
+            })?;
+            wire_tlvs.push(wire);
+        }
+        validate_tlvs(&wire_tlvs, &conn_cfg.custom_tlvs)
+            .map_err(|e| GatewayError::Validation(format!("TLV validation failed: {e}")))?;
+    }
 
     let parts_count = segments.len().max(1);
     let expires_at = compute_expires_at(routable.validity_period.as_deref(), now);
@@ -508,6 +621,7 @@ async fn execute_submit_mt_inner(
             dlr_err: None,
             trials: 0,
             tags: routable.tags.into_vec(),
+            custom_tlvs: Vec::new(),
         });
     }
 
@@ -660,6 +774,30 @@ pub(crate) async fn execute_get_balance(
     })
 }
 
+/// Authorizes an HTTP/gRPC bulk/batch submission by authenticating the user and verifying
+/// `user.mt.authorizations.http_bulk`.
+pub(crate) async fn execute_authorize_http_bulk(
+    ctx: &IngressContext<'_>,
+    username: &str,
+    password: &str,
+    peer_ip: Option<IpAddr>,
+) -> Result<Uid, GatewayError> {
+    let snapshot = ctx.snapshots.load_full();
+    let req = MtSubmitRequest {
+        username: CompactString::new(username),
+        password: Some(CompactString::new(password)),
+        peer_ip,
+        ..Default::default()
+    };
+    let user = authenticate_user(ctx, &snapshot, &req).await?;
+    if !user.mt.authorizations.http_bulk {
+        return Err(GatewayError::Authorization(
+            "Not allowed to send bulk messages".into(),
+        ));
+    }
+    Ok(user.uid.clone())
+}
+
 async fn authenticate_user<'a>(
     ctx: &IngressContext<'_>,
     snapshot: &'a GatewaySnapshot,
@@ -677,9 +815,18 @@ async fn authenticate_user<'a>(
         return Ok(user);
     }
 
-    let user = snapshot
-        .user_by_username(req.username.as_str())
-        .ok_or_else(|| GatewayError::Authentication(req.username.to_string()))?;
+    if let Some(ip) = req.peer_ip
+        && ctx.auth_cache.is_ip_blocked(ip)
+    {
+        return Err(GatewayError::Authentication(req.username.to_string()));
+    }
+
+    let Some(user) = snapshot.user_by_username(req.username.as_str()) else {
+        if let Some(ip) = req.peer_ip {
+            ctx.auth_cache.record_auth_failure(ip);
+        }
+        return Err(GatewayError::Authentication(req.username.to_string()));
+    };
     let group_enabled = snapshot.is_group_enabled(&user.gid);
     let password = req.password.as_deref().unwrap_or("");
 
@@ -759,7 +906,6 @@ pub(crate) fn schedule_md5_upgrade(
             let mut next = (**current).clone();
             if let Some(slot) = next.users_by_uid.get_mut(&uid) {
                 slot.password = new_hash.clone();
-                next.version = next.version.saturating_add(1);
                 updated = true;
             }
             Arc::new(next)
@@ -785,6 +931,39 @@ fn normalize_and_encode(
     if req.destination_addr.is_empty() {
         return Err(GatewayError::InvalidDestAddr(
             "destination_addr is required".into(),
+        ));
+    }
+    if req.destination_addr.as_bytes().contains(&0) {
+        return Err(GatewayError::InvalidDestAddr(
+            "destination_addr must not contain NUL byte".into(),
+        ));
+    }
+    if let Some(ref src) = req.source_addr
+        && src.as_bytes().contains(&0)
+    {
+        return Err(GatewayError::InvalidSourceAddr(
+            "source_addr must not contain NUL byte".into(),
+        ));
+    }
+    if let Some(ref st) = req.service_type
+        && st.as_bytes().contains(&0)
+    {
+        return Err(GatewayError::Validation(
+            "service_type must not contain NUL byte".into(),
+        ));
+    }
+    if let Some(ref vp) = req.validity_period
+        && vp.as_bytes().contains(&0)
+    {
+        return Err(GatewayError::Validation(
+            "validity_period must not contain NUL byte".into(),
+        ));
+    }
+    if let Some(ref sdt) = req.schedule_delivery_time
+        && sdt.as_bytes().contains(&0)
+    {
+        return Err(GatewayError::Validation(
+            "schedule_delivery_time must not contain NUL byte".into(),
         ));
     }
 
@@ -964,7 +1143,9 @@ fn validate_credentials_and_filters(
             "Not allowed to set validity_period".into(),
         ));
     }
-    if req.hex_content.is_some() && !authz.set_hex_content {
+    if (req.hex_content.is_some() || (source == MtSource::Http && req.raw_short_message.is_some()))
+        && !authz.set_hex_content
+    {
         return Err(GatewayError::Authorization(
             "Not allowed to set hex-content".into(),
         ));
@@ -1022,12 +1203,13 @@ fn validate_credentials_and_filters(
                 "validity_period rejected by value filter".into(),
             ));
         }
-        if let Some(ref re) = vf.content
-            && !re.is_match(&norm.encoded_body)
-        {
-            return Err(GatewayError::InvalidContent(
-                "content rejected by value filter".into(),
-            ));
+        if let Some(ref re) = vf.content {
+            let decoded = decode_text(&norm.encoded_body, norm.coding);
+            if !re.is_match(decoded.as_bytes()) {
+                return Err(GatewayError::InvalidContent(
+                    "content rejected by value filter".into(),
+                ));
+            }
         }
     }
 
@@ -1039,10 +1221,12 @@ fn apply_connector_defaults_and_overrides(
     conn: &smsg_core::SmppClientConfig,
     req: &MtSubmitRequest,
     source: MtSource,
+    interceptor_mutated_body_or_esm: bool,
 ) {
     let locks = routable.locks;
 
     if routable.source_addr.is_empty()
+        && !locks.contains(PduParamLocks::SOURCE_ADDR)
         && let Some(ref def_src) = conn.source_addr
     {
         routable.source_addr = def_src.clone();
@@ -1056,31 +1240,72 @@ fn apply_connector_defaults_and_overrides(
             .replace_if_present_flag
             .unwrap_or(conn.replace_if_present_flag);
     }
-    let (default_src_ton, default_src_npi) =
-        if conn.auto_detect_ton_npi && !routable.source_addr.is_empty() {
-            smsg_core::detect_ton_npi(&routable.source_addr)
-        } else {
-            (conn.source_addr_ton, conn.source_addr_npi)
-        };
-    let (default_dst_ton, default_dst_npi) =
-        if conn.auto_detect_ton_npi && !routable.destination_addr.is_empty() {
-            smsg_core::detect_ton_npi(&routable.destination_addr)
-        } else {
-            (conn.dest_addr_ton, conn.dest_addr_npi)
-        };
+
+    let (_, default_src_ton, default_src_npi) = resolve_address_ton_npi(
+        &routable.source_addr,
+        conn.source_addr_ton,
+        conn.source_addr_npi,
+        conn.auto_detect_ton_npi,
+    );
+    let (_, default_dst_ton, default_dst_npi) = resolve_address_ton_npi(
+        &routable.destination_addr,
+        conn.dest_addr_ton,
+        conn.dest_addr_npi,
+        conn.auto_detect_ton_npi,
+    );
+
+    let smpp_src_is_unknown = source == MtSource::Smpps
+        && conn.apply_ton_npi_on_unknown
+        && req.source_addr_ton == Some(0)
+        && req.source_addr_npi == Some(0);
+    let smpp_dst_is_unknown = source == MtSource::Smpps
+        && conn.apply_ton_npi_on_unknown
+        && req.dest_addr_ton == Some(0)
+        && req.dest_addr_npi == Some(0);
 
     if !locks.contains(PduParamLocks::DEST_ADDR_TON) {
-        routable.dest_addr_ton = req.dest_addr_ton.unwrap_or(default_dst_ton);
+        routable.dest_addr_ton = if smpp_dst_is_unknown {
+            default_dst_ton
+        } else {
+            req.dest_addr_ton.unwrap_or(default_dst_ton)
+        };
     }
     if !locks.contains(PduParamLocks::DEST_ADDR_NPI) {
-        routable.dest_addr_npi = req.dest_addr_npi.unwrap_or(default_dst_npi);
+        routable.dest_addr_npi = if smpp_dst_is_unknown {
+            default_dst_npi
+        } else {
+            req.dest_addr_npi.unwrap_or(default_dst_npi)
+        };
     }
     if !locks.contains(PduParamLocks::SOURCE_ADDR_TON) {
-        routable.source_addr_ton = req.source_addr_ton.unwrap_or(default_src_ton);
+        routable.source_addr_ton = if routable.source_addr.is_empty() {
+            0
+        } else if smpp_src_is_unknown {
+            default_src_ton
+        } else {
+            req.source_addr_ton.unwrap_or(default_src_ton)
+        };
     }
     if !locks.contains(PduParamLocks::SOURCE_ADDR_NPI) {
-        routable.source_addr_npi = req.source_addr_npi.unwrap_or(default_src_npi);
+        routable.source_addr_npi = if routable.source_addr.is_empty() {
+            0
+        } else if smpp_src_is_unknown {
+            default_src_npi
+        } else {
+            req.source_addr_npi.unwrap_or(default_src_npi)
+        };
     }
+
+    // Strip leading '+' on wire for International E.164 addresses (TON=1, jookies/jasmin#357).
+    let norm_src = normalize_wire_address(&routable.source_addr, routable.source_addr_ton);
+    if norm_src.len() != routable.source_addr.len() {
+        routable.source_addr = CompactString::new(norm_src);
+    }
+    let norm_dst = normalize_wire_address(&routable.destination_addr, routable.dest_addr_ton);
+    if norm_dst.len() != routable.destination_addr.len() {
+        routable.destination_addr = CompactString::new(norm_dst);
+    }
+
     if !locks.contains(PduParamLocks::SERVICE_TYPE) {
         routable.service_type = req
             .service_type
@@ -1106,9 +1331,66 @@ fn apply_connector_defaults_and_overrides(
             .or_else(|| conn.validity_period.clone());
     }
 
-    if source == MtSource::Http && req.esm_class.is_none() {
+    if source == MtSource::Http && req.esm_class.is_none() && !interceptor_mutated_body_or_esm {
         routable.esm_class = conn.esm_class;
     }
+}
+
+fn validate_final_routable_fields(routable: &RoutableMt) -> Result<(), GatewayError> {
+    validate_smpp_address(&routable.destination_addr, routable.dest_addr_ton, false)
+        .map_err(|e| GatewayError::InvalidDestAddr(format!("invalid destination_addr: {e}")))?;
+    validate_smpp_address(&routable.source_addr, routable.source_addr_ton, true)
+        .map_err(|e| GatewayError::InvalidSourceAddr(format!("invalid source_addr: {e}")))?;
+    if routable.service_type.as_bytes().contains(&0) {
+        return Err(GatewayError::Validation(
+            "service_type must not contain NUL byte".into(),
+        ));
+    }
+    if let Some(ref vp) = routable.validity_period
+        && vp.as_bytes().contains(&0)
+    {
+        return Err(GatewayError::Validation(
+            "validity_period must not contain NUL byte".into(),
+        ));
+    }
+    if let Some(ref sdt) = routable.schedule_delivery_time
+        && sdt.as_bytes().contains(&0)
+    {
+        return Err(GatewayError::Validation(
+            "schedule_delivery_time must not contain NUL byte".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Converts HTTP/gRPC integer-minute `validity_period` strings (e.g. `"60"`, `"2880"`)
+/// into canonical 16-char SMPP relative time (`YYMMDDhhmmsstnnR`) so carriers never
+/// reject raw minute integers with `ESME_RINVEXPIRY` (`jookies/jasmin#623`).
+pub(crate) fn normalize_validity_period(
+    vp: Option<CompactString>,
+) -> Result<Option<CompactString>, GatewayError> {
+    let Some(raw) = vp else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if SmppTime::parse(trimmed).is_ok() {
+        return Ok(Some(CompactString::new(trimmed)));
+    }
+    if let Ok(mins) = trimmed.parse::<u64>() {
+        if mins == 0 {
+            return Err(GatewayError::Validation(
+                "validity_period minutes must be > 0".into(),
+            ));
+        }
+        let smpp = SmppTime::from_relative_duration(Duration::from_secs(mins.saturating_mul(60)));
+        return Ok(Some(CompactString::new(smpp.to_smpp_string())));
+    }
+    Err(GatewayError::Validation(format!(
+        "invalid validity_period '{trimmed}'"
+    )))
 }
 
 fn compute_expires_at(validity_period: Option<&str>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
@@ -1167,4 +1449,46 @@ pub fn effective_quotas(ledger: &AnyLedger, user: &User) -> MtQuotas {
     ledger
         .get_quotas(&user.uid)
         .unwrap_or_else(|| user.mt.quotas.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_sar_ref_never_emits_zero_low_byte_or_zero_u16() {
+        for _ in 0..600 {
+            let r = next_sar_ref();
+            assert_ne!(r, 0, "16-bit SAR ref must never be 0x0000");
+            assert_ne!(
+                (r & 0xFF) as u8,
+                0,
+                "8-bit concat ref low byte must never be 0x00 (got 0x{r:04X})"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_validity_period_converts_integer_minutes_to_16_char_smpp_time() {
+        assert_eq!(
+            normalize_validity_period(Some(CompactString::const_new("60")))
+                .unwrap()
+                .as_deref(),
+            Some("000000010000000R")
+        );
+        assert_eq!(
+            normalize_validity_period(Some(CompactString::const_new("2880")))
+                .unwrap()
+                .as_deref(),
+            Some("000002000000000R")
+        );
+        assert_eq!(
+            normalize_validity_period(Some(CompactString::const_new("000001000000000R")))
+                .unwrap()
+                .as_deref(),
+            Some("000001000000000R")
+        );
+        assert!(normalize_validity_period(Some(CompactString::const_new("0"))).is_err());
+        assert!(normalize_validity_period(Some(CompactString::const_new("not-a-time"))).is_err());
+    }
 }

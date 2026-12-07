@@ -403,6 +403,7 @@ pub struct CapturingSmsc {
     pub captured: Arc<Mutex<Vec<SubmitSm>>>,
     pub response_status: Arc<AtomicU32>,
     pub duplicate_dlr_count: Arc<AtomicU32>,
+    deliver_tx: tokio::sync::broadcast::Sender<DeliverSm>,
     cancel: CancellationToken,
 }
 
@@ -415,11 +416,13 @@ impl CapturingSmsc {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let response_status = Arc::new(AtomicU32::new(initial_status.as_u32()));
         let duplicate_dlr_count = Arc::new(AtomicU32::new(0));
+        let (deliver_tx, _) = tokio::sync::broadcast::channel::<DeliverSm>(128);
         let cancel = CancellationToken::new();
 
         let cap_bg = captured.clone();
         let st_bg = response_status.clone();
         let dup_bg = duplicate_dlr_count.clone();
+        let dtx_bg = deliver_tx.clone();
         let cancel_bg = cancel.clone();
         let next_id = Arc::new(AtomicU64::new(0x5000));
 
@@ -433,10 +436,11 @@ impl CapturingSmsc {
                         let cap_c = cap_bg.clone();
                         let st_c = st_bg.clone();
                         let dup_c = dup_bg.clone();
+                        let drx_c = dtx_bg.subscribe();
                         let id_c = next_id.clone();
                         let c_tok = cancel_bg.clone();
                         tokio::spawn(async move {
-                            serve_capturing_conn(stream, cap_c, st_c, dup_c, id_c, c_tok).await;
+                            serve_capturing_conn(stream, cap_c, st_c, dup_c, drx_c, id_c, c_tok).await;
                         });
                     }
                 }
@@ -448,8 +452,13 @@ impl CapturingSmsc {
             captured,
             response_status,
             duplicate_dlr_count,
+            deliver_tx,
             cancel,
         }
+    }
+
+    pub fn inject_deliver_sm(&self, pdu: DeliverSm) {
+        let _ = self.deliver_tx.send(pdu);
     }
 
     pub fn set_status(&self, status: CommandStatus) {
@@ -481,6 +490,7 @@ async fn serve_capturing_conn(
     captured: Arc<Mutex<Vec<SubmitSm>>>,
     response_status: Arc<AtomicU32>,
     duplicate_dlr_count: Arc<AtomicU32>,
+    mut deliver_rx: tokio::sync::broadcast::Receiver<DeliverSm>,
     next_id: Arc<AtomicU64>,
     cancel: CancellationToken,
 ) {
@@ -492,6 +502,21 @@ async fn serve_capturing_conn(
     loop {
         let pdu = tokio::select! {
             _ = cancel.cancelled() => break,
+            Ok(injected) = deliver_rx.recv() => {
+                let dseq = server_seq;
+                server_seq += 1;
+                write_one(
+                    &mut stream,
+                    &mut codec,
+                    &mut write_buf,
+                    &Pdu {
+                        header: PduHeader::new(CommandId::DeliverSm, CommandStatus::EsmeRok, dseq),
+                        body: PduBody::DeliverSm(Box::new(injected)),
+                    },
+                )
+                .await;
+                continue;
+            }
             res = read_one(&mut stream, &mut codec, &mut read_buf) => {
                 match res {
                     Some(p) => p,

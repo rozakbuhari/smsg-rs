@@ -1,49 +1,86 @@
 use crate::cdr::{CdrEvent, CdrEventKind, CdrPipeline, format_status_code};
-use crate::cluster_ha::ClusterEsmeRouter;
+use crate::cluster_ha::{ClusterEsmeRouter, ClusterMoReassembler};
 use crate::config::EngineConfig;
 use crate::dlr::{
-    dispatch_dlr_receipt, dispatch_level1_dlr, emit_dlr_cdr, handle_inbound_dlr, is_inbound_dlr,
+    DlrDispatchCtx, TaskDrainTracker, dispatch_dlr_receipt_with_ctx, dispatch_level1_dlr_with_ctx,
+    emit_dlr_cdr_with_tlvs, handle_inbound_dlr_with_ctx, is_inbound_dlr,
 };
 use crate::interceptor::InterceptorClient;
-use crate::mo::handle_inbound_mo;
+use crate::mo::{MoDispatchCtx, handle_inbound_mo_with_ctx};
 use crate::privacy::redact_content;
 use chrono::{Duration as ChronoDuration, Utc};
 use compact_str::CompactString;
-use parking_lot::RwLock;
-use smsg_core::{Cid, DlrMsgIdBase, Money, SmppClientConfig, TraceContext};
+use parking_lot::{Mutex, RwLock};
+use smsg_core::{Cid, Money, SmppClientConfig, TraceContext};
 use smsg_router::{GatewaySnapshot, SnapshotStore};
 use smsg_smpp::{
-    CommandStatus, PduBody, SmppClientError, SmppClientHandle, SmppClientSession, SmppClientState,
-    SmppClientStats, SmppServerRegistry, SubmitSm, Tlv, tlv_tag,
+    CommandStatus, MAX_SHORT_MESSAGE_LEN, PduBody, SmppClientError, SmppClientHandle,
+    SmppClientSession, SmppClientState, SmppClientStats, SmppServerRegistry, SubmitSm, Tlv,
+    tlv_tag,
 };
-use smsg_sms::{MoReassembler, normalize_smsc_id};
+use smsg_sms::{MoReassembler, normalize_submit_resp_id};
 use smsg_store::traits::ArrivalSignal;
 use smsg_store::{
-    AnyDlrStore, AnyLedger, AnyMessageLog, BillingEvent, DlrCdrMeta, DlrKey, DlrRegistration,
-    DlrStore, EgressDisposition, EgressOutcome, LeasedPart, Ledger, MessageLog, MtPart,
-    PartitionKey,
+    AnyDlrStore, AnyLedger, AnyMessageLog, BillingEvent, DlrCdrMeta, DlrKey, DlrOrigin,
+    DlrRegistration, DlrStore, EgressDisposition, EgressOutcome, LeasedPart, Ledger, MessageLog,
+    MtPart, PartitionKey, RefundEvent,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, info, info_span, warn};
+use uuid::Uuid;
+
+const LEVEL1_DEDUP_MAX_ENTRIES: usize = 50_000;
+const LEVEL1_DEDUP_TTL: Duration = Duration::from_secs(300);
+const GRACEFUL_UNBIND_TIMEOUT: Duration = Duration::from_secs(5);
+const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bounded dedup map ensuring Level-1 HTTP DLRs fire at most ONCE per logical multipart message.
+#[derive(Clone, Default)]
+struct Level1MultipartDedup {
+    seen: Arc<Mutex<HashMap<Uuid, Instant>>>,
+}
+
+impl Level1MultipartDedup {
+    fn try_claim(&self, parent_msg_id: Uuid) -> bool {
+        let now = Instant::now();
+        let mut guard = self.seen.lock();
+        if guard.len() >= LEVEL1_DEDUP_MAX_ENTRIES {
+            guard.retain(|_, ts| now.duration_since(*ts) < LEVEL1_DEDUP_TTL);
+            if guard.len() >= LEVEL1_DEDUP_MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        use std::collections::hash_map::Entry;
+        match guard.entry(parent_msg_id) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(v) => {
+                v.insert(now);
+                true
+            }
+        }
+    }
+}
 
 /// Returns Jasmin's `submit_error_retrial` policy `(max_retries, delay_secs)` for an SMPP status code.
 ///
 /// - `ESME_RSYSERR` (`0x08`): 2 retries, 30s delay
-/// - `ESME_RTHROTTLED` (`0x58`): 20 retries, 30s delay
 /// - `ESME_RMSGQFUL` (`0x14`): 2 retries, 180s delay
+/// - `ESME_RTHROTTLED` (`0x58`): 20 retries, 30s delay
 /// - `ESME_RINVSCHED` (`0x61`): 2 retries, 300s delay
+/// - `ESME_RX_T_APPN` (`0x64`): 2 retries, 30s delay
 pub fn submit_error_retrial_policy(status: CommandStatus) -> Option<(u32, u64)> {
     match status.as_u32() {
         0x0000_0008 => Some((2, 30)),  // ESME_RSYSERR
         0x0000_0058 => Some((20, 30)), // ESME_RTHROTTLED
         0x0000_0014 => Some((2, 180)), // ESME_RMSGQFUL
         0x0000_0061 => Some((2, 300)), // ESME_RINVSCHED
+        0x0000_0064 => Some((2, 30)),  // ESME_RX_T_APPN
         _ => None,
     }
 }
@@ -52,15 +89,23 @@ struct ConnectorPool {
     config: SmppClientConfig,
     handles: Vec<SmppClientHandle>,
     notify: Arc<Notify>,
-    cancel: CancellationToken,
-    tasks: Vec<JoinHandle<()>>,
+    egress_cancel: CancellationToken,
+    inbound_cancel: CancellationToken,
+    egress_tracker: TaskDrainTracker,
+    egress_task: JoinHandle<()>,
+    session_tasks: Vec<JoinHandle<()>>,
+    inbound_tasks: Vec<JoinHandle<()>>,
 }
 
 struct ConnectorSlot {
     handle: SmppClientHandle,
     notify: Arc<Notify>,
-    cancel: CancellationToken,
-    tasks: Vec<JoinHandle<()>>,
+    egress_cancel: CancellationToken,
+    inbound_cancel: CancellationToken,
+    egress_tracker: TaskDrainTracker,
+    egress_task: JoinHandle<()>,
+    session_task: JoinHandle<()>,
+    inbound_task: JoinHandle<()>,
 }
 
 type ClusterBoundChecker = Arc<dyn Fn(&Cid) -> bool + Send + Sync>;
@@ -81,6 +126,10 @@ pub struct ConnectorManager {
     mo_reassembler: Arc<MoReassembler>,
     cdr: Arc<CdrPipeline>,
     engine_config: EngineConfig,
+    outbound_tracker: TaskDrainTracker,
+    dlr_dispatch_ctx: DlrDispatchCtx,
+    mo_dispatch_ctx: RwLock<MoDispatchCtx>,
+    level1_dedup: Level1MultipartDedup,
 }
 
 impl ConnectorManager {
@@ -96,6 +145,11 @@ impl ConnectorManager {
         cdr: Arc<CdrPipeline>,
         engine_config: EngineConfig,
     ) -> Self {
+        let shared_http_client = interceptor_client.http_client().clone();
+        let outbound_tracker = TaskDrainTracker::default();
+        let dlr_dispatch_ctx =
+            DlrDispatchCtx::new(shared_http_client.clone(), outbound_tracker.clone());
+        let mo_dispatch_ctx = MoDispatchCtx::new(shared_http_client, outbound_tracker.clone());
         Self {
             pools: RwLock::new(HashMap::new()),
             slots: RwLock::new(HashMap::new()),
@@ -110,11 +164,15 @@ impl ConnectorManager {
             mo_reassembler,
             cdr,
             engine_config,
+            outbound_tracker,
+            dlr_dispatch_ctx,
+            mo_dispatch_ctx: RwLock::new(mo_dispatch_ctx),
+            level1_dedup: Level1MultipartDedup::default(),
         }
     }
 
     /// Attaches a cluster-wide lease health predicate so [`Self::is_bound`] returns `true`
-    /// when `cid` is bound locally OR held by another live cluster node.
+    /// when `cid` is submittable locally OR submittable on another live cluster node.
     pub fn set_cluster_bound_checker(&self, checker: ClusterBoundChecker) {
         *self.cluster_bound_checker.write() = Some(checker);
     }
@@ -124,26 +182,32 @@ impl ConnectorManager {
         *self.cluster_esme_router.write() = Some(router);
     }
 
-    /// Returns `true` if at least one bind in connector `cid`'s pool or leased slots is
-    /// currently bound locally, OR if `cid` is held by another live cluster node.
+    /// Attaches a [`ClusterMoReassembler`] so multi-bind MOs split across cluster nodes reassemble.
+    pub fn set_cluster_mo_reassembler(&self, reassembler: Arc<ClusterMoReassembler>) {
+        let mut guard = self.mo_dispatch_ctx.write();
+        guard.cluster_mo_reassembler = Some(reassembler);
+    }
+
+    /// Returns `true` if at least one bind in connector `cid`'s pool or leased slots can
+    /// submit MT PDUs locally (`can_submit()`, excluding `BoundRx`-only binds), OR if
+    /// another live cluster node reports a submittable bind for `cid`.
     pub fn is_bound(&self, cid: &Cid) -> bool {
-        if let Some(pool) = self.pools.read().get(cid)
-            && pool.handles.iter().any(|h| h.state().is_bound())
-        {
-            return true;
-        }
-        if self
-            .slots
-            .read()
-            .iter()
-            .any(|((c, _), s)| c == cid && s.handle.state().is_bound())
-        {
+        if self.can_submit(cid) {
             return true;
         }
         self.cluster_bound_checker
             .read()
             .as_ref()
             .is_some_and(|checker| checker(cid))
+    }
+
+    /// Returns `true` if the specific leased cluster slot `(cid, slot)` is currently bound
+    /// and able to submit MT PDUs (`BoundTx` or `BoundTrx`).
+    pub fn slot_can_submit(&self, cid: &Cid, slot: u16) -> bool {
+        self.slots
+            .read()
+            .get(&(cid.clone(), slot))
+            .is_some_and(|s| s.handle.state().can_submit())
     }
 
     /// Returns `true` if at least one bind in connector `cid`'s pool or leased slots can submit MT PDUs.
@@ -211,19 +275,23 @@ impl ConnectorManager {
         self.stop_connector(&cid).await;
 
         let bind_count = (cfg.binds as usize).max(1);
-        let cancel = CancellationToken::new();
+        let egress_cancel = CancellationToken::new();
+        let inbound_cancel = CancellationToken::new();
+        let egress_tracker = TaskDrainTracker::default();
         let notify = Arc::new(Notify::new());
         let rr_cursor = Arc::new(AtomicUsize::new(0));
         let mut handles = Vec::with_capacity(bind_count);
-        let mut tasks = Vec::with_capacity(bind_count * 2 + 1);
+        let mut session_tasks = Vec::with_capacity(bind_count);
+        let mut inbound_tasks = Vec::with_capacity(bind_count);
 
         let esme_router = self.cluster_esme_router.read().clone();
+        let mo_dispatch = self.mo_dispatch_ctx.read().clone();
 
         for bind_idx in 0..bind_count {
             let (handle, mut inbound_rx, session_join) =
                 SmppClientSession::spawn(cfg.clone(), 1024);
             handles.push(handle);
-            tasks.push(session_join);
+            session_tasks.push(session_join);
 
             // Spawn inbound DLR/MO dispatcher for this bind.
             let cid_in = cid.clone();
@@ -236,7 +304,9 @@ impl ConnectorManager {
             let router_in = esme_router.clone();
             let cdr_in = self.cdr.clone();
             let engine_cfg = self.engine_config.clone();
-            let in_cancel = cancel.clone();
+            let dlr_ctx_in = self.dlr_dispatch_ctx.clone();
+            let mo_ctx_in = mo_dispatch.clone();
+            let in_cancel = inbound_cancel.clone();
 
             let inbound_task = tokio::spawn(async move {
                 loop {
@@ -247,7 +317,7 @@ impl ConnectorManager {
                                 break;
                             };
                             if is_inbound_dlr(&inbound) {
-                                handle_inbound_dlr(
+                                handle_inbound_dlr_with_ctx(
                                     &cid_in,
                                     dlr_base,
                                     &inbound,
@@ -256,9 +326,10 @@ impl ConnectorManager {
                                     router_in.as_ref(),
                                     &cdr_in,
                                     &engine_cfg,
+                                    Some(&dlr_ctx_in),
                                 ).await;
                             } else {
-                                handle_inbound_mo(
+                                handle_inbound_mo_with_ctx(
                                     &cid_in,
                                     inbound,
                                     &snapshots,
@@ -268,6 +339,7 @@ impl ConnectorManager {
                                     router_in.as_ref(),
                                     &cdr_in,
                                     &engine_cfg,
+                                    Some(&mo_ctx_in),
                                 ).await;
                             }
                         }
@@ -275,7 +347,7 @@ impl ConnectorManager {
                 }
                 debug!(cid = %cid_in, bind_idx, "inbound DLR/MO task stopped");
             });
-            tasks.push(inbound_task);
+            inbound_tasks.push(inbound_task);
         }
 
         // Spawn connector egress worker task.
@@ -283,7 +355,8 @@ impl ConnectorManager {
         let worker_cfg = cfg.clone();
         let worker_rr = rr_cursor.clone();
         let worker_notify = notify.clone();
-        let worker_cancel = cancel.clone();
+        let worker_cancel = egress_cancel.clone();
+        let worker_tracker = egress_tracker.clone();
         let message_log = self.message_log.clone();
         let dlr_store = self.dlr_store.clone();
         let ledger = self.ledger.clone();
@@ -291,6 +364,8 @@ impl ConnectorManager {
         let router_egress = esme_router;
         let cdr_egress = self.cdr.clone();
         let engine_cfg = self.engine_config.clone();
+        let dlr_ctx_egress = self.dlr_dispatch_ctx.clone();
+        let level1_dedup = self.level1_dedup.clone();
 
         let egress_task = tokio::spawn(async move {
             run_connector_egress_worker(
@@ -299,6 +374,7 @@ impl ConnectorManager {
                 worker_rr,
                 worker_notify,
                 worker_cancel,
+                worker_tracker,
                 message_log,
                 dlr_store,
                 ledger,
@@ -306,10 +382,11 @@ impl ConnectorManager {
                 router_egress,
                 cdr_egress,
                 engine_cfg,
+                dlr_ctx_egress,
+                level1_dedup,
             )
             .await;
         });
-        tasks.push(egress_task);
 
         info!(cid = %cid, binds = bind_count, "started SMPP connector pool");
         self.pools.write().insert(
@@ -318,29 +395,50 @@ impl ConnectorManager {
                 config: cfg,
                 handles,
                 notify,
-                cancel,
-                tasks,
+                egress_cancel,
+                inbound_cancel,
+                egress_tracker,
+                egress_task,
+                session_tasks,
+                inbound_tasks,
             },
         );
     }
 
-    /// Gracefully unbinds and stops connector `cid` if running.
+    /// Gracefully stops leasing, drains in-flight submits while still bound, awaits SMPP
+    /// `unbind` completion (bounded 5s timeout) BEFORE forcing `shutdown()`, and stops inbound tasks.
     pub async fn stop_connector(&self, cid: &Cid) {
         let removed = self.pools.write().remove(cid);
         let Some(pool) = removed else {
             return;
         };
 
+        // 1. Stop leasing new parts and drain in-flight submits while binds remain active.
+        pool.egress_cancel.cancel();
+        pool.notify.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(3), pool.egress_task).await;
+        pool.egress_tracker.drain(GRACEFUL_DRAIN_TIMEOUT).await;
+
+        // 2. Request graceful SMPP unbind and await session completion (up to 5s) before forcing shutdown.
         for h in &pool.handles {
             h.unbind().await;
-            h.shutdown();
         }
-        pool.cancel.cancel();
-        pool.notify.notify_waiters();
+        for (h, session_task) in pool.handles.iter().zip(pool.session_tasks) {
+            if tokio::time::timeout(GRACEFUL_UNBIND_TIMEOUT, session_task)
+                .await
+                .is_err()
+            {
+                warn!(cid = %cid, "SMPP client unbind timed out after 5s; forcing shutdown");
+                h.shutdown();
+            }
+        }
 
-        for task in pool.tasks {
+        // 3. Stop inbound DLR/MO tasks after sessions have closed.
+        pool.inbound_cancel.cancel();
+        for task in pool.inbound_tasks {
             let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
         }
+
         let has_remaining =
             self.slots.read().keys().any(|(c, _)| c == cid) || self.pools.read().contains_key(cid);
         if !has_remaining {
@@ -388,14 +486,15 @@ impl ConnectorManager {
         let cid = cfg.cid.clone();
         self.stop_connector_slot(&cid, slot).await;
 
-        let cancel = CancellationToken::new();
+        let egress_cancel = CancellationToken::new();
+        let inbound_cancel = CancellationToken::new();
+        let egress_tracker = TaskDrainTracker::default();
         let notify = Arc::new(Notify::new());
         let rr_cursor = Arc::new(AtomicUsize::new(0));
         let esme_router = self.cluster_esme_router.read().clone();
+        let mo_dispatch = self.mo_dispatch_ctx.read().clone();
 
-        let (handle, mut inbound_rx, session_join) = SmppClientSession::spawn(cfg.clone(), 1024);
-        let mut tasks = Vec::with_capacity(3);
-        tasks.push(session_join);
+        let (handle, mut inbound_rx, session_task) = SmppClientSession::spawn(cfg.clone(), 1024);
 
         // Inbound DLR/MO dispatcher for this leased slot.
         let cid_in = cid.clone();
@@ -408,7 +507,8 @@ impl ConnectorManager {
         let router_in = esme_router.clone();
         let cdr_in = self.cdr.clone();
         let engine_cfg = self.engine_config.clone();
-        let in_cancel = cancel.clone();
+        let dlr_ctx_in = self.dlr_dispatch_ctx.clone();
+        let in_cancel = inbound_cancel.clone();
 
         let inbound_task = tokio::spawn(async move {
             loop {
@@ -419,7 +519,7 @@ impl ConnectorManager {
                             break;
                         };
                         if is_inbound_dlr(&inbound) {
-                            handle_inbound_dlr(
+                            handle_inbound_dlr_with_ctx(
                                 &cid_in,
                                 dlr_base,
                                 &inbound,
@@ -428,9 +528,10 @@ impl ConnectorManager {
                                 router_in.as_ref(),
                                 &cdr_in,
                                 &engine_cfg,
+                                Some(&dlr_ctx_in),
                             ).await;
                         } else {
-                            handle_inbound_mo(
+                            handle_inbound_mo_with_ctx(
                                 &cid_in,
                                 inbound,
                                 &snapshots,
@@ -440,6 +541,7 @@ impl ConnectorManager {
                                 router_in.as_ref(),
                                 &cdr_in,
                                 &engine_cfg,
+                                Some(&mo_dispatch),
                             ).await;
                         }
                     }
@@ -447,19 +549,21 @@ impl ConnectorManager {
             }
             debug!(cid = %cid_in, slot, "cluster slot inbound DLR/MO task stopped");
         });
-        tasks.push(inbound_task);
 
         // Egress worker task for this leased slot.
         let worker_handles = vec![handle.clone()];
         let worker_cfg = cfg.clone();
         let worker_notify = notify.clone();
-        let worker_cancel = cancel.clone();
+        let worker_cancel = egress_cancel.clone();
+        let worker_tracker = egress_tracker.clone();
         let message_log = self.message_log.clone();
         let dlr_store = self.dlr_store.clone();
         let ledger = self.ledger.clone();
         let smpp_registry = self.smpp_registry.clone();
         let cdr_egress = self.cdr.clone();
         let engine_cfg = self.engine_config.clone();
+        let dlr_ctx_egress = self.dlr_dispatch_ctx.clone();
+        let level1_dedup = self.level1_dedup.clone();
 
         let egress_task = tokio::spawn(async move {
             run_connector_egress_worker(
@@ -468,6 +572,7 @@ impl ConnectorManager {
                 rr_cursor,
                 worker_notify,
                 worker_cancel,
+                worker_tracker,
                 message_log,
                 dlr_store,
                 ledger,
@@ -475,10 +580,11 @@ impl ConnectorManager {
                 esme_router,
                 cdr_egress,
                 engine_cfg,
+                dlr_ctx_egress,
+                level1_dedup,
             )
             .await;
         });
-        tasks.push(egress_task);
 
         info!(cid = %cid, slot, "started cluster SMPP connector slot");
         self.slots.write().insert(
@@ -486,28 +592,44 @@ impl ConnectorManager {
             ConnectorSlot {
                 handle,
                 notify,
-                cancel,
-                tasks,
+                egress_cancel,
+                inbound_cancel,
+                egress_tracker,
+                egress_task,
+                session_task,
+                inbound_task,
             },
         );
     }
 
-    /// Gracefully unbinds and closes ONLY the specified `(cid, slot)` session and stops its
-    /// egress and inbound tasks.
+    /// Gracefully drains in-flight submits, awaits SMPP `unbind` completion (bounded 5s)
+    /// BEFORE `shutdown()`, and closes ONLY the specified `(cid, slot)` session.
     pub async fn stop_connector_slot(&self, cid: &Cid, slot: u16) {
         let removed = self.slots.write().remove(&(cid.clone(), slot));
         let Some(entry) = removed else {
             return;
         };
 
-        entry.handle.unbind().await;
-        entry.handle.shutdown();
-        entry.cancel.cancel();
+        // 1. Stop leasing new parts and drain in-flight submits while slot bind is still active.
+        entry.egress_cancel.cancel();
         entry.notify.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(3), entry.egress_task).await;
+        entry.egress_tracker.drain(GRACEFUL_DRAIN_TIMEOUT).await;
 
-        for task in entry.tasks {
-            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        // 2. Request graceful SMPP unbind and await session exit (up to 5s) before forcing shutdown.
+        entry.handle.unbind().await;
+        if tokio::time::timeout(GRACEFUL_UNBIND_TIMEOUT, entry.session_task)
+            .await
+            .is_err()
+        {
+            warn!(cid = %cid, slot, "cluster SMPP slot unbind timed out after 5s; forcing shutdown");
+            entry.handle.shutdown();
         }
+
+        // 3. Stop inbound DLR/MO task.
+        entry.inbound_cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(3), entry.inbound_task).await;
+
         let has_remaining =
             self.slots.read().keys().any(|(c, _)| c == cid) || self.pools.read().contains_key(cid);
         if !has_remaining {
@@ -516,7 +638,8 @@ impl ConnectorManager {
         info!(cid = %cid, slot, "stopped cluster SMPP connector slot");
     }
 
-    /// Stops all active connector pools and leased cluster slots cleanly.
+    /// Stops all active connector pools and leased cluster slots cleanly, and drains all
+    /// tracked outbound DLR and MO webhook/SMPP delivery tasks.
     pub async fn shutdown_all(&self) {
         let cids: Vec<Cid> = self.pools.read().keys().cloned().collect();
         for cid in cids {
@@ -525,6 +648,9 @@ impl ConnectorManager {
         let slot_keys: Vec<(Cid, u16)> = self.slots.read().keys().cloned().collect();
         for (cid, slot) in slot_keys {
             self.stop_connector_slot(&cid, slot).await;
+        }
+        if self.outbound_tracker.active_count() > 0 {
+            self.outbound_tracker.drain(GRACEFUL_DRAIN_TIMEOUT).await;
         }
     }
 
@@ -535,19 +661,25 @@ impl ConnectorManager {
             for h in &pool.handles {
                 h.shutdown();
             }
-            pool.cancel.cancel();
+            pool.egress_cancel.cancel();
+            pool.inbound_cancel.cancel();
             pool.notify.notify_waiters();
-            for task in pool.tasks {
+            pool.egress_task.abort();
+            for task in pool.session_tasks {
+                task.abort();
+            }
+            for task in pool.inbound_tasks {
                 task.abort();
             }
         }
         for (_, slot) in self.slots.write().drain() {
             slot.handle.shutdown();
-            slot.cancel.cancel();
+            slot.egress_cancel.cancel();
+            slot.inbound_cancel.cancel();
             slot.notify.notify_waiters();
-            for task in slot.tasks {
-                task.abort();
-            }
+            slot.egress_task.abort();
+            slot.session_task.abort();
+            slot.inbound_task.abort();
         }
         self.message_log.abort_streams_sync();
     }
@@ -564,6 +696,8 @@ struct EgressWorkerCtx {
     cluster_esme_router: Option<Arc<ClusterEsmeRouter>>,
     cdr: Arc<CdrPipeline>,
     engine_cfg: EngineConfig,
+    dlr_dispatch_ctx: DlrDispatchCtx,
+    level1_dedup: Level1MultipartDedup,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -573,6 +707,7 @@ async fn run_connector_egress_worker(
     rr_cursor: Arc<AtomicUsize>,
     notify: Arc<Notify>,
     cancel: CancellationToken,
+    egress_tracker: TaskDrainTracker,
     message_log: Arc<AnyMessageLog>,
     dlr_store: Arc<AnyDlrStore>,
     ledger: Arc<AnyLedger>,
@@ -580,6 +715,8 @@ async fn run_connector_egress_worker(
     cluster_esme_router: Option<Arc<ClusterEsmeRouter>>,
     cdr: Arc<CdrPipeline>,
     engine_cfg: EngineConfig,
+    dlr_dispatch_ctx: DlrDispatchCtx,
+    level1_dedup: Level1MultipartDedup,
 ) {
     let total_window = ((cfg.max_window as usize).max(1)) * handles.len().max(1);
     let window_sem = Arc::new(Semaphore::new(total_window));
@@ -604,6 +741,8 @@ async fn run_connector_egress_worker(
         cluster_esme_router,
         cdr,
         engine_cfg,
+        dlr_dispatch_ctx,
+        level1_dedup,
     });
 
     loop {
@@ -656,9 +795,11 @@ async fn run_connector_egress_worker(
                     },
                 };
                 let task_ctx = Arc::clone(&ctx);
+                let track_guard = egress_tracker.track();
 
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let _guard = track_guard;
                     process_leased_part(leased, &task_ctx).await;
                 });
             }
@@ -705,6 +846,74 @@ async fn process_leased_part(leased: LeasedPart, ctx: &EgressWorkerCtx) {
         .await;
 }
 
+async fn refund_or_release_on_failure(
+    leased: &LeasedPart,
+    ledger: &Arc<AnyLedger>,
+    engine_cfg: &EngineConfig,
+) {
+    let Some(ref charge) = leased.charge else {
+        return;
+    };
+    let part = &leased.part;
+    let total_parts = i64::from(charge.parts.max(1));
+    let early_refund = if engine_cfg.refund_on_permanent_failure && charge.early > Money::ZERO {
+        let base = charge.early.micros() / total_parts;
+        let rem = if part.part_no == 1 {
+            charge.early.micros() % total_parts
+        } else {
+            0
+        };
+        Money::from_micros(base + rem)
+    } else {
+        Money::ZERO
+    };
+    let late_escrow_release = charge.late;
+    let sms_count = if engine_cfg.refund_on_permanent_failure && charge.parts > 0 {
+        1
+    } else {
+        0
+    };
+    if early_refund <= Money::ZERO && late_escrow_release <= Money::ZERO && sms_count == 0 {
+        return;
+    }
+
+    let ev = RefundEvent {
+        parent_msg_id: part.parent_msg_id,
+        part_no: part.part_no,
+        uid: charge.uid.clone(),
+        early_refund,
+        late_escrow_release,
+        sms_count,
+    };
+    if let Err(err) = ledger.refund_charge(ev).await {
+        warn!(
+            uid = %charge.uid,
+            msg_id = %part.parent_msg_id,
+            part_no = part.part_no,
+            error = %err,
+            "Ledger::refund_charge failed"
+        );
+    }
+}
+
+fn should_fire_level1_dlr(
+    part: &MtPart,
+    origin: &DlrOrigin,
+    is_success: bool,
+    level1_dedup: &Level1MultipartDedup,
+) -> bool {
+    if part.total_parts <= 1 || !matches!(origin, DlrOrigin::Http { .. }) {
+        return true;
+    }
+    if is_success {
+        // Fire Level-1 HTTP DLR once per logical multipart message (on the final segment).
+        part.part_no == part.total_parts && level1_dedup.try_claim(part.parent_msg_id)
+    } else {
+        // Fire Level-1 HTTP failure DLR once per logical multipart message (on first failure).
+        level1_dedup.try_claim(part.parent_msg_id)
+    }
+}
+
 async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
     let cfg = &ctx.cfg;
     let handles = &ctx.handles;
@@ -716,6 +925,8 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
     let cluster_esme_router = ctx.cluster_esme_router.as_ref();
     let cdr = &ctx.cdr;
     let engine_cfg = &ctx.engine_cfg;
+    let dlr_dispatch_ctx = &ctx.dlr_dispatch_ctx;
+    let level1_dedup = &ctx.level1_dedup;
     let part = &leased.part;
 
     // 1. Check validity period expiration.
@@ -728,6 +939,7 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
             part_no = part.part_no,
             "MT part expired before submission; dead-lettering"
         );
+        refund_or_release_on_failure(&leased, ledger, engine_cfg).await;
         let disp = EgressDisposition {
             record_id: leased.record_id,
             parent_msg_id: part.parent_msg_id,
@@ -747,8 +959,10 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
             CompactString::const_new("validity_expired"),
             leased.attempts,
         );
-        if let Some(ref origin) = leased.dlr_origin {
-            dispatch_level1_dlr(
+        if let Some(ref origin) = leased.dlr_origin
+            && should_fire_level1_dlr(part, origin, false, level1_dedup)
+        {
+            dispatch_level1_dlr_with_ctx(
                 part.parent_msg_id,
                 "",
                 "EXPIRED",
@@ -757,6 +971,7 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
                 smpp_registry,
                 cluster_esme_router,
                 engine_cfg,
+                Some(dlr_dispatch_ctx),
             )
             .await;
         }
@@ -769,17 +984,20 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
             &leased,
             cfg,
             message_log,
+            ledger,
             smpp_registry,
             cluster_esme_router,
             cdr,
             engine_cfg,
+            dlr_dispatch_ctx,
+            level1_dedup,
         )
         .await;
         return;
     };
 
     // 3. Build SubmitSm PDU and send.
-    let pdu = build_submit_sm_pdu(part);
+    let pdu = build_submit_sm_pdu(part, cfg);
     debug!(
         cid = %cfg.cid,
         msg_id = %part.parent_msg_id,
@@ -809,6 +1027,8 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
                     cluster_esme_router,
                     cdr,
                     engine_cfg,
+                    dlr_dispatch_ctx,
+                    level1_dedup,
                 )
                 .await;
             } else {
@@ -817,10 +1037,13 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
                     cfg,
                     status,
                     message_log,
+                    ledger,
                     smpp_registry,
                     cluster_esme_router,
                     cdr,
                     engine_cfg,
+                    dlr_dispatch_ctx,
+                    level1_dedup,
                 )
                 .await;
             }
@@ -831,12 +1054,60 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
                 cfg,
                 status,
                 message_log,
+                ledger,
                 smpp_registry,
                 cluster_esme_router,
                 cdr,
                 engine_cfg,
+                dlr_dispatch_ctx,
+                level1_dedup,
             )
             .await;
+        }
+        Err(SmppClientError::Codec(codec_err)) => {
+            warn!(
+                cid = %cfg.cid,
+                msg_id = %part.parent_msg_id,
+                error = %codec_err,
+                "upstream submit_sm PDU failed codec encoding; dead-lettering permanently"
+            );
+            refund_or_release_on_failure(&leased, ledger, engine_cfg).await;
+            let reason = CompactString::from(format!("codec_error: {codec_err}"));
+            let disp = EgressDisposition {
+                record_id: leased.record_id,
+                parent_msg_id: part.parent_msg_id,
+                part_no: part.part_no,
+                outcome: EgressOutcome::DeadLetter {
+                    reason: reason.clone(),
+                },
+                settle_late_bill: None,
+            };
+            let _ = message_log.settle_egress(disp).await;
+            emit_dead_letter_cdr(
+                cdr,
+                &leased,
+                cfg,
+                engine_cfg,
+                None,
+                reason,
+                leased.attempts.saturating_add(1),
+            );
+            if let Some(ref origin) = leased.dlr_origin
+                && should_fire_level1_dlr(part, origin, false, level1_dedup)
+            {
+                dispatch_level1_dlr_with_ctx(
+                    part.parent_msg_id,
+                    "",
+                    "ESME_RSUBMITFAIL",
+                    false,
+                    origin,
+                    smpp_registry,
+                    cluster_esme_router,
+                    engine_cfg,
+                    Some(dlr_dispatch_ctx),
+                )
+                .await;
+            }
         }
         Err(err) => {
             warn!(
@@ -849,10 +1120,13 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
                 &leased,
                 cfg,
                 message_log,
+                ledger,
                 smpp_registry,
                 cluster_esme_router,
                 cdr,
                 engine_cfg,
+                dlr_dispatch_ctx,
+                level1_dedup,
             )
             .await;
         }
@@ -876,7 +1150,7 @@ fn pick_ready_handle<'a>(
     None
 }
 
-fn build_submit_sm_pdu(part: &MtPart) -> SubmitSm {
+pub(crate) fn build_submit_sm_pdu(part: &MtPart, cfg: &SmppClientConfig) -> SubmitSm {
     let mut tlvs = Vec::new();
     if let Some(sar_ref) = part.sar_ref
         && part.total_parts > 1
@@ -885,11 +1159,14 @@ fn build_submit_sm_pdu(part: &MtPart) -> SubmitSm {
         tlvs.push(Tlv::u8(tlv_tag::SAR_TOTAL_SEGMENTS, part.total_parts));
         tlvs.push(Tlv::u8(tlv_tag::SAR_SEGMENT_SEQNUM, part.part_no));
     }
-    if part.total_parts > 1 {
+    if part.total_parts > 1 && cfg.send_more_messages_to_send {
         let more = u8::from(part.part_no < part.total_parts);
         tlvs.push(Tlv::u8(tlv_tag::MORE_MESSAGES_TO_SEND, more));
     }
     for custom in &part.custom_tlvs {
+        if custom.tag == tlv_tag::MESSAGE_PAYLOAD {
+            continue;
+        }
         if let Ok(wire) = Tlv::from_custom(custom)
             && !tlvs.iter().any(|t| t.tag == wire.tag)
         {
@@ -897,7 +1174,7 @@ fn build_submit_sm_pdu(part: &MtPart) -> SubmitSm {
         }
     }
 
-    let short_message = if part.short_message.len() > 255 {
+    let short_message = if part.short_message.len() > MAX_SHORT_MESSAGE_LEN {
         tlvs.push(Tlv::octet_string(
             tlv_tag::MESSAGE_PAYLOAD,
             part.short_message.clone(),
@@ -967,6 +1244,7 @@ fn emit_dead_letter_cdr(
         dlr_err: Some(reason),
         trials,
         tags: part.tags.to_vec(),
+        custom_tlvs: Vec::new(),
     });
 }
 
@@ -982,6 +1260,8 @@ async fn handle_submit_success(
     cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     cdr: &Arc<CdrPipeline>,
     engine_cfg: &EngineConfig,
+    dlr_dispatch_ctx: &DlrDispatchCtx,
+    level1_dedup: &Level1MultipartDedup,
 ) {
     let part = &leased.part;
 
@@ -1012,6 +1292,7 @@ async fn handle_submit_success(
             dlr_err: None,
             trials: leased.attempts.saturating_add(1),
             tags: part.tags.to_vec(),
+            custom_tlvs: Vec::new(),
         });
     }
 
@@ -1020,7 +1301,7 @@ async fn handle_submit_success(
         && let Some(ref origin) = leased.dlr_origin
         && !raw_smsc_id.is_empty()
     {
-        let canonical_id = normalize_smsc_id(&raw_smsc_id, DlrMsgIdBase::Same);
+        let canonical_id = normalize_submit_resp_id(&raw_smsc_id, cfg.dlr_msgid_base);
         let key = DlrKey::new(cfg.cid.clone(), canonical_id);
         let cdr_meta = cdr.is_enabled().then(|| DlrCdrMeta {
             uid: part.uid.clone(),
@@ -1040,8 +1321,13 @@ async fn handle_submit_success(
             expiry_secs: cfg.dlr_expiry_secs,
             cdr_meta,
         };
-        match dlr_store.on_submit_resp(key, reg.clone()).await {
+        match dlr_store.on_submit_resp(key.clone(), reg.clone()).await {
             Ok(early_receipts) => {
+                let (stashed_tlvs, is_intermediate) = if early_receipts.is_empty() {
+                    (Vec::new(), false)
+                } else {
+                    dlr_dispatch_ctx.tlv_stash.take(&key)
+                };
                 for receipt in early_receipts {
                     debug!(
                         cid = %cfg.cid,
@@ -1049,13 +1335,16 @@ async fn handle_submit_success(
                         stat = %receipt.stat,
                         "replaying stashed early DLR receipt"
                     );
-                    emit_dlr_cdr(cdr, &cfg.cid, &reg, &receipt);
-                    dispatch_dlr_receipt(
+                    emit_dlr_cdr_with_tlvs(cdr, &cfg.cid, &reg, &receipt, &stashed_tlvs);
+                    dispatch_dlr_receipt_with_ctx(
                         &reg,
                         &receipt,
+                        &stashed_tlvs,
+                        is_intermediate,
                         smpp_registry,
                         cluster_esme_router,
                         engine_cfg,
+                        Some(dlr_dispatch_ctx),
                     )
                     .await;
                 }
@@ -1066,9 +1355,11 @@ async fn handle_submit_success(
         }
     }
 
-    // 2. Dispatch Level 1 DLR (or optional synthetic SMPP ACCEPTD receipt).
-    if let Some(ref origin) = leased.dlr_origin {
-        dispatch_level1_dlr(
+    // 2. Dispatch Level 1 DLR ONCE per logical multipart message (or optional synthetic SMPP ACCEPTD receipt).
+    if let Some(ref origin) = leased.dlr_origin
+        && should_fire_level1_dlr(part, origin, true, level1_dedup)
+    {
+        dispatch_level1_dlr_with_ctx(
             part.parent_msg_id,
             &raw_smsc_id,
             "ESME_ROK",
@@ -1077,6 +1368,7 @@ async fn handle_submit_success(
             smpp_registry,
             cluster_esme_router,
             engine_cfg,
+            Some(dlr_dispatch_ctx),
         )
         .await;
     }
@@ -1121,10 +1413,13 @@ async fn handle_submit_remote_error(
     cfg: &SmppClientConfig,
     status: CommandStatus,
     message_log: &Arc<AnyMessageLog>,
+    ledger: &Arc<AnyLedger>,
     smpp_registry: &Arc<SmppServerRegistry>,
     cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     cdr: &Arc<CdrPipeline>,
     engine_cfg: &EngineConfig,
+    dlr_dispatch_ctx: &DlrDispatchCtx,
+    level1_dedup: &Level1MultipartDedup,
 ) {
     let part = &leased.part;
     let status_name = CompactString::from(format!("{status:?}"));
@@ -1163,6 +1458,7 @@ async fn handle_submit_remote_error(
         attempts = leased.attempts,
         "upstream submit_sm failed permanently; dead-lettering"
     );
+    refund_or_release_on_failure(leased, ledger, engine_cfg).await;
     let disp = EgressDisposition {
         record_id: leased.record_id,
         parent_msg_id: part.parent_msg_id,
@@ -1183,8 +1479,10 @@ async fn handle_submit_remote_error(
         leased.attempts.saturating_add(1),
     );
 
-    if let Some(ref origin) = leased.dlr_origin {
-        dispatch_level1_dlr(
+    if let Some(ref origin) = leased.dlr_origin
+        && should_fire_level1_dlr(part, origin, false, level1_dedup)
+    {
+        dispatch_level1_dlr_with_ctx(
             part.parent_msg_id,
             "",
             &status_name,
@@ -1193,8 +1491,23 @@ async fn handle_submit_remote_error(
             smpp_registry,
             cluster_esme_router,
             engine_cfg,
+            Some(dlr_dispatch_ctx),
         )
         .await;
+    }
+}
+
+fn effective_requeue_delay_secs(cfg: &SmppClientConfig, engine_cfg: &EngineConfig) -> u64 {
+    const DEFAULT_CONNECTOR_REQUEUE_SECS: u64 = 120;
+    const DEFAULT_ENGINE_RETRY_SECS: u64 = 30;
+    if cfg.requeue_delay_secs != DEFAULT_CONNECTOR_REQUEUE_SECS && cfg.requeue_delay_secs > 0 {
+        cfg.requeue_delay_secs
+    } else if engine_cfg.submit_not_ready_retry_secs != DEFAULT_ENGINE_RETRY_SECS {
+        engine_cfg.submit_not_ready_retry_secs
+    } else if cfg.requeue_delay_secs > 0 {
+        cfg.requeue_delay_secs
+    } else {
+        engine_cfg.submit_not_ready_retry_secs
     }
 }
 
@@ -1203,10 +1516,13 @@ async fn handle_not_ready(
     leased: &LeasedPart,
     cfg: &SmppClientConfig,
     message_log: &Arc<AnyMessageLog>,
+    ledger: &Arc<AnyLedger>,
     smpp_registry: &Arc<SmppServerRegistry>,
     cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     cdr: &Arc<CdrPipeline>,
     engine_cfg: &EngineConfig,
+    dlr_dispatch_ctx: &DlrDispatchCtx,
+    level1_dedup: &Level1MultipartDedup,
 ) {
     let part = &leased.part;
     let now = Utc::now();
@@ -1222,6 +1538,7 @@ async fn handle_not_ready(
             age_secs,
             "MT part exceeded submit_not_ready_max_age_secs; dead-lettering"
         );
+        refund_or_release_on_failure(leased, ledger, engine_cfg).await;
         let disp = EgressDisposition {
             record_id: leased.record_id,
             parent_msg_id: part.parent_msg_id,
@@ -1241,8 +1558,10 @@ async fn handle_not_ready(
             CompactString::const_new("submit_not_ready_max_age"),
             leased.attempts.saturating_add(1),
         );
-        if let Some(ref origin) = leased.dlr_origin {
-            dispatch_level1_dlr(
+        if let Some(ref origin) = leased.dlr_origin
+            && should_fire_level1_dlr(part, origin, false, level1_dedup)
+        {
+            dispatch_level1_dlr_with_ctx(
                 part.parent_msg_id,
                 "",
                 "ESME_RSUBMITFAIL",
@@ -1251,13 +1570,15 @@ async fn handle_not_ready(
                 smpp_registry,
                 cluster_esme_router,
                 engine_cfg,
+                Some(dlr_dispatch_ctx),
             )
             .await;
         }
         return;
     }
 
-    let due = now + ChronoDuration::seconds(engine_cfg.submit_not_ready_retry_secs as i64);
+    let retry_secs = effective_requeue_delay_secs(cfg, engine_cfg);
+    let due = now + ChronoDuration::seconds(retry_secs as i64);
     let disp = EgressDisposition {
         record_id: leased.record_id,
         parent_msg_id: part.parent_msg_id,
@@ -1269,4 +1590,86 @@ async fn handle_not_ready(
         settle_late_bill: None,
     };
     let _ = message_log.settle_egress(disp).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use smallvec::SmallVec;
+    use smsg_core::{CustomTlv, TlvValueType};
+    use smsg_smpp::find_tlv;
+
+    fn sample_part(body_len: usize, total_parts: u8) -> MtPart {
+        MtPart {
+            parent_msg_id: Uuid::now_v7(),
+            part_no: 1,
+            total_parts,
+            cid: Cid::new_unchecked("smsc1"),
+            priority: 0,
+            source_addr: CompactString::const_new("ACME"),
+            destination_addr: CompactString::const_new("628123"),
+            short_message: Bytes::from(vec![b'A'; body_len]),
+            data_coding: 0,
+            esm_class: 0,
+            registered_delivery: 0,
+            validity_period: None,
+            schedule_delivery_time: None,
+            protocol_id: 0,
+            replace_if_present_flag: 0,
+            sm_default_msg_id: 0,
+            service_type: CompactString::default(),
+            source_addr_ton: 5,
+            source_addr_npi: 0,
+            dest_addr_ton: 1,
+            dest_addr_npi: 1,
+            custom_tlvs: SmallVec::from_vec(vec![CustomTlv {
+                tag: tlv_tag::MESSAGE_PAYLOAD,
+                value_type: TlvValueType::OctetString,
+                value: Bytes::from_static(b"dup"),
+            }]),
+            sar_ref: (total_parts > 1).then_some(7),
+            created_at: Utc::now(),
+            expires_at: None,
+            traceparent: None,
+            client_ref: None,
+            uid: None,
+            gid: None,
+            source_connector: None,
+            unit_rate_micros: 0,
+            total_charge_micros: 0,
+            tags: SmallVec::new(),
+        }
+    }
+
+    #[test]
+    fn build_submit_sm_pdu_switches_at_254_strips_dup_0424_and_gates_more_messages() {
+        let mut cfg = SmppClientConfig::new(Cid::new_unchecked("smsc1"), "127.0.0.1", 2775);
+
+        // 254 bytes stays in short_message; rogue 0x0424 custom TLV is stripped.
+        let p254 = build_submit_sm_pdu(&sample_part(254, 1), &cfg);
+        assert_eq!(p254.short_message.len(), 254);
+        assert!(find_tlv(&p254.tlvs, tlv_tag::MESSAGE_PAYLOAD).is_none());
+
+        // 255 bytes moves into MESSAGE_PAYLOAD with empty short_message and NO duplicate 0x0424.
+        let p255 = build_submit_sm_pdu(&sample_part(255, 1), &cfg);
+        assert!(p255.short_message.is_empty());
+        let mp_tlvs: Vec<_> = p255
+            .tlvs
+            .iter()
+            .filter(|t| t.tag == tlv_tag::MESSAGE_PAYLOAD)
+            .collect();
+        assert_eq!(mp_tlvs.len(), 1);
+        assert_eq!(mp_tlvs[0].value.len(), 255);
+
+        // MORE_MESSAGES_TO_SEND gated by cfg.send_more_messages_to_send
+        let p_multi_on = build_submit_sm_pdu(&sample_part(10, 2), &cfg);
+        assert_eq!(
+            find_tlv(&p_multi_on.tlvs, tlv_tag::MORE_MESSAGES_TO_SEND).and_then(Tlv::as_u8),
+            Some(1)
+        );
+        cfg.send_more_messages_to_send = false;
+        let p_multi_off = build_submit_sm_pdu(&sample_part(10, 2), &cfg);
+        assert!(find_tlv(&p_multi_off.tlvs, tlv_tag::MORE_MESSAGES_TO_SEND).is_none());
+    }
 }

@@ -90,6 +90,10 @@ pub struct EngineConfig {
     pub log_privacy: bool,
     /// Preserve Jasmin REST API compatibility quirks.
     pub jasmin_rest_quirks: bool,
+    /// Refund upfront (`early_charge`) and `submit_sm_count` on permanent carrier reject,
+    /// validity expiry, or dead-lettering (matches `smsg_core::money::BillingPolicy`).
+    #[serde(default = "default_true")]
+    pub refund_on_permanent_failure: bool,
     /// Optional shared secret for signing outbound DLR, MO, and interceptor webhooks with HMAC-SHA256.
     #[serde(default)]
     pub webhook_signing_secret: Option<String>,
@@ -122,6 +126,7 @@ impl Default for EngineConfig {
             allowed_webhook_cidrs: Vec::new(),
             log_privacy: true,
             jasmin_rest_quirks: true,
+            refund_on_permanent_failure: true,
             webhook_signing_secret: None,
             audit_log_path: None,
             cdr: CdrConfig::default(),

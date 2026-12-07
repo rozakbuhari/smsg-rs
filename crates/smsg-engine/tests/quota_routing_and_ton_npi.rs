@@ -397,7 +397,7 @@ async fn auto_detect_ton_npi_on_http_respects_opt_in_locks_and_explicit_smpp_val
         .expect("static submit");
 
     // 2. auto_detect_ton_npi = true on HTTP: alphanumeric "ACME" -> (5, 0), "+628123456789" -> (1, 1),
-    //    keeping "+628123456789" intact.
+    //    stripping leading '+' on the SMPP wire (`jookies/jasmin#357`).
     engine
         .submit_mt(
             MtSource::Http,
@@ -486,7 +486,7 @@ async fn auto_detect_ton_npi_on_http_respects_opt_in_locks_and_explicit_smpp_val
     assert_eq!(p_alpha.source_addr.as_str(), "ACME");
     assert_eq!(p_alpha.source_addr_ton, 5);
     assert_eq!(p_alpha.source_addr_npi, 0);
-    assert_eq!(p_alpha.destination_addr.as_str(), "+628123456789");
+    assert_eq!(p_alpha.destination_addr.as_str(), "628123456789");
     assert_eq!(p_alpha.dest_addr_ton, 1);
     assert_eq!(p_alpha.dest_addr_npi, 1);
 
@@ -507,13 +507,13 @@ async fn auto_detect_ton_npi_on_http_respects_opt_in_locks_and_explicit_smpp_val
 
     let p_smpp = find_by_body(b"smpp-explicit");
     assert_eq!(
-        p_smpp.source_addr_ton, 0,
-        "explicit SMPP source_addr_ton must be preserved"
+        p_smpp.source_addr_ton, 5,
+        "SMPP (0,0) UNKNOWN source TON/NPI applies connector defaults/auto-detect when apply_ton_npi_on_unknown=true"
     );
     assert_eq!(p_smpp.source_addr_npi, 0);
     assert_eq!(
         p_smpp.dest_addr_ton, 2,
-        "explicit SMPP dest_addr_ton must be preserved"
+        "explicit non-zero SMPP dest_addr_ton must be preserved"
     );
     assert_eq!(p_smpp.dest_addr_npi, 0);
 
