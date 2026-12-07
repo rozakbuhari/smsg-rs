@@ -9,19 +9,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
-- **Live TLS certificate hot-reload** across SMPP (`:2776`), HTTP/REST (`:1401`/`:1402`), Admin (`:8991`), and gRPC (`:50051`) listeners via `POST /admin/tls/reload`, Unix `SIGHUP`, and automatic periodic file-mtime watching (keeping active certificates intact if reload fails).
-- **Upstream SMPP client `interface_version` (`0x34` / `0x50`)** configuration on SMPP connectors (defaulting to `0x34` for SMPP v3.4, with `0x50` enabling upstream SMPP v5.0 binds).
+- **Live TLS certificate hot-reload** across all native TLS listeners (`legacy_http`, `rest_http`, `admin_http`, `smpp_tls`, and `grpc`) via `POST /admin/tls/reload` (returning structured JSON `status`/`total`/`reloaded`/`failed`/`listeners`), Unix `SIGHUP`, and an automatic 30-second symlink-aware file watcher (keeping active certificates intact if reload fails).
+- **Upstream SMPP client `interface_version`** configuration on SMPP connectors (`0x34` / `52` / `"3.4"` for SMPP v3.4 [default], or `0x50` / `80` / `"5.0"` for SMPP v5.0) across `[bootstrap.smpp_connectors]` and Admin API `POST`/`PATCH /admin/connectors/smpp`.
 - **NATS `.creds` NKey/JWT authentication** wired via `async-nats` `nkeys` support for `[cluster].nats_creds_path`.
-- **PostgreSQL `settled_bills` retention**: added `idx_settled_bills_created_at` index and 7-day automatic pruning (matching standalone SQLite).
+- **PostgreSQL `settled_bills` retention**: added `idx_settled_bills_created_at` index and automatic hourly batched 7-day pruning (matching standalone SQLite).
 - **Community & project documentation**: added [ROADMAP.md](ROADMAP.md), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), `CHANGELOG.md`, and structured `.github/ISSUE_TEMPLATE/` YAML forms (including a Carrier Interop Quirk template).
 
 ### Changed
-- Migrated PEM certificate/key parsing from unmaintained `rustls-pemfile` (`RUSTSEC-2025-0134`) to `rustls-pki-types` and improved default system CA certificate loading for SMPP TLS clients.
+- Migrated PEM certificate/key parsing from unmaintained `rustls-pemfile` (`RUSTSEC-2025-0134`) to `rustls-pki-types` and switched default SMPP client TLS root CA loading to `rustls-native-certs`.
 - Removed unused `aho-corasick` crate dependency from `smsg-router` and the workspace.
 - Improved documentation accuracy across `README.md`, `config/smsg.example.toml`, and `docs/*.md` (clarifying SMPP PROXY protocol v2 as planned for `v0.7.0`, SMPP v5.0 scope excluding cell `broadcast_sm`, `compat.long_content_split` options, and benchmark burst vs. sustained 0-backlog parity context).
 
 ### Fixed
-- **Prometheus `/metrics`:** Added compliant `# HELP` lines before every metric's `# TYPE`, fixed `read_rss_bytes()` to avoid hardcoded 4096-byte page assumptions on 16K/64K ARM64 kernels, and fixed placeholder/aliased `smppc_*` connector metrics.
+- **Prometheus `/metrics`:** Added compliant `# HELP` lines before every metric's `# TYPE` (all 49 families), switched `read_rss_bytes()` to parse Linux `/proc/self/status` `VmRSS:` (fixing hardcoded 4096-byte page assumptions on 16K/64K ARM64 kernels), and fixed placeholder/aliased `smppc_*` connector metrics (`smppc_connected_count`, `smppc_bound_count`, distinct PDU/enquire_link timestamps, and real `smppc_interceptor_error_count`).
 
 ---
 

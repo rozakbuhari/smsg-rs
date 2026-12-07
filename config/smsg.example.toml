@@ -7,7 +7,7 @@ legacy_bind = "0.0.0.0:1401"
 rest_bind = "0.0.0.0:1402"
 # Optional native TLS for Legacy HTTP and REST/v2 listeners (PEM certificate & private key).
 # All native TLS listeners support live hot-reload via POST /admin/tls/reload, SIGHUP,
-# or automatic periodic file-mtime watching:
+# or automatic 30s file-change watching:
 # cert_path = "/etc/smsg/tls/http.crt"
 # key_path = "/etc/smsg/tls/http.key"
 
@@ -134,8 +134,8 @@ log_privacy = true
 # max_window = 256
 # username = "smppclient"
 # password = "password"
-# # Upstream SMPP protocol interface_version: 0x34 (52, SMPP v3.4, default) or 0x50 (80, SMPP v5.0).
-# # (Also configurable per connector via Admin API POST/PATCH /admin/connectors/smpp.)
+# # Upstream SMPP protocol interface_version: 0x34 (52 / "3.4", SMPP v3.4, default)
+# # or 0x50 (80 / "5.0", SMPP v5.0). Also configurable via Admin API POST/PATCH /admin/connectors/smpp.
 # # interface_version = 0x34
 # submit_throughput = 0.0
 # # Opt-in automatic TON/NPI inference for HTTP/REST/gRPC ingress (false = static connector defaults).

@@ -398,13 +398,14 @@ pub async fn serve_grpc_listener_with_config(
         SmsgGatewayServer::new(service).max_decoding_message_size(cfg.max_decoding_message_size);
 
     if let Some(tls) = reloadable_tls {
+        let accept_cancel = cancel.child_token();
         let (incoming, accept_task) =
-            spawn_grpc_tls_incoming(listener, tls, cfg.tcp_keepalive, cancel.clone());
+            spawn_grpc_tls_incoming(listener, tls, cfg.tcp_keepalive, accept_cancel.clone());
         let serve_res = builder
             .add_service(grpc_service)
             .serve_with_incoming_shutdown(incoming, cancel.cancelled())
             .await;
-        cancel.cancel();
+        accept_cancel.cancel();
         let _ = accept_task.await;
         serve_res?;
     } else {

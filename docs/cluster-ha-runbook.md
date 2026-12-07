@@ -79,9 +79,9 @@ helm upgrade --install smsg deploy/helm/smsg-rs \
   --set smppTls.certManager.dnsNames[0]=smpp.example.com
 ```
 
-**Certificate Rotation:** `smsg-rs` supports zero-downtime TLS certificate hot-reload across all configured native TLS listeners (SMPP `:2776`, HTTP/REST `:1401`/`:1402`, Admin `:8991`, and gRPC `:50051`) via three mechanisms:
-1. **Automatic file-mtime watching:** A background watcher periodically checks configured cert/key files on disk and reloads them automatically when updated (the Helm chart mounts the TLS Secret as a directory rather than `subPath`, so kubelet propagates rotated `tls.crt`/`tls.key` files in place without pod restarts).
-2. **Admin API:** Call `POST /admin/tls/reload` (with Bearer auth) to trigger an immediate reload and inspect per-listener status.
+**Certificate Rotation:** `smsg-rs` supports zero-downtime TLS certificate hot-reload across all configured native TLS listeners (`legacy_http`, `rest_http`, `admin_http`, `smpp_tls`, and `grpc`) via three mechanisms:
+1. **Automatic file watching (30 s interval):** A background watcher polls configured cert/key files on disk (following symlinks with metadata + SHA-256 content fingerprinting) and reloads them automatically when updated (the Helm chart mounts the TLS Secret as a directory rather than `subPath`, so kubelet propagates rotated `tls.crt`/`tls.key` files in place without pod restarts).
+2. **Admin API:** Call `POST /admin/tls/reload` (with Bearer auth) to trigger an immediate reload and inspect the JSON summary (`status`, `total`, `reloaded`, `failed`, and per-listener `listeners` results).
 3. **Unix signal:** Send `SIGHUP` (`kill -HUP <pid>` or `systemctl reload smsg`) for non-fatal reload on bare-metal/VM deployments.
 
 If a rotated certificate or key fails validation, `smsg-rs` logs the error and keeps the previously loaded certificates active. If your cluster runs [Stakater Reloader](https://github.com/stakater/Reloader) and you prefer automatic rolling restarts on Secret updates, set `--set smppTls.reloaderAnnotation=true` to add `secret.reloader.stakater.com/reload` to the Deployment.
@@ -103,7 +103,7 @@ If a rotated certificate or key fails validation, `smsg-rs` logs the error and k
 ### PostgreSQL
 - PostgreSQL is **off the hot ingress path** — nodes lease credit chunks (`credit_lease_chunk`, default `100.0` in cluster configs) and flush/renew asynchronously every `lease_renew_secs` (default `5 s`).
 - Use streaming replication (e.g. CloudNativePG / Patroni / RDS Multi-AZ) for config and billing durability.
-- Tables initialized automatically: `groups`, `users`, `smpp_connectors`, `http_connectors`, `filters`, `mt_routes`, `mo_routes`, `mt_interceptors`, `mo_interceptors`, `cluster_meta`, `user_quotas`, `credit_leases`, `settled_bills` (indexed on `created_at` with automatic 7-day pruning, matching standalone SQLite), and `submit_log` (when `[cdr].store_enabled = true`).
+- Tables initialized automatically: `groups`, `users`, `smpp_connectors`, `http_connectors`, `filters`, `mt_routes`, `mo_routes`, `mt_interceptors`, `mo_interceptors`, `cluster_meta`, `user_quotas`, `credit_leases`, `settled_bills` (indexed via `idx_settled_bills_created_at` with automatic hourly batched 7-day pruning, matching standalone SQLite), and `submit_log` (when `[cdr].store_enabled = true`).
 
 ### Verified Cluster Performance Characteristics
 From `bench/RESULTS.md` and `README.md` (2-node cluster on 4 + 4 gateway vCPUs, 8 SMSC binds):

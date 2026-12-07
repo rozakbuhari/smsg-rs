@@ -190,13 +190,36 @@ When configured, the Admin router handles `OPTIONS` preflight requests (`204 No 
 ### Partial `PATCH` Semantics & Credential Redaction
 - **Credential redaction**: `GET /admin/users{,/:uid}` omits stored password hashes, and `GET /admin/connectors/smpp{,/:cid}` redacts carrier `password` to a boolean `password_set` indicator (never returning plaintext carrier passwords to the API or Web UI).
 - `PATCH /admin/users/{uid}` updates only the supplied top-level/nested fields (`gid`, `username`, `password`, `enabled`, `mt.{authorizations,value_filters,defaults,quotas}`, `smpps.{bind,ip_allowlist,max_bindings}`) while preserving live in-memory ledger quotas unless `mt.quotas` fields are explicitly sent. Sending explicit `null` for an optional field (e.g. `{"mt": {"quotas": {"submit_sm_count": null}}}`) clears it to unlimited.
-- `PATCH /admin/connectors/smpp/{cid}` updates any subset of `SmppClientConfig` fields — including `host`, `port`, `binds`, `max_window`, `interface_version` (`0x34` / `52` for SMPP v3.4 [default] or `0x50` / `80` for SMPP v5.0), `tls`, `submit_throughput`, `auto_detect_ton_npi`, `apply_ton_npi_on_unknown` (default `true`, applies connector TON/NPI defaults when an ESME sends `(0, 0)` UNKNOWN), `send_more_messages_to_send` (default `true`, set `false` to omit optional `0x0426` TLV on multipart submits for carriers returning `ESME_ROPTPARNOTALLWD`), `log_privacy`, `enabled`, timeouts, and TON/NPI defaults — and reloads the live snapshot.
+- `PATCH /admin/connectors/smpp/{cid}` updates any subset of `SmppClientConfig` fields — including `host`, `port`, `binds`, `max_window`, `interface_version` (`0x34` / `52` / `"3.4"` for SMPP v3.4 [default when omitted or `null`] or `0x50` / `80` / `"5.0"` for SMPP v5.0; serializes as integer `52` or `80`, invalid values rejected with `4xx`), `tls`, `submit_throughput`, `auto_detect_ton_npi`, `apply_ton_npi_on_unknown` (default `true`, applies connector TON/NPI defaults when an ESME sends `(0, 0)` UNKNOWN), `send_more_messages_to_send` (default `true`, set `false` to omit optional `0x0426` TLV on multipart submits for carriers returning `ESME_ROPTPARNOTALLWD`), `log_privacy`, `enabled`, timeouts, and TON/NPI defaults — and reloads the live snapshot.
 
 ### Live TLS Certificate Hot-Reload (`POST /admin/tls/reload`)
-All configured native `rustls` TLS listeners (SMPP `:2776`, HTTP/REST `:1401`/`:1402`, Admin `:8991`, and gRPC `:50051`) support zero-downtime certificate reloads without restarting `smsg`:
-- **Admin API:** `POST /admin/tls/reload` (Bearer-authenticated) re-reads each configured listener's PEM certificate and private key from disk and returns a JSON summary of reloaded listeners and any validation errors. Existing in-memory certificates stay active if a file fails to parse or validate.
+All configured native `rustls` TLS listeners (`legacy_http`, `rest_http`, `admin_http`, `smpp_tls`, and `grpc`) support zero-downtime certificate reloads without restarting `smsg`:
+- **Admin API:** `POST /admin/tls/reload` (Bearer-authenticated, audited as `tls.reload`) re-reads each configured listener's PEM certificate and private key from disk. Returns `200 OK` when `failed == 0`, or `500 Internal Server Error` if any listener fails (healthy listeners still reload while failed listeners keep their previously active certificates).
+  ```json
+  {
+    "status": "ok",
+    "total": 2,
+    "reloaded": 2,
+    "failed": 0,
+    "listeners": [
+      {
+        "listener": "admin_http",
+        "cert_path": "/etc/smsg/tls/admin.crt",
+        "key_path": "/etc/smsg/tls/admin.key",
+        "reloaded": true
+      },
+      {
+        "listener": "smpp_tls",
+        "cert_path": "/etc/smsg/tls/smpp.crt",
+        "key_path": "/etc/smsg/tls/smpp.key",
+        "reloaded": true
+      }
+    ]
+  }
+  ```
+  - `status` is `"ok"` (`failed == 0`), `"partial_error"` (some reloaded, some failed), or `"error"` (all attempted listeners failed). Each entry in `listeners` includes an optional `"error"` string (omitted when reload succeeds).
 - **Unix signal:** Send `SIGHUP` to the `smsg` process (`kill -HUP <pid>` or `systemctl reload smsg`) to trigger the same non-fatal reload across all TLS listeners.
-- **Automatic file-mtime watching:** A lightweight background watcher periodically checks configured cert/key file modification times and automatically reloads changed certificates on disk (supporting in-place Kubernetes Secret / `cert-manager` rotations without pod restarts).
+- **Automatic file watcher:** A lightweight background watcher polls configured cert/key files every 30 seconds (following symlinks with metadata + SHA-256 content fingerprinting) and automatically reloads changed certificates on disk (supporting in-place Kubernetes Secret / `cert-manager` rotations without pod restarts).
 
 ### `QuotaThreshold` Filter
 `FilterDef::QuotaThreshold` matches an MT message when the submitting user's live ledger quotas satisfy every specified upper bound (`<=`):
@@ -317,6 +340,10 @@ curl -s "http://127.0.0.1:8991/admin/logs?uid=u1&client_ref=camp-2026-12&from=20
 curl -s "http://127.0.0.1:8991/admin/analytics/summary?gid=default&from=2026-12-01&to=2026-12-31" \
   -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
 curl -s "http://127.0.0.1:8991/admin/analytics/daily?uid=u1&from=2026-12-01&to=2026-12-07" \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
+
+# Hot-reload TLS certificates across all configured native TLS listeners
+curl -s -X POST http://127.0.0.1:8991/admin/tls/reload \
   -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
 
 # Trigger live TLS certificate hot-reload across all configured TLS listeners
