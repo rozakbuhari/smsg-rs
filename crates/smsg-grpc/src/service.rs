@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -6,6 +6,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use compact_str::CompactString;
 use futures_util::stream::{self, StreamExt};
+use ipnet::IpNet;
 use smsg_core::{
     CustomTlv, GatewayError, HttpMethod, Money, TRACEPARENT_HEADER, TlvValueType, smpp_status,
 };
@@ -22,20 +23,136 @@ use crate::proto::{
     SubmitResponse,
 };
 
-const BATCH_CONCURRENCY: usize = 64;
-const STREAM_MAX_IN_FLIGHT: usize = 256;
+/// Default maximum number of messages accepted in a single `SubmitBatch` request.
+pub const MAX_GRPC_BATCH_SIZE: usize = 10_000;
+/// Default concurrency for processing items inside a `SubmitBatch` request.
+pub const DEFAULT_BATCH_CONCURRENCY: usize = 64;
+/// Default maximum concurrent in-flight submissions per `StreamSubmit` stream.
+pub const DEFAULT_STREAM_MAX_IN_FLIGHT: usize = 256;
 const STREAM_ACK_CHANNEL_CAP: usize = 512;
+
+/// Runtime options for [`SmsgGatewayService`].
+#[derive(Debug, Clone)]
+pub struct SmsgGatewayServiceConfig {
+    /// CIDRs of trusted reverse proxies whose `x-forwarded-for` / `x-real-ip`
+    /// metadata headers may be honored for client IP extraction.
+    pub trusted_proxies: Vec<IpNet>,
+    /// Maximum number of messages accepted in a single `SubmitBatch` request.
+    pub max_batch_size: usize,
+    /// Maximum concurrent in-flight submissions per `StreamSubmit` stream.
+    pub stream_max_in_flight: usize,
+}
+
+impl Default for SmsgGatewayServiceConfig {
+    fn default() -> Self {
+        Self {
+            trusted_proxies: Vec::new(),
+            max_batch_size: MAX_GRPC_BATCH_SIZE,
+            stream_max_in_flight: DEFAULT_STREAM_MAX_IN_FLIGHT,
+        }
+    }
+}
 
 /// gRPC v2 service implementation backed by [`GatewayEngine`].
 #[derive(Clone)]
 pub struct SmsgGatewayService {
     engine: Arc<GatewayEngine>,
+    trusted_proxies: Arc<[IpNet]>,
+    max_batch_size: usize,
+    stream_max_in_flight: usize,
 }
 
 impl SmsgGatewayService {
     pub fn new(engine: Arc<GatewayEngine>) -> Self {
-        Self { engine }
+        Self::with_config(engine, SmsgGatewayServiceConfig::default())
     }
+
+    pub fn with_config(engine: Arc<GatewayEngine>, cfg: SmsgGatewayServiceConfig) -> Self {
+        Self {
+            engine,
+            trusted_proxies: Arc::from(cfg.trusted_proxies),
+            max_batch_size: cfg.max_batch_size,
+            stream_max_in_flight: cfg.stream_max_in_flight.max(1),
+        }
+    }
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[IpNet]) -> bool {
+    let canonical = canonical_ip(ip);
+    trusted_proxies
+        .iter()
+        .any(|net| net.contains(&ip) || net.contains(&canonical))
+}
+
+/// Extracts the effective client IP for a gRPC request.
+///
+/// Only honors `x-forwarded-for` (rightmost untrusted hop) and `x-real-ip` metadata when
+/// `remote_addr` belongs to one of `trusted_proxies`; otherwise returns `remote_addr`'s IP.
+pub fn extract_client_ip(
+    remote_addr: Option<SocketAddr>,
+    metadata: &MetadataMap,
+    trusted_proxies: &[IpNet],
+) -> Option<IpAddr> {
+    let peer = remote_addr?.ip();
+    let canonical_peer = canonical_ip(peer);
+
+    if trusted_proxies.is_empty() || !is_trusted_proxy(peer, trusted_proxies) {
+        return Some(canonical_peer);
+    }
+
+    // Collect `x-forwarded-for` entries across potentially repeated headers in wire order.
+    let mut xff_tokens: Vec<&str> = Vec::new();
+    let mut xff_malformed = false;
+    for val in metadata.get_all("x-forwarded-for") {
+        let Ok(raw) = val.to_str() else {
+            xff_malformed = true;
+            break;
+        };
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                xff_tokens.push(trimmed);
+            }
+        }
+    }
+
+    if !xff_malformed && !xff_tokens.is_empty() {
+        let mut last_valid: Option<IpAddr> = None;
+        let mut hit_invalid = false;
+        for token in xff_tokens.into_iter().rev() {
+            let Ok(ip) = token.parse::<IpAddr>() else {
+                hit_invalid = true;
+                break;
+            };
+            let cip = canonical_ip(ip);
+            last_valid = Some(cip);
+            if !is_trusted_proxy(ip, trusted_proxies) {
+                return Some(cip);
+            }
+        }
+        if !hit_invalid && let Some(ip) = last_valid {
+            return Some(ip);
+        }
+    }
+
+    if let Some(real_ip_val) = metadata.get("x-real-ip")
+        && let Ok(raw) = real_ip_val.to_str()
+        && let Ok(ip) = raw.trim().parse::<IpAddr>()
+    {
+        return Some(canonical_ip(ip));
+    }
+
+    Some(canonical_peer)
 }
 
 /// Extracts `(username, password)` from either:
@@ -344,7 +461,11 @@ impl SmsgGateway for SmsgGatewayService {
         &self,
         request: Request<BalanceRequest>,
     ) -> Result<Response<BalanceResponse>, Status> {
-        let peer_ip = request.remote_addr().map(|a| a.ip());
+        let peer_ip = extract_client_ip(
+            request.remote_addr(),
+            request.metadata(),
+            &self.trusted_proxies,
+        );
         let (username, password) = extract_credentials(request.metadata())?;
         let res = self
             .engine
@@ -362,7 +483,11 @@ impl SmsgGateway for SmsgGatewayService {
         &self,
         request: Request<RateRequest>,
     ) -> Result<Response<RateResponse>, Status> {
-        let peer_ip = request.remote_addr().map(|a| a.ip());
+        let peer_ip = extract_client_ip(
+            request.remote_addr(),
+            request.metadata(),
+            &self.trusted_proxies,
+        );
         let (username, password) = extract_credentials(request.metadata())?;
         let mt_req = map_rate_request(request.into_inner(), &username, &password, peer_ip)
             .map_err(gateway_error_to_status)?;
@@ -382,7 +507,11 @@ impl SmsgGateway for SmsgGatewayService {
         &self,
         request: Request<SubmitRequest>,
     ) -> Result<Response<SubmitResponse>, Status> {
-        let peer_ip = request.remote_addr().map(|a| a.ip());
+        let peer_ip = extract_client_ip(
+            request.remote_addr(),
+            request.metadata(),
+            &self.trusted_proxies,
+        );
         let (username, password) = extract_credentials(request.metadata())?;
         let traceparent = extract_traceparent(request.metadata());
         let mt_req = map_submit_request(
@@ -421,10 +550,30 @@ impl SmsgGateway for SmsgGatewayService {
         &self,
         request: Request<SubmitBatchRequest>,
     ) -> Result<Response<SubmitBatchResponse>, Status> {
-        let peer_ip = request.remote_addr().map(|a| a.ip());
+        let peer_ip = extract_client_ip(
+            request.remote_addr(),
+            request.metadata(),
+            &self.trusted_proxies,
+        );
         let (username, password) = extract_credentials(request.metadata())?;
         let traceparent = extract_traceparent(request.metadata());
+
+        // Enforce authentication and `http_bulk` authorization ONCE upfront before
+        // iterating items or spawning any work.
+        self.engine
+            .authorize_http_bulk(&username, &password, peer_ip)
+            .await
+            .map_err(gateway_error_to_status)?;
+
         let messages = request.into_inner().messages;
+        if messages.len() > self.max_batch_size {
+            return Err(Status::invalid_argument(format!(
+                "batch size {} exceeds maximum allowed ({})",
+                messages.len(),
+                self.max_batch_size
+            )));
+        }
+
         let engine = Arc::clone(&self.engine);
         let user_arc: Arc<str> = Arc::from(username);
         let pass_arc: Arc<str> = Arc::from(password);
@@ -437,7 +586,7 @@ impl SmsgGateway for SmsgGatewayService {
                 let tp = traceparent.clone();
                 async move { submit_to_ack(&engine, msg, &user, &pass, peer_ip, tp).await }
             })
-            .buffer_unordered(BATCH_CONCURRENCY)
+            .buffer_unordered(DEFAULT_BATCH_CONCURRENCY)
             .collect()
             .await;
 
@@ -462,23 +611,47 @@ impl SmsgGateway for SmsgGatewayService {
         &self,
         request: Request<Streaming<SubmitRequest>>,
     ) -> Result<Response<Self::StreamSubmitStream>, Status> {
-        let peer_ip = request.remote_addr().map(|a| a.ip());
+        let peer_ip = extract_client_ip(
+            request.remote_addr(),
+            request.metadata(),
+            &self.trusted_proxies,
+        );
         let (username, password) = extract_credentials(request.metadata())?;
         let traceparent = extract_traceparent(request.metadata());
-        let mut inbound = request.into_inner();
 
+        // Enforce authentication and `http_bulk` authorization ONCE upfront before
+        // reading stream items or spawning any per-item tasks.
+        self.engine
+            .authorize_http_bulk(&username, &password, peer_ip)
+            .await
+            .map_err(gateway_error_to_status)?;
+
+        let mut inbound = request.into_inner();
         let (ack_tx, ack_rx) = mpsc::channel::<Result<SubmitAck, Status>>(STREAM_ACK_CHANNEL_CAP);
         let engine = Arc::clone(&self.engine);
         let user_arc: Arc<str> = Arc::from(username);
         let pass_arc: Arc<str> = Arc::from(password);
-        let sem = Arc::new(Semaphore::new(STREAM_MAX_IN_FLIGHT));
+        let sem = Arc::new(Semaphore::new(self.stream_max_in_flight));
 
         tokio::spawn(async move {
-            while let Some(item) = inbound.next().await {
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    _ = ack_tx.closed() => break,
+                    item = inbound.next() => item,
+                };
+                let Some(item) = item else {
+                    break;
+                };
                 match item {
                     Ok(msg) => {
-                        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
-                            break;
+                        let permit = tokio::select! {
+                            biased;
+                            _ = ack_tx.closed() => break,
+                            res = Arc::clone(&sem).acquire_owned() => match res {
+                                Ok(p) => p,
+                                Err(_) => break,
+                            },
                         };
                         let engine = Arc::clone(&engine);
                         let user = Arc::clone(&user_arc);
@@ -500,5 +673,192 @@ impl SmsgGateway for SmsgGatewayService {
         });
 
         Ok(Response::new(ReceiverStream::new(ack_rx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use tonic::Code;
+
+    fn meta_with(pairs: &[(&'static str, &str)]) -> MetadataMap {
+        let mut map = MetadataMap::new();
+        for (k, v) in pairs {
+            map.append(*k, MetadataValue::try_from(*v).unwrap());
+        }
+        map
+    }
+
+    #[test]
+    fn extract_client_ip_ignores_forwarded_headers_without_trusted_proxies() {
+        let peer = Some(SocketAddr::from((Ipv4Addr::new(198, 51, 100, 7), 44321)));
+        let meta = meta_with(&[
+            ("x-forwarded-for", "203.0.113.9"),
+            ("x-real-ip", "203.0.113.10"),
+        ]);
+        assert_eq!(
+            extract_client_ip(peer, &meta, &[]),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))
+        );
+    }
+
+    #[test]
+    fn extract_client_ip_ignores_forwarded_headers_from_untrusted_peer() {
+        let trusted: Vec<IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
+        let peer = Some(SocketAddr::from((Ipv4Addr::new(198, 51, 100, 7), 44321)));
+        let meta = meta_with(&[
+            ("x-forwarded-for", "203.0.113.9"),
+            ("x-real-ip", "203.0.113.10"),
+        ]);
+        assert_eq!(
+            extract_client_ip(peer, &meta, &trusted),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))
+        );
+    }
+
+    #[test]
+    fn extract_client_ip_uses_rightmost_untrusted_xff_from_trusted_proxy() {
+        let trusted: Vec<IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
+        let peer = Some(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 2), 50000)));
+        // Spoofed leftmost IP 1.2.3.4 must be ignored; 203.0.113.5 is the rightmost untrusted hop.
+        let meta = meta_with(&[("x-forwarded-for", "1.2.3.4, 203.0.113.5, 10.0.0.1")]);
+        assert_eq!(
+            extract_client_ip(peer, &meta, &trusted),
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)))
+        );
+    }
+
+    #[test]
+    fn extract_client_ip_handles_multiple_xff_headers_and_ipv4_mapped_v6_proxy() {
+        let trusted: Vec<IpNet> = vec!["127.0.0.1/32".parse().unwrap()];
+        let mapped_peer = Some(SocketAddr::from((
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 0x0001),
+            12345,
+        )));
+        let meta = meta_with(&[
+            ("x-forwarded-for", "1.1.1.1, 198.51.100.42"),
+            ("x-forwarded-for", "127.0.0.1"),
+        ]);
+        assert_eq!(
+            extract_client_ip(mapped_peer, &meta, &trusted),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)))
+        );
+    }
+
+    #[test]
+    fn extract_client_ip_falls_back_to_x_real_ip_and_rejects_malformed_xff() {
+        let trusted: Vec<IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
+        let peer = Some(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 5), 50000)));
+
+        // Malformed rightmost XFF must NOT skip left to spoofed 1.2.3.4; falls back to x-real-ip.
+        let meta = meta_with(&[
+            ("x-forwarded-for", "1.2.3.4, not-an-ip"),
+            ("x-real-ip", "198.51.100.88"),
+        ]);
+        assert_eq!(
+            extract_client_ip(peer, &meta, &trusted),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88)))
+        );
+
+        // Malformed both -> falls back to proxy peer IP.
+        let meta_bad = meta_with(&[
+            ("x-forwarded-for", "1.2.3.4, not-an-ip"),
+            ("x-real-ip", "also-bad"),
+        ]);
+        assert_eq!(
+            extract_client_ip(peer, &meta_bad, &trusted),
+            Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)))
+        );
+    }
+
+    #[test]
+    fn extract_client_ip_returns_none_when_remote_addr_missing() {
+        let trusted: Vec<IpNet> = vec!["0.0.0.0/0".parse().unwrap()];
+        let meta = meta_with(&[("x-forwarded-for", "203.0.113.5")]);
+        assert_eq!(extract_client_ip(None, &meta, &trusted), None);
+    }
+
+    #[test]
+    fn extract_credentials_supports_basic_and_headers_and_rejects_invalid() {
+        let b64 = BASE64_STANDARD.encode("alice:s3cr3t:with:colons");
+        let meta = meta_with(&[("authorization", &format!("Basic {b64}"))]);
+        assert_eq!(
+            extract_credentials(&meta).unwrap(),
+            ("alice".to_owned(), "s3cr3t:with:colons".to_owned())
+        );
+
+        let meta_hdr = meta_with(&[("x-username", "bob"), ("x-password", "pw")]);
+        assert_eq!(
+            extract_credentials(&meta_hdr).unwrap(),
+            ("bob".to_owned(), "pw".to_owned())
+        );
+
+        assert_eq!(
+            extract_credentials(&MetadataMap::new()).unwrap_err().code(),
+            Code::Unauthenticated
+        );
+        let bad_scheme = meta_with(&[("authorization", "Bearer tok")]);
+        assert_eq!(
+            extract_credentials(&bad_scheme).unwrap_err().code(),
+            Code::Unauthenticated
+        );
+    }
+
+    #[test]
+    fn map_submit_request_maps_raw_content_and_validity_period_mins() {
+        let req = SubmitRequest {
+            client_ref: "ref-42".to_owned(),
+            to: "628123456".to_owned(),
+            from: Some("ACME".to_owned()),
+            content: None,
+            raw_content: Some(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            coding: Some(4),
+            priority: Some(2),
+            validity_period_mins: Some(90),
+            ..Default::default()
+        };
+        let mapped = map_submit_request(req, "alice", "secret", None, None).unwrap();
+        assert_eq!(
+            mapped.raw_short_message,
+            Some(Bytes::from_static(&[0xDE, 0xAD, 0xBE, 0xEF]))
+        );
+        assert_eq!(mapped.validity_period.as_deref(), Some("90"));
+        assert_eq!(mapped.coding, Some(4));
+        assert_eq!(mapped.priority, Some(2));
+        assert_eq!(mapped.client_ref.as_deref(), Some("ref-42"));
+        assert_eq!(mapped.source_connector.as_deref(), Some("grpc"));
+    }
+
+    #[test]
+    fn gateway_error_to_status_maps_codes_accurately() {
+        assert_eq!(
+            gateway_error_to_status(GatewayError::Authentication("bad".into())).code(),
+            Code::Unauthenticated
+        );
+        assert_eq!(
+            gateway_error_to_status(GatewayError::Authorization("denied".into())).code(),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            gateway_error_to_status(GatewayError::ThroughputExceeded).code(),
+            Code::ResourceExhausted
+        );
+        assert_eq!(
+            gateway_error_to_status(GatewayError::RouteNotFound).code(),
+            Code::FailedPrecondition
+        );
+        assert_eq!(
+            gateway_error_to_status(GatewayError::Validation("bad".into())).code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            gateway_error_to_status(GatewayError::InterceptorUnavailable("down".into())).code(),
+            Code::Unavailable
+        );
+        assert_eq!(
+            gateway_error_to_status(GatewayError::Internal("boom".into())).code(),
+            Code::Internal
+        );
     }
 }
