@@ -1,0 +1,77 @@
+---
+import Default from '@astrojs/starlight/components/Footer.astro';
+---
+
+<Default {...Astro.props}><slot /></Default>
+
+<div class="smsg-docs-notice">
+  <strong>smsg-rs v0.5.3</strong> · Dual-licensed under
+  <a href="https://github.com/rozakbuhari/smsg-rs/blob/main/LICENSE-MIT">MIT</a> or
+  <a href="https://github.com/rozakbuhari/smsg-rs/blob/main/LICENSE-APACHE">Apache-2.0</a>.
+  Independent clean-room Rust implementation inspired by Jasmin SMS Gateway (Apache-2.0); not
+  affiliated with, sponsored by, or endorsed by Jookies LTD. See
+  <a href="https://github.com/rozakbuhari/smsg-rs/blob/main/NOTICE">NOTICE</a>.
+</div>
+
+<script>
+  const renderMermaidBlocks = async () => {
+    const wraps = Array.from(document.querySelectorAll('.smsg-mermaid-wrap'));
+    if (wraps.length === 0) return;
+
+    const { default: mermaid } = await import('mermaid');
+    const isLight = document.documentElement.dataset.theme === 'light';
+
+    mermaid.initialize({
+      startOnLoad: false,
+      securityLevel: 'strict',
+      theme: isLight ? 'default' : 'dark',
+      themeVariables: isLight
+        ? {
+            primaryColor: '#ffedd5',
+            primaryBorderColor: '#ea580c',
+            primaryTextColor: '#0f172a',
+            lineColor: '#475569',
+            secondaryColor: '#ecfdf5',
+            tertiaryColor: '#f1f5f9',
+          }
+        : {
+            background: '#11161F',
+            primaryColor: '#161D29',
+            primaryBorderColor: '#F97316',
+            primaryTextColor: '#F8FAFC',
+            lineColor: '#64748B',
+            secondaryColor: '#0E2420',
+            tertiaryColor: '#11161F',
+          },
+      fontFamily:
+        "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+    });
+
+    for (let i = 0; i < wraps.length; i += 1) {
+      const wrap = wraps[i];
+      const source = wrap.getAttribute('data-mermaid-source');
+      if (!source) continue;
+      try {
+        const { svg } = await mermaid.render(`smsg-mermaid-${i}-${Date.now()}`, source);
+        wrap.innerHTML = svg;
+      } catch {
+        // Keep raw <pre class="mermaid"> fallback visible if syntax fails
+      }
+    }
+  };
+
+  renderMermaidBlocks();
+
+  const observer = new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      if (m.attributeName === 'data-theme') {
+        renderMermaidBlocks();
+        break;
+      }
+    }
+  });
+  observer.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['data-theme'],
+  });
+</script>

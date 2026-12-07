@@ -1,0 +1,336 @@
+---
+const deployTabs = [
+  {
+    id: 'docker',
+    label: 'Docker',
+    note: 'Multi-arch GHCR image (linux/amd64 + linux/arm64)',
+    code: `docker pull ghcr.io/rozakbuhari/smsg-rs:latest
+
+docker run -d --name smsg \\
+  -p 1401:1401 -p 1402:1402 -p 2775:2775 -p 50051:50051 -p 8991:8991 \\
+  -e SMSG_ADMIN_TOKEN="dev-secret-token" \\
+  ghcr.io/rozakbuhari/smsg-rs:latest
+
+curl -fsS http://127.0.0.1:1401/ping
+# Jasmin/PONG`,
+  },
+  {
+    id: 'binary',
+    label: 'Static Binary',
+    note: 'Static Linux musl (amd64/arm64) or macOS from GitHub Releases',
+    code: `# Download release binary + verify checksum
+curl -LO https://github.com/rozakbuhari/smsg-rs/releases/latest/download/SHA256SUMS.txt
+
+# Or build from source (Rust 1.100+, no protoc/cmake required)
+cargo build --release -p smsg
+./target/release/smsg config check -c config/smsg.example.toml
+
+SMSG_ADMIN_TOKEN="dev-secret-token" \\
+  ./target/release/smsg run -c config/smsg.example.toml`,
+  },
+  {
+    id: 'compose',
+    label: 'Cluster Compose',
+    note: '2× smsg nodes + 3-node NATS JetStream R3 + PostgreSQL 17 + HAProxy + Prometheus',
+    code: `export SMSG_ADMIN_TOKEN="$(openssl rand -hex 32)"
+export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+export NATS_TOKEN="$(openssl rand -hex 24)"
+
+docker compose -f deploy/docker-compose.cluster.yml up -d --build
+
+curl -fsS http://127.0.0.1:1401/ping
+# Jasmin/PONG`,
+  },
+  {
+    id: 'helm',
+    label: 'Helm',
+    note: 'Admin API (:8991) isolated on a ClusterIP-only Service; supports cert-manager SMPP TLS',
+    code: `helm lint deploy/helm/smsg-rs --set secrets.allowInsecureDefaults=true
+
+helm install smsg deploy/helm/smsg-rs \\
+  --namespace smsg --create-namespace \\
+  --set secrets.adminToken="$(openssl rand -hex 32)" \\
+  --set secrets.postgresUrl="postgres://smsg:replace-with-strong-password@postgres:5432/smsg"`,
+  },
+];
+
+const sendTabs = [
+  {
+    id: 'legacy',
+    label: 'Legacy HTTP',
+    note: 'Drop-in Jasmin :1401 /send, /rate, /balance, /ping, /metrics',
+    code: `curl "http://127.0.0.1:1401/send?username=demo&password=change-me&to=628123456789&from=ACME&content=Your+code+is+482910"
+
+# Response:
+# Success "01960f3c-8a42-7c91-a210-4f9e2c1b8d01"`,
+  },
+  {
+    id: 'rest',
+    label: 'REST /v2',
+    note: 'Modern HTTP/2 JSON API on :1402 (alongside Jasmin /secure/*)',
+    code: `curl -u demo:change-me \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "to": "+628123456789",
+    "from": "ACME",
+    "content": "Your code is 482910",
+    "dlr": true
+  }' \\
+  http://127.0.0.1:1402/v2/messages`,
+  },
+  {
+    id: 'grpc',
+    label: 'gRPC v2',
+    note: 'Streaming tonic gRPC on :50051 (Unary, Batch & bidirectional StreamSubmit)',
+    code: `# Drive pipelined bidirectional StreamSubmit with the built-in simulator
+smsg sim grpc \\
+  --target http://127.0.0.1:50051 \\
+  --username demo --password change-me \\
+  --streams 8 --in-flight 64 --duration-secs 10`,
+  },
+  {
+    id: 'smpp',
+    label: 'SMPP',
+    note: 'SMPP v3.4/v5.0 Server (:2775, native rustls TLS :2776) + built-in ESME/SMSC simulators',
+    code: `# 1. Start a mock upstream carrier SMSC with DLR generation
+smsg sim smsc --bind 127.0.0.1:2776 --latency-ms 5 --dlr
+
+# 2. Bind a multi-connection ESME client against smsg (:2775)
+smsg sim esme \\
+  --target 127.0.0.1:2775 \\
+  --system-id demo --password change-me \\
+  --binds 4 --window 256 --duration-secs 10`,
+  },
+];
+---
+
+<section class="noc-section" id="quickstart">
+  <div class="noc-container">
+    <div class="noc-section-header">
+      <span class="noc-kicker">60-Second Quickstart</span>
+      <h2 class="noc-section-title">Boot the gateway. Send your first SMS.</h2>
+      <p class="noc-section-lead">
+        Zero RabbitMQ or Redis required in standalone mode. Switch to active-active NATS JetStream
+        + PostgreSQL when you need multi-node HA.
+      </p>
+    </div>
+
+    <div class="qs-grid">
+      <!-- Block 1: Deploy -->
+      <div class="qs-card noc-card" data-tab-group="deploy">
+        <div class="qs-head">
+          <span class="qs-step noc-mono">Step 1 · Run smsg-rs</span>
+          <div class="qs-tabs" role="tablist" aria-label="Deployment method">
+            {
+              deployTabs.map((t, i) => (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={i === 0 ? 'true' : 'false'}
+                  class:list={['qs-tab', i === 0 && 'is-active']}
+                  data-tab-btn={t.id}
+                >
+                  {t.label}
+                </button>
+              ))
+            }
+          </div>
+        </div>
+        {
+          deployTabs.map((t, i) => (
+            <div class="qs-body" data-tab-panel={t.id} hidden={i !== 0}>
+              <div class="qs-meta">
+                <span class="noc-mono">{t.note}</span>
+                <button type="button" class="noc-copy-btn" data-copy-text={t.code}>
+                  Copy
+                </button>
+              </div>
+              <pre class="noc-code-block"><code>{t.code}</code></pre>
+            </div>
+          ))
+        }
+      </div>
+
+      <!-- Block 2: Send -->
+      <div class="qs-card noc-card" data-tab-group="send">
+        <div class="qs-head">
+          <span class="qs-step noc-mono">Step 2 · Send Your First SMS</span>
+          <div class="qs-tabs" role="tablist" aria-label="Ingress protocol">
+            {
+              sendTabs.map((t, i) => (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={i === 0 ? 'true' : 'false'}
+                  class:list={['qs-tab', i === 0 && 'is-active']}
+                  data-tab-btn={t.id}
+                >
+                  {t.label}
+                </button>
+              ))
+            }
+          </div>
+        </div>
+        {
+          sendTabs.map((t, i) => (
+            <div class="qs-body" data-tab-panel={t.id} hidden={i !== 0}>
+              <div class="qs-meta">
+                <span class="noc-mono">{t.note}</span>
+                <button type="button" class="noc-copy-btn" data-copy-text={t.code}>
+                  Copy
+                </button>
+              </div>
+              <pre class="noc-code-block"><code>{t.code}</code></pre>
+            </div>
+          ))
+        }
+      </div>
+    </div>
+
+    <div class="qs-footer-cta">
+      <a href="/getting-started/quickstart/" class="noc-btn noc-btn-primary">
+        Read Full Quickstart Guide →
+      </a>
+      <a href="/getting-started/migrating-from-jasmin/" class="noc-btn noc-btn-secondary">
+        Migrating from Jasmin? Read the Safe Playbook
+      </a>
+    </div>
+  </div>
+</section>
+
+<style>
+  .qs-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1.25rem;
+  }
+
+  .qs-card {
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .qs-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.85rem 1rem;
+    background: var(--noc-bg-elevated);
+    border-bottom: 1px solid var(--noc-border);
+    flex-wrap: wrap;
+  }
+
+  .qs-step {
+    font-size: 0.78rem;
+    font-weight: 700;
+    color: var(--noc-emerald);
+  }
+
+  .qs-tabs {
+    display: flex;
+    gap: 0.25rem;
+    flex-wrap: wrap;
+  }
+
+  .qs-tab {
+    padding: 0.34rem 0.65rem;
+    border-radius: 0.42rem;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--noc-text-muted);
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  }
+
+  .qs-tab:hover {
+    color: var(--noc-text);
+  }
+
+  .qs-tab.is-active {
+    background: var(--noc-amber-soft);
+    border-color: var(--noc-amber-border);
+    color: var(--noc-amber);
+  }
+
+  .qs-body {
+    padding: 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    flex: 1;
+  }
+
+  .qs-body[hidden] {
+    display: none;
+  }
+
+  .qs-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    font-size: 0.76rem;
+    color: var(--noc-text-dim);
+  }
+
+  .qs-body .noc-code-block {
+    flex: 1;
+  }
+
+  .qs-footer-cta {
+    margin-top: 1.75rem;
+    display: flex;
+    gap: 0.85rem;
+    flex-wrap: wrap;
+  }
+
+  @media (max-width: 900px) {
+    .qs-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>
+
+<script>
+  document.querySelectorAll<HTMLElement>('[data-tab-group]').forEach((group) => {
+    const btns = Array.from(group.querySelectorAll<HTMLButtonElement>('[data-tab-btn]'));
+    const panels = Array.from(group.querySelectorAll<HTMLElement>('[data-tab-panel]'));
+    btns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.tabBtn;
+        btns.forEach((b) => {
+          const active = b.dataset.tabBtn === target;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-selected', String(active));
+        });
+        panels.forEach((p) => {
+          p.hidden = p.dataset.tabPanel !== target;
+        });
+      });
+    });
+  });
+
+  // Shared copy button behavior across the page
+  document.querySelectorAll<HTMLButtonElement>('[data-copy-text]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const text = btn.dataset.copyText;
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        const orig = btn.textContent;
+        btn.dataset.copied = 'true';
+        btn.textContent = 'Copied';
+        setTimeout(() => {
+          btn.dataset.copied = 'false';
+          btn.textContent = orig;
+        }, 1600);
+      } catch {
+        // Ignore clipboard errors in restricted contexts
+      }
+    });
+  });
+</script>

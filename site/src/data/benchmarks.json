@@ -1,0 +1,319 @@
+{
+  "meta": {
+    "version": "v0.5.3",
+    "date": "2026-12-05",
+    "host": "Intel Core i7-14700K (28 logical CPUs), Ubuntu 26.04.1 LTS (Linux 7.0.0-44-generic x86_64), NVMe SSD",
+    "toolchain": "rustc 1.100.1 (Edition 2024), --release (lto = \"thin\", codegen-units = 1, opt-level = 3)",
+    "docker": "Docker 29.10.1 (nats:2.11-alpine -js, postgres:17-alpine)",
+    "durabilityNote": "All standalone benchmarks run with fjall PersistMode::SyncData fsync ON; all cluster benchmarks run with NATS JetStream FileStore persistence ON."
+  },
+  "honestNote": "The 253,884 msg/s gRPC StreamSubmit (and 262,151 msg/s SMPP uncapped peak) numbers measure durable WAL ingest burst outpacing an 8-bind 20 ms SMSC simulator (accumulating a 3.2–4.2M message WAL backlog, ~4.8 GiB RSS, and 0.20% server-side admission rejections). For sustained, zero-backlog ingress + egress parity, use 119,870 msg/s standalone (420 MiB RSS, 0 errors), 121,033 in / 120,954 out on the 2-node NATS R1 cluster (144 MiB RSS/node, 0 backlog), and 53,985 in / 53,957 out on the 3-node NATS R3 Raft cluster (48–123 MiB RSS/node, 0 errors).",
+  "showcase": {
+    "standalone": {
+      "label": "Standalone Durable",
+      "subtitle": "Pinned 8 vCPU · fjall WAL (PersistMode::SyncData fsync ON) + SQLite",
+      "unit": "msg/s",
+      "maxValue": 270000,
+      "bars": [
+        {
+          "name": "SMPP Steady-State Parity",
+          "detail": "Ingest → WAL → 8-bind SMSC · 0 backlog · 420 MiB RSS · p99 3.35 ms",
+          "value": 119870,
+          "display": "119,870 msg/s",
+          "tone": "emerald",
+          "badge": "0-backlog parity"
+        },
+        {
+          "name": "Legacy HTTP /send",
+          "detail": "oha -c 128 · 5.74M requests · p50 0.49 ms · p99 2.64 ms",
+          "value": 191327,
+          "display": "191,327 RPS",
+          "tone": "amber",
+          "badge": "3.8× above gate"
+        },
+        {
+          "name": "gRPC v2 StreamSubmit (WAL Burst)*",
+          "detail": "8 streams × 32 · SyncData ON · p50 0.82 ms · p99 3.57 ms",
+          "value": 253884,
+          "display": "253,884 msg/s",
+          "tone": "amber",
+          "badge": "WAL burst*"
+        },
+        {
+          "name": "SMPP Uncapped Peak Burst*",
+          "detail": "8 binds × 256 window · 7.87M msgs · 0 errors",
+          "value": 262151,
+          "display": "262,151 msg/s",
+          "tone": "slate",
+          "badge": "Peak ceiling*"
+        }
+      ]
+    },
+    "cluster": {
+      "label": "Active-Active Cluster",
+      "subtitle": "2× smsg nodes (4+4 vCPU) · 8 SMSC binds (4+4) · NATS JetStream + PostgreSQL 17",
+      "unit": "msg/s",
+      "maxValue": 250000,
+      "bars": [
+        {
+          "name": "3-Node NATS R3 Raft (1 ms SMSC)",
+          "detail": "stream_replicas = 3 · 100% parity · 0 err · 0 backlog · 48–123 MiB RSS",
+          "value": 53985,
+          "display": "53,985 in / 53,957 out",
+          "tone": "emerald",
+          "badge": "R3 Raft quorum"
+        },
+        {
+          "name": "2-Node Cluster Parity (R1, 0 ms SMSC)",
+          "detail": "100.0% real-time parity · 0 backlog · p99 14.2 ms · 144 MiB RSS/node",
+          "value": 121033,
+          "display": "121,033 in / 120,954 out",
+          "tone": "emerald",
+          "badge": "0-backlog parity"
+        },
+        {
+          "name": "2-Node Egress Drain (R1 → 8-Bind SMSC)",
+          "detail": "145.7k steady / 155.7k peak · ~24% CPU/node (NATS FileStore-bound)",
+          "value": 145691,
+          "display": "145,691 steady (155.7k peak)",
+          "tone": "amber",
+          "badge": "4.8× M3 speedup"
+        },
+        {
+          "name": "2-Node Peak gRPC Ingest (R1)",
+          "detail": "7.08M msgs published to SMSG_MT · p99 10.8 ms · 165 MiB RSS/node",
+          "value": 235937,
+          "display": "235,937 msg/s",
+          "tone": "slate",
+          "badge": "Ingest peak*"
+        }
+      ]
+    },
+    "chaos": {
+      "label": "Chaos & Failover",
+      "subtitle": "Real Docker NATS 2.11 + PostgreSQL 17 multi-node tests · lower is faster",
+      "unit": "ms",
+      "maxValue": 1000,
+      "bars": [
+        {
+          "name": "Cluster Config Broadcast",
+          "detail": "PostgreSQL + NATS smsg.cluster.config.changed → compiled ArcSwap snapshot",
+          "value": 6,
+          "display": "4–6 ms",
+          "tone": "emerald",
+          "badge": "Lock-free swap"
+        },
+        {
+          "name": "Single-Bind Rolling Takeover",
+          "detail": "max_binds = 1 · unbind-before-release · +20 MTs in 97 ms · 0 ESME_RALYBND",
+          "value": 13,
+          "display": "13 ms",
+          "tone": "emerald",
+          "badge": "0 ESME_RALYBND"
+        },
+        {
+          "name": "Cross-Node User Revocation",
+          "detail": "auth_epoch += 1 on node-1 → node-2 rejects via keyed-BLAKE3 cache",
+          "value": 18,
+          "display": "18 ms",
+          "tone": "emerald",
+          "badge": "Instant revoke"
+        },
+        {
+          "name": "8-Bind Leave Rebalance (4+4 → 8+0)",
+          "detail": "Graceful node exit · all 8 slots reclaimed · 0 ESME_RALYBND",
+          "value": 54,
+          "display": "54 ms",
+          "tone": "amber",
+          "badge": "Auto-rebalance"
+        },
+        {
+          "name": "8-Bind Join Rebalance (8+0 → 4+4)",
+          "detail": "Surplus slots unbound before KV lease CAS-delete · never > 8 binds",
+          "value": 936,
+          "display": "936 ms",
+          "tone": "amber",
+          "badge": "Fair split"
+        }
+      ]
+    }
+  },
+  "microBenchmarks": [
+    {
+      "name": "smsg-router · 10,000 routes (E.164 prefix hit)",
+      "target": "< 1.0 µs",
+      "result": "45.7 ns",
+      "verdict": "PASS (21.9× faster)"
+    },
+    {
+      "name": "smsg-router · 10,000 routes (user + tag hit)",
+      "target": "< 1.0 µs",
+      "result": "48.7 ns",
+      "verdict": "PASS (20.5× faster)"
+    },
+    {
+      "name": "smsg-router · 10,000 routes (default fallback)",
+      "target": "< 1.0 µs",
+      "result": "82.7 ns",
+      "verdict": "PASS (12.1× faster)"
+    },
+    {
+      "name": "smsg-store · fjall WAL append (SyncData batch/256)",
+      "target": ">= 150,000 /s",
+      "result": "658,610 env/s",
+      "verdict": "PASS (4.4× above gate)"
+    },
+    {
+      "name": "smsg-store · sharded out-of-order DLR correlation",
+      "target": ">= 200,000 /s",
+      "result": "270,770 corr/s",
+      "verdict": "PASS (1.35× above gate)"
+    }
+  ],
+  "standaloneTable": [
+    {
+      "gate": "Gate 1 — SMPP Steady-State (Ingest → WAL → 8-Bind SMSC)",
+      "profile": "30s · 8 binds × 64 window · SyncData ON",
+      "throughput": "119,870 msg/s",
+      "latency": "p50 0.51 / p95 0.95 / p99 3.35 ms",
+      "rss": "420 MiB",
+      "notes": "0 errors · pending=0 · 1 active WAL segment"
+    },
+    {
+      "gate": "Gate 1B — SMPP Peak Uncapped Ingest Burst*",
+      "profile": "30s · 8 binds × 256 window · --rate 0",
+      "throughput": "262,151 msg/s",
+      "latency": "Informational ceiling",
+      "rss": "Burst backlog",
+      "notes": "7,867,046 msgs · 0 errors"
+    },
+    {
+      "gate": "Gate 2 — Legacy HTTP /send → Durable WAL",
+      "profile": "30s · oha -c 128 · SyncData ON",
+      "throughput": "191,327 RPS",
+      "latency": "p50 0.49 / p95 1.57 / p99 2.64 ms",
+      "rss": "—",
+      "notes": "5,740,592 requests · p99.9 5.79 ms"
+    },
+    {
+      "gate": "Bench A — gRPC v2 StreamSubmit (Steady WAL Burst)*",
+      "profile": "30s · 8 streams × 32 in flight · SyncData ON",
+      "throughput": "253,884 msg/s",
+      "latency": "p50 0.82 / p95 2.15 / p99 3.57 ms",
+      "rss": "4,845 MiB*",
+      "notes": "7.62M accepted · 0.20% overload rejections · 3.2–4.2M WAL backlog"
+    },
+    {
+      "gate": "Bench A — gRPC v2 StreamSubmit (Peak WAL Burst)*",
+      "profile": "30s · 16 streams × 128 in flight · SyncData ON",
+      "throughput": "261,331 msg/s",
+      "latency": "p50 7.72 / p95 11.56 / p99 14.90 ms",
+      "rss": "5,850 MiB*",
+      "notes": "7.84M accepted · 0.25% overload rejections"
+    }
+  ],
+  "clusterR1Table": [
+    {
+      "scenario": "M3 Simultaneous — 0 ms SMSC (15 s)",
+      "ingress": "121,033 msg/s",
+      "activeEgress": "120,954 msg/s (100% parity)",
+      "drain": "0 backlog",
+      "latency": "p50 8.3 / p99 14.2 ms",
+      "rss": "144 / 144 MiB"
+    },
+    {
+      "scenario": "M3 Simultaneous — 20 ms SMSC (20 s)",
+      "ingress": "133,129 msg/s",
+      "activeEgress": "98,795 msg/s (6.1× vs M2)",
+      "drain": "145,691 steady (155.7k peak)",
+      "latency": "p50 6.7 / p99 12.8 ms",
+      "rss": "148 / 165 MiB"
+    },
+    {
+      "scenario": "M3 Simultaneous — 1 ms SMSC (30 s)",
+      "ingress": "150,746 msg/s",
+      "activeEgress": "69,707 msg/s",
+      "drain": "144,887 avg (149.5k peak)",
+      "latency": "p50 6.7 / p99 13.2 ms",
+      "rss": "150 / 147 MiB"
+    },
+    {
+      "scenario": "M2 Peak gRPC Ingest Baseline (30 s)",
+      "ingress": "235,937 msg/s",
+      "activeEgress": "~16,000 msg/s (pre-M3)",
+      "drain": "32,542 msg/s (pre-M3)",
+      "latency": "p50 4.28 / p99 10.77 ms",
+      "rss": "165 / 165 MiB"
+    }
+  ],
+  "clusterR3Table": [
+    {
+      "scenario": "R3 Simultaneous (1 ms SMSC, 20 s)",
+      "ingress": "53,985 msg/s (0 err)",
+      "egress": "53,957 msg/s (1,080,762 delivered)",
+      "parity": "100.0% parity · 0 backlog",
+      "latency": "p50 18.7 / p99 24.1 ms",
+      "rss": "123 / 48 MiB"
+    },
+    {
+      "scenario": "R3 Simultaneous (0 ms SMSC, 15 s)",
+      "ingress": "49,555 msg/s (0 err)",
+      "egress": "49,524 msg/s (744,398 delivered)",
+      "parity": "100.0% parity · 0 backlog",
+      "latency": "p50 20.2 / p99 28.2 ms",
+      "rss": "48 / 46 MiB"
+    },
+    {
+      "scenario": "Live Meta-Leader Kill (docker stop -t 0 nats-r3-3)",
+      "ingress": "1,545,443 / 1,545,507 ok (99.996%)",
+      "egress": "All 8 SMSC leases preserved",
+      "parity": "Zero downtime across 2/3 Raft failover",
+      "latency": "p50 0.75 / p99 2.89 ms (steady)",
+      "rss": "Node CPU < 30%"
+    }
+  ],
+  "chaosTable": [
+    {
+      "scenario": "Config change on node-1 → compiled snapshot on node-2",
+      "measured": "4–6 ms",
+      "guarantee": "Lock-free ArcSwap swap via NATS smsg.cluster.config.changed"
+    },
+    {
+      "scenario": "Disable user (auth_epoch += 1) on node-1 → node-2 rejects",
+      "measured": "18 ms",
+      "guarantee": "Keyed-BLAKE3 AuthCache invalidation + live SMPP unbind"
+    },
+    {
+      "scenario": "Strict single-bind SMSC (max_binds = 1) graceful rolling deploy",
+      "measured": "13 ms takeover (+20 MTs in 97 ms)",
+      "guarantee": "0 ESME_RALYBND via unbind-before-release KV CAS"
+    },
+    {
+      "scenario": "Hard crash (engine dropped, no unbind, lease_ttl_secs = 3)",
+      "measured": "~4.0 s lease takeover / ~4.4 s credit reap",
+      "guarantee": "Proactive self-fence + PostgreSQL FOR UPDATE SKIP LOCKED reaper"
+    },
+    {
+      "scenario": "Cross-node DLR rendezvous (50% out-of-order) + MO return",
+      "measured": "30/30 DELIVRD + 1/1 MO",
+      "guarantee": "NATS KV CAS rendezvous + SMSG_ESME_DELIVER cross-node routing"
+    },
+    {
+      "scenario": "8-bind connector node-2 join & leave rebalance",
+      "measured": "8+0 → 4+4 in 936 ms · 4+4 → 8+0 in 54 ms",
+      "guarantee": "0 ESME_RALYBND · never exceeds max_binds = 8"
+    }
+  ],
+  "fuzzing": {
+    "totalExecs": "12,922,877",
+    "crashes": 0,
+    "coveragePct": "93.39%",
+    "coverageGate": ">= 92%",
+    "coverageLines": "1,045 / 1,119",
+    "targets": [
+      { "target": "decode_pdu", "execs": "7,707,695", "rate": "126,355 exec/s", "rss": "332 MB", "crashes": 0 },
+      { "target": "decode_then_encode_roundtrip", "execs": "4,678,920", "rate": "76,703 exec/s", "rss": "378 MB", "crashes": 0 },
+      { "target": "fuzz_smpp_server_session", "execs": "536,262", "rate": "8,791 exec/s", "rss": "348 MB", "crashes": 0 }
+    ]
+  }
+}
