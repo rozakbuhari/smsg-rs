@@ -1,10 +1,13 @@
 use crate::legacy::{
     apply_mt_json_map, attach_traceparent, extract_traceparent, format_balance_value,
-    format_rate_value, scan_form_into_mt_request, validate_mt_request_completeness,
+    format_rate_value, record_gateway_error, scan_form_into_mt_request,
+    validate_mt_request_completeness,
 };
+use crate::proxy::{TrustedProxies, extract_client_ip_from_extensions};
+use crate::{HttpExtraStats, HttpServerOptions, http_extra_stats, readyz_response};
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -15,27 +18,59 @@ use compact_str::CompactString;
 use serde::Deserialize;
 use smsg_core::TraceContext;
 use smsg_engine::{
-    GatewayEngine, MtSource, MtSubmitRequest, build_ssrf_safe_client, validate_webhook_url,
+    DEFAULT_WEBHOOK_ACK_MAX_BYTES, GatewayEngine, MAX_LOG_BODY_EXCERPT_BYTES, MtSource,
+    MtSubmitRequest, TRACEPARENT_HEADER, WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER,
+    read_bounded_body_truncating, sanitize_log_excerpt, sign_webhook_payload, validate_webhook_url,
 };
-use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 const BATCH_DISPATCH_CONCURRENCY: usize = 64;
 
-/// Builds the Jasmin REST API router (`:1402`).
+#[derive(Clone)]
+struct RestState {
+    engine: Arc<GatewayEngine>,
+    extra_stats: Arc<HttpExtraStats>,
+    trusted_proxies: TrustedProxies,
+    batch_semaphore: Arc<Semaphore>,
+    max_batch_recipients: usize,
+    max_schedule_horizon: Duration,
+}
+
+/// Builds the Jasmin REST API router (`:1402`) with default options.
 pub fn router(engine: Arc<GatewayEngine>) -> Router {
+    router_with_options(engine, &HttpServerOptions::default())
+}
+
+/// Builds the Jasmin REST API router (`:1402`) with explicit [`HttpServerOptions`].
+pub fn router_with_options(engine: Arc<GatewayEngine>, options: &HttpServerOptions) -> Router {
+    let extra_stats = http_extra_stats(&engine);
+    let state = RestState {
+        engine,
+        extra_stats,
+        trusted_proxies: TrustedProxies::new(options.trusted_proxies.clone()),
+        batch_semaphore: Arc::new(Semaphore::new(options.max_concurrent_batches.max(1))),
+        max_batch_recipients: options.max_batch_recipients.max(1),
+        max_schedule_horizon: options.max_schedule_horizon,
+    };
+
     Router::new()
         .route("/ping", get(handle_ping))
+        .route("/readyz", get(handle_readyz))
         .route("/secure/balance", get(handle_secure_balance))
         .route("/secure/rate", get(handle_secure_rate))
         .route("/secure/send", post(handle_secure_send))
         .route("/secure/sendbatch", post(handle_secure_sendbatch))
-        .with_state(engine)
+        .with_state(state)
+}
+
+async fn handle_readyz(State(state): State<RestState>) -> Response {
+    readyz_response(&state.engine).await
 }
 
 fn json_resp(status: StatusCode, value: serde_json::Value) -> Response {
@@ -100,12 +135,6 @@ fn unauthorized_basic() -> Response {
     resp
 }
 
-fn peer_ip_opt(extensions: &Extensions) -> Option<IpAddr> {
-    extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip())
-}
-
 async fn handle_ping(headers: HeaderMap) -> Response {
     if let Err(resp) = check_accept_json(&headers) {
         return resp;
@@ -114,7 +143,7 @@ async fn handle_ping(headers: HeaderMap) -> Response {
 }
 
 async fn handle_secure_balance(
-    State(engine): State<Arc<GatewayEngine>>,
+    State(state): State<RestState>,
     extensions: Extensions,
     headers: HeaderMap,
 ) -> Response {
@@ -125,6 +154,7 @@ async fn handle_secure_balance(
         return unauthorized_basic();
     };
 
+    let engine = &state.engine;
     engine
         .http_stats
         .request_count
@@ -134,23 +164,24 @@ async fn handle_secure_balance(
         .balance_count
         .fetch_add(1, Ordering::Relaxed);
 
-    match engine
-        .get_balance(&username, &password, peer_ip_opt(&extensions))
-        .await
-    {
+    let peer_ip = extract_client_ip_from_extensions(&extensions, &headers, &state.trusted_proxies);
+    match engine.get_balance(&username, &password, peer_ip).await {
         Ok(res) => json_resp(
             StatusCode::OK,
             serde_json::json!({ "data": format_balance_value(&res) }),
         ),
-        Err(err) => json_resp(
-            err.http_status(),
-            serde_json::json!({ "message": err.to_string() }),
-        ),
+        Err(err) => {
+            record_gateway_error(engine, &state.extra_stats, &err);
+            json_resp(
+                err.http_status(),
+                serde_json::json!({ "message": err.to_string() }),
+            )
+        }
     }
 }
 
 async fn handle_secure_rate(
-    State(engine): State<Arc<GatewayEngine>>,
+    State(state): State<RestState>,
     extensions: Extensions,
     headers: HeaderMap,
     uri: Uri,
@@ -162,6 +193,7 @@ async fn handle_secure_rate(
         return unauthorized_basic();
     };
 
+    let engine = &state.engine;
     engine
         .http_stats
         .request_count
@@ -171,12 +203,12 @@ async fn handle_secure_rate(
     let mut req = MtSubmitRequest {
         username: CompactString::new(username),
         password: Some(CompactString::new(password)),
-        peer_ip: peer_ip_opt(&extensions),
+        peer_ip: extract_client_ip_from_extensions(&extensions, &headers, &state.trusted_proxies),
         ..Default::default()
     };
 
     if let Some(q) = uri.query()
-        && let Err(err) = scan_form_into_mt_request(q, &mut req, true, true)
+        && let Err(err) = scan_form_into_mt_request(q, &mut req, true, true, false)
     {
         return json_resp(
             err.http_status(),
@@ -196,15 +228,18 @@ async fn handle_secure_rate(
             StatusCode::OK,
             serde_json::json!({ "data": format_rate_value(&res) }),
         ),
-        Err(err) => json_resp(
-            err.http_status(),
-            serde_json::json!({ "message": err.to_string() }),
-        ),
+        Err(err) => {
+            record_gateway_error(engine, &state.extra_stats, &err);
+            json_resp(
+                err.http_status(),
+                serde_json::json!({ "message": err.to_string() }),
+            )
+        }
     }
 }
 
 async fn handle_secure_send(
-    State(engine): State<Arc<GatewayEngine>>,
+    State(state): State<RestState>,
     extensions: Extensions,
     headers: HeaderMap,
     body: Bytes,
@@ -216,6 +251,7 @@ async fn handle_secure_send(
         return unauthorized_basic();
     };
 
+    let engine = &state.engine;
     engine
         .http_stats
         .request_count
@@ -249,13 +285,13 @@ async fn handle_secure_send(
     let mut req = MtSubmitRequest {
         username: CompactString::new(username),
         password: Some(CompactString::new(password)),
-        peer_ip: peer_ip_opt(&extensions),
+        peer_ip: extract_client_ip_from_extensions(&extensions, &headers, &state.trusted_proxies),
         traceparent: extract_traceparent(&headers),
         source_connector: Some(CompactString::const_new("rest")),
         ..Default::default()
     };
 
-    if let Err(err) = apply_mt_json_map(&mut req, map, false, true) {
+    if let Err(err) = apply_mt_json_map(&mut req, map, false, true, false) {
         engine
             .http_stats
             .send_error_count
@@ -302,6 +338,7 @@ async fn handle_secure_send(
                 .http_stats
                 .send_error_count
                 .fetch_add(1, Ordering::Relaxed);
+            record_gateway_error(engine, &state.extra_stats, &err);
             json_resp(
                 err.http_status(),
                 serde_json::json!({ "message": err.to_string() }),
@@ -327,7 +364,7 @@ struct SendBatchPayload {
 }
 
 async fn handle_secure_sendbatch(
-    State(engine): State<Arc<GatewayEngine>>,
+    State(state): State<RestState>,
     extensions: Extensions,
     headers: HeaderMap,
     body: Bytes,
@@ -339,15 +376,20 @@ async fn handle_secure_sendbatch(
         return unauthorized_basic();
     };
 
+    let engine = &state.engine;
     engine
         .http_stats
         .request_count
         .fetch_add(1, Ordering::Relaxed);
 
-    let peer_ip = peer_ip_opt(&extensions);
+    let peer_ip = extract_client_ip_from_extensions(&extensions, &headers, &state.trusted_proxies);
 
-    // Pre-validate credentials before accepting the batch.
-    if let Err(err) = engine.get_balance(&username, &password, peer_ip).await {
+    // Pre-authenticate and enforce `http_bulk` authorization before accepting the batch.
+    if let Err(err) = engine
+        .authorize_http_bulk(&username, &password, peer_ip)
+        .await
+    {
+        record_gateway_error(engine, &state.extra_stats, &err);
         return json_resp(
             err.http_status(),
             serde_json::json!({ "message": err.to_string() }),
@@ -371,8 +413,19 @@ async fn handle_secure_sendbatch(
         );
     }
 
-    // Parse optional schedule_at (ISO-8601 RFC3339 or relative seconds).
-    let delay = parse_schedule_at(payload.batch_config.schedule_at.as_deref());
+    // Parse & strictly validate optional schedule_at (non-negative relative seconds or RFC3339).
+    let delay = match parse_schedule_at(
+        payload.batch_config.schedule_at.as_deref(),
+        state.max_schedule_horizon,
+    ) {
+        Ok(d) => d,
+        Err(msg) => {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "message": msg }),
+            );
+        }
+    };
 
     // Resolve W3C trace context for the batch so every message inherits the same trace_id.
     let batch_traceparent =
@@ -387,19 +440,31 @@ async fn handle_secure_sendbatch(
         source_connector: Some(CompactString::const_new("rest")),
         ..Default::default()
     };
-    if let Err(err) = apply_mt_json_map(&mut base_req, &payload.globals, false, true) {
+    if let Err(err) = apply_mt_json_map(&mut base_req, &payload.globals, false, true, false) {
         return json_resp(
             err.http_status(),
             serde_json::json!({ "message": err.to_string() }),
         );
     }
 
-    let mut expanded: Vec<MtSubmitRequest> = Vec::with_capacity(payload.messages.len());
+    let max_recipients = state.max_batch_recipients;
+    let mut expanded: Vec<MtSubmitRequest> =
+        Vec::with_capacity(payload.messages.len().min(max_recipients));
     for mut msg_map in payload.messages {
         let to_val = msg_map.remove("to");
         let recipients: Vec<String> = match to_val {
             Some(serde_json::Value::String(s)) => vec![s],
             Some(serde_json::Value::Array(arr)) => {
+                if expanded.len().saturating_add(arr.len()) > max_recipients {
+                    return json_resp(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({
+                            "message": format!(
+                                "batch recipient count exceeds maximum allowed ({max_recipients})"
+                            )
+                        }),
+                    );
+                }
                 let mut list = Vec::with_capacity(arr.len());
                 for item in arr {
                     if let Some(s) = item.as_str() {
@@ -421,8 +486,19 @@ async fn handle_secure_sendbatch(
             }
         };
 
+        if expanded.len().saturating_add(recipients.len()) > max_recipients {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "message": format!(
+                        "batch recipient count exceeds maximum allowed ({max_recipients})"
+                    )
+                }),
+            );
+        }
+
         let mut msg_req = base_req.clone();
-        if let Err(err) = apply_mt_json_map(&mut msg_req, &msg_map, false, true) {
+        if let Err(err) = apply_mt_json_map(&mut msg_req, &msg_map, false, true, false) {
             return json_resp(
                 err.http_status(),
                 serde_json::json!({ "message": err.to_string() }),
@@ -436,6 +512,21 @@ async fn handle_secure_sendbatch(
         }
     }
 
+    if expanded.is_empty() {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "message": "batch must contain at least one recipient" }),
+        );
+    }
+
+    // Bound total concurrent background batch tasks across the server.
+    let Ok(batch_permit) = state.batch_semaphore.clone().try_acquire_owned() else {
+        return json_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            serde_json::json!({ "message": "Too many concurrent background batches in progress" }),
+        );
+    };
+
     let message_count = expanded.len();
     let batch_id = Uuid::now_v7();
     let batch_id_str = batch_id.to_string();
@@ -444,31 +535,33 @@ async fn handle_secure_sendbatch(
     let errback_url = payload.batch_config.errback_url.filter(|u| !u.is_empty());
 
     // Spawn native async batch dispatch directly into `engine.submit_mt`.
-    let engine_bg = engine.clone();
+    let engine_bg = state.engine.clone();
+    let extra_bg = state.extra_stats.clone();
     let batch_id_bg = batch_id_str.clone();
+    let traceparent_bg = batch_traceparent.clone();
     tokio::spawn(async move {
+        let _batch_permit = batch_permit;
         if let Some(wait) = delay {
             tokio::time::sleep(wait).await;
         }
 
-        let http_client = build_ssrf_safe_client(
-            engine_bg.config.allow_private_webhooks,
-            &engine_bg.config.allowed_webhook_cidrs,
-            Duration::from_secs(engine_bg.config.dlr_http_timeout_secs),
-        );
+        let http_client = engine_bg.webhook_http_client().clone();
         let sem = Arc::new(Semaphore::new(BATCH_DISPATCH_CONCURRENCY));
+        let mut join_set = JoinSet::new();
 
         for req in expanded {
             let Ok(permit) = sem.clone().acquire_owned().await else {
                 break;
             };
             let eng = engine_bg.clone();
+            let extra = extra_bg.clone();
             let cb = callback_url.clone();
             let eb = errback_url.clone();
             let bid = batch_id_bg.clone();
+            let tp = traceparent_bg.clone();
             let client = http_client.clone();
 
-            tokio::spawn(async move {
+            join_set.spawn(async move {
                 let _permit = permit;
                 let to = req.destination_addr.to_string();
                 eng.http_stats.send_count.fetch_add(1, Ordering::Relaxed);
@@ -483,23 +576,45 @@ async fn handle_secure_sendbatch(
                                 .map(|s| s.into_string())
                                 .unwrap_or_else(|| res.msg_id.to_string());
                             let status_text = format!("Success \"{id_str}\"");
-                            fire_batch_callback(&eng, &client, &url, &bid, &to, "1", &status_text)
-                                .await;
+                            fire_batch_callback(
+                                &eng,
+                                &client,
+                                &url,
+                                &bid,
+                                &to,
+                                "1",
+                                &status_text,
+                                Some(&tp),
+                            )
+                            .await;
                         }
                     }
                     Err(err) => {
                         eng.http_stats
                             .send_error_count
                             .fetch_add(1, Ordering::Relaxed);
+                        record_gateway_error(&eng, &extra, &err);
                         if let Some(url) = eb {
                             let status_text = err.legacy_http_body();
-                            fire_batch_callback(&eng, &client, &url, &bid, &to, "0", &status_text)
-                                .await;
+                            fire_batch_callback(
+                                &eng,
+                                &client,
+                                &url,
+                                &bid,
+                                &to,
+                                "0",
+                                &status_text,
+                                Some(&tp),
+                            )
+                            .await;
                         }
                     }
                 }
             });
         }
+
+        // Wait for all items in this batch to finish before releasing `_batch_permit`.
+        while join_set.join_next().await.is_some() {}
     });
 
     let mut resp = json_resp(
@@ -515,25 +630,50 @@ async fn handle_secure_sendbatch(
     resp
 }
 
-fn parse_schedule_at(raw: Option<&str>) -> Option<Duration> {
-    let s = raw?.trim();
-    if s.is_empty() {
-        return None;
-    }
+pub(crate) fn parse_schedule_at(
+    raw: Option<&str>,
+    max_horizon: Duration,
+) -> Result<Option<Duration>, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
     if let Ok(secs) = s.parse::<u64>() {
-        return (secs > 0).then(|| Duration::from_secs(secs));
+        if secs == 0 {
+            return Ok(None);
+        }
+        let dur = Duration::from_secs(secs);
+        if dur > max_horizon {
+            return Err(format!(
+                "schedule_at delay ({secs}s) exceeds maximum allowed horizon ({}s)",
+                max_horizon.as_secs()
+            ));
+        }
+        return Ok(Some(dur));
     }
     if let Ok(dt) = s.parse::<DateTime<Utc>>() {
         let diff = dt.signed_duration_since(Utc::now());
-        if let Ok(std_dur) = diff.to_std()
-            && !std_dur.is_zero()
-        {
-            return Some(std_dur);
+        if let Ok(std_dur) = diff.to_std() {
+            if std_dur.is_zero() {
+                return Ok(None);
+            }
+            if std_dur > max_horizon {
+                return Err(format!(
+                    "schedule_at timestamp '{}' exceeds maximum allowed horizon ({}s)",
+                    s,
+                    max_horizon.as_secs()
+                ));
+            }
+            return Ok(Some(std_dur));
         }
+        // Valid RFC3339 timestamp in the past -> dispatch immediately.
+        return Ok(None);
     }
-    None
+    Err(format!(
+        "Invalid schedule_at '{s}': expected non-negative integer seconds or RFC3339 timestamp"
+    ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fire_batch_callback(
     engine: &GatewayEngine,
     client: &reqwest::Client,
@@ -542,6 +682,7 @@ async fn fire_batch_callback(
     to: &str,
     status: &str,
     status_text: &str,
+    traceparent: Option<&str>,
 ) {
     let mut url = match validate_webhook_url(
         raw_url,
@@ -563,13 +704,58 @@ async fn fire_batch_callback(
         .append_pair("status", status)
         .append_pair("statusText", status_text);
 
-    match client.get(url).send().await {
+    let query_bytes = url.query().unwrap_or("").as_bytes().to_vec();
+    let timeout = Duration::from_secs(engine.config.dlr_http_timeout_secs.max(1));
+    let mut req = client.get(url).timeout(timeout);
+
+    if let Some(secret) = engine
+        .config
+        .webhook_signing_secret
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        let ts = Utc::now().timestamp();
+        let sig = sign_webhook_payload(secret, ts, &query_bytes);
+        req = req
+            .header(WEBHOOK_TIMESTAMP_HEADER, ts.to_string())
+            .header(WEBHOOK_SIGNATURE_HEADER, sig);
+    }
+    if let Some(tp) = traceparent.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header(TRACEPARENT_HEADER, tp);
+    }
+
+    match req.send().await {
         Ok(resp) => {
-            debug!(
-                batch_id,
-                status = resp.status().as_u16(),
-                "batch callback delivered"
-            );
+            let status_code = resp.status();
+            match read_bounded_body_truncating(resp, DEFAULT_WEBHOOK_ACK_MAX_BYTES).await {
+                Ok((body_bytes, truncated)) => {
+                    if status_code.is_success() {
+                        debug!(
+                            batch_id,
+                            status = status_code.as_u16(),
+                            truncated,
+                            "batch callback delivered"
+                        );
+                    } else {
+                        let excerpt = sanitize_log_excerpt(&body_bytes, MAX_LOG_BODY_EXCERPT_BYTES);
+                        warn!(
+                            batch_id,
+                            status = status_code.as_u16(),
+                            truncated,
+                            body = %excerpt,
+                            "batch callback returned non-2xx status"
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        batch_id,
+                        status = status_code.as_u16(),
+                        error = %err,
+                        "failed to read batch callback response body"
+                    );
+                }
+            }
         }
         Err(err) => {
             warn!(batch_id, error = %err, "batch callback delivery failed");

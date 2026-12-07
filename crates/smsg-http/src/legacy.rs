@@ -1,6 +1,8 @@
+use crate::proxy::{TrustedProxies, extract_client_ip_from_extensions};
+use crate::{HttpExtraStats, HttpServerOptions, http_extra_stats, readyz_response};
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::header::HeaderName;
 use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
@@ -8,25 +10,61 @@ use axum::routing::get;
 use compact_str::CompactString;
 use smsg_core::{CustomTlv, GatewayError, HttpMethod, TRACEPARENT_HEADER, TlvValueType};
 use smsg_engine::{BalanceResult, GatewayEngine, MtSource, MtSubmitRequest, RateCheckResult};
-use smsg_store::{MessageLog, PartitionKey};
 use std::borrow::Cow;
 use std::fmt::Write as _;
-use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 pub const RELEASE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Builds the Jasmin Legacy HTTP API router (`:1401`).
+#[derive(Clone)]
+struct LegacyState {
+    engine: Arc<GatewayEngine>,
+    extra_stats: Arc<HttpExtraStats>,
+    trusted_proxies: TrustedProxies,
+}
+
+/// Builds the Jasmin Legacy HTTP API router (`:1401`) with default options.
 pub fn router(engine: Arc<GatewayEngine>) -> Router {
-    Router::new()
+    router_with_options(engine, &HttpServerOptions::default())
+}
+
+/// Builds the Jasmin Legacy HTTP API router (`:1401`) with explicit [`HttpServerOptions`].
+pub fn router_with_options(engine: Arc<GatewayEngine>, options: &HttpServerOptions) -> Router {
+    let extra_stats = http_extra_stats(&engine);
+    let state = LegacyState {
+        engine,
+        extra_stats,
+        trusted_proxies: TrustedProxies::new(options.trusted_proxies.clone()),
+    };
+
+    let mut app = Router::new()
         .route("/", get(handle_root))
         .route("/ping", get(handle_ping))
-        .route("/metrics", get(handle_metrics))
+        .route("/readyz", get(handle_readyz))
         .route("/balance", get(handle_balance))
         .route("/rate", get(handle_rate))
-        .route("/send", get(handle_send_get).post(handle_send_post))
-        .with_state(engine)
+        .route("/send", get(handle_send_get).post(handle_send_post));
+
+    if options.expose_metrics {
+        app = app.route("/metrics", get(handle_metrics));
+    }
+
+    app.with_state(state)
+}
+
+/// Builds a standalone Prometheus metrics + `/readyz` router for internal/admin binding.
+pub fn metrics_router(engine: Arc<GatewayEngine>) -> Router {
+    let extra_stats = http_extra_stats(&engine);
+    let state = LegacyState {
+        engine,
+        extra_stats,
+        trusted_proxies: TrustedProxies::default(),
+    };
+    Router::new()
+        .route("/metrics", get(handle_metrics))
+        .route("/readyz", get(handle_readyz))
+        .with_state(state)
 }
 
 async fn handle_root() -> &'static str {
@@ -35,6 +73,10 @@ async fn handle_root() -> &'static str {
 
 async fn handle_ping() -> &'static str {
     "Jasmin/PONG"
+}
+
+async fn handle_readyz(State(state): State<LegacyState>) -> Response {
+    readyz_response(&state.engine).await
 }
 
 fn text_response(status: StatusCode, body: String) -> Response {
@@ -82,7 +124,11 @@ pub(crate) fn format_rate_value(res: &RateCheckResult) -> serde_json::Value {
     })
 }
 
-fn record_gateway_error(engine: &GatewayEngine, err: &GatewayError) {
+pub(crate) fn record_gateway_error(
+    engine: &GatewayEngine,
+    extra_stats: &HttpExtraStats,
+    err: &GatewayError,
+) {
     match err {
         GatewayError::Authentication(_) | GatewayError::BindDenied(_) => {
             engine
@@ -100,6 +146,18 @@ fn record_gateway_error(engine: &GatewayEngine, err: &GatewayError) {
             engine
                 .http_stats
                 .route_error_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        GatewayError::Charging(_) => {
+            extra_stats
+                .charging_error_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        GatewayError::InterceptorUnavailable(_)
+        | GatewayError::InterceptorRejected { .. }
+        | GatewayError::InterceptorFailed(_) => {
+            extra_stats
+                .interceptor_error_count
                 .fetch_add(1, Ordering::Relaxed);
         }
         GatewayError::Internal(_) => {
@@ -362,12 +420,15 @@ fn push_tags(req: &mut MtSubmitRequest, raw: &str) {
 /// Applies a single key/value pair into `MtSubmitRequest`.
 /// When `rate_mode` is `true`, only `/rate`-supported keys are accepted.
 /// When `normalize_underscores` is `true`, `_` is normalized to `-` (preserving `custom_tlvs`).
+/// When `allow_credentials` is `false` (REST `/secure/*` and `/v2/*`), `username` and
+/// `password` keys are rejected so `Authorization` header credentials can never be overridden.
 pub(crate) fn apply_mt_param(
     req: &mut MtSubmitRequest,
     raw_key: &str,
     val: &str,
     rate_mode: bool,
     normalize_underscores: bool,
+    allow_credentials: bool,
 ) -> Result<(), GatewayError> {
     let key: Cow<'_, str> =
         if normalize_underscores && raw_key != "custom_tlvs" && raw_key.contains('_') {
@@ -377,8 +438,24 @@ pub(crate) fn apply_mt_param(
         };
 
     match key.as_ref() {
-        "username" => req.username = CompactString::new(val),
-        "password" => req.password = Some(CompactString::new(val)),
+        "username" => {
+            if !allow_credentials {
+                return Err(GatewayError::Validation(
+                    "Parameter 'username' is not allowed here; authenticate via Authorization header"
+                        .into(),
+                ));
+            }
+            req.username = CompactString::new(val);
+        }
+        "password" => {
+            if !allow_credentials {
+                return Err(GatewayError::Validation(
+                    "Parameter 'password' is not allowed here; authenticate via Authorization header"
+                        .into(),
+                ));
+            }
+            req.password = Some(CompactString::new(val));
+        }
         "to" => req.destination_addr = CompactString::new(val),
         "from" => {
             if !val.is_empty() {
@@ -459,6 +536,7 @@ pub(crate) fn apply_mt_json_map(
     map: &serde_json::Map<String, serde_json::Value>,
     rate_mode: bool,
     normalize_underscores: bool,
+    allow_credentials: bool,
 ) -> Result<(), GatewayError> {
     for (raw_key, v) in map {
         let key: Cow<'_, str> =
@@ -467,6 +545,12 @@ pub(crate) fn apply_mt_json_map(
             } else {
                 Cow::Borrowed(raw_key)
             };
+
+        if !allow_credentials && (key == "username" || key == "password") {
+            return Err(GatewayError::Validation(format!(
+                "Parameter '{key}' is not allowed in request body; authenticate via Authorization header"
+            )));
+        }
 
         if key == "custom_tlvs" && !rate_mode {
             for tlv in parse_custom_tlvs_value(v)? {
@@ -503,7 +587,14 @@ pub(crate) fn apply_mt_json_map(
                 )));
             }
         };
-        apply_mt_param(req, key.as_ref(), str_val.as_ref(), rate_mode, false)?;
+        apply_mt_param(
+            req,
+            key.as_ref(),
+            str_val.as_ref(),
+            rate_mode,
+            false,
+            allow_credentials,
+        )?;
     }
     Ok(())
 }
@@ -514,6 +605,7 @@ pub(crate) fn scan_form_into_mt_request(
     req: &mut MtSubmitRequest,
     rate_mode: bool,
     normalize_underscores: bool,
+    allow_credentials: bool,
 ) -> Result<(), GatewayError> {
     if raw.is_empty() {
         return Ok(());
@@ -534,6 +626,7 @@ pub(crate) fn scan_form_into_mt_request(
             v.as_ref(),
             rate_mode,
             normalize_underscores,
+            allow_credentials,
         )?;
     }
     Ok(())
@@ -568,12 +661,6 @@ pub(crate) fn validate_mt_request_completeness(
     Ok(())
 }
 
-fn peer_ip_opt(extensions: &Extensions) -> Option<IpAddr> {
-    extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip())
-}
-
 /// Extracts an optional incoming W3C `traceparent` HTTP header value.
 pub(crate) fn extract_traceparent(headers: &HeaderMap) -> Option<String> {
     headers
@@ -596,10 +683,12 @@ pub(crate) fn attach_traceparent(resp: &mut Response, traceparent: Option<&str>)
 
 /// `GET /balance` (GET-only).
 async fn handle_balance(
-    State(engine): State<Arc<GatewayEngine>>,
+    State(state): State<LegacyState>,
     extensions: Extensions,
+    headers: HeaderMap,
     uri: Uri,
 ) -> Response {
+    let engine = &state.engine;
     engine
         .http_stats
         .request_count
@@ -646,13 +735,14 @@ async fn handle_balance(
         );
     };
 
+    let peer_ip = extract_client_ip_from_extensions(&extensions, &headers, &state.trusted_proxies);
     match engine
-        .get_balance(user.as_ref(), pass.as_ref(), peer_ip_opt(&extensions))
+        .get_balance(user.as_ref(), pass.as_ref(), peer_ip)
         .await
     {
         Ok(res) => json_response(StatusCode::OK, format_balance_value(&res).to_string()),
         Err(err) => {
-            record_gateway_error(&engine, &err);
+            record_gateway_error(engine, &state.extra_stats, &err);
             json_error_string(err.http_status(), &err.to_string())
         }
     }
@@ -660,10 +750,12 @@ async fn handle_balance(
 
 /// `GET /rate` (GET-only).
 async fn handle_rate(
-    State(engine): State<Arc<GatewayEngine>>,
+    State(state): State<LegacyState>,
     extensions: Extensions,
+    headers: HeaderMap,
     uri: Uri,
 ) -> Response {
+    let engine = &state.engine;
     engine
         .http_stats
         .request_count
@@ -671,12 +763,12 @@ async fn handle_rate(
     engine.http_stats.rate_count.fetch_add(1, Ordering::Relaxed);
 
     let mut req = MtSubmitRequest {
-        peer_ip: peer_ip_opt(&extensions),
+        peer_ip: extract_client_ip_from_extensions(&extensions, &headers, &state.trusted_proxies),
         ..Default::default()
     };
 
     if let Some(q) = uri.query()
-        && let Err(err) = scan_form_into_mt_request(q, &mut req, true, false)
+        && let Err(err) = scan_form_into_mt_request(q, &mut req, true, false, true)
     {
         return json_error_string(err.http_status(), &err.to_string());
     }
@@ -688,7 +780,7 @@ async fn handle_rate(
     match engine.check_rate(req).await {
         Ok(res) => json_response(StatusCode::OK, format_rate_value(&res).to_string()),
         Err(err) => {
-            record_gateway_error(&engine, &err);
+            record_gateway_error(engine, &state.extra_stats, &err);
             json_error_string(err.http_status(), &err.to_string())
         }
     }
@@ -696,11 +788,12 @@ async fn handle_rate(
 
 /// High-RPS hot path: `GET /send` scans `uri.query()` directly with zero intermediate JSON map.
 async fn handle_send_get(
-    State(engine): State<Arc<GatewayEngine>>,
+    State(state): State<LegacyState>,
     extensions: Extensions,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
+    let engine = &state.engine;
     engine
         .http_stats
         .request_count
@@ -708,14 +801,14 @@ async fn handle_send_get(
     engine.http_stats.send_count.fetch_add(1, Ordering::Relaxed);
 
     let mut req = MtSubmitRequest {
-        peer_ip: peer_ip_opt(&extensions),
+        peer_ip: extract_client_ip_from_extensions(&extensions, &headers, &state.trusted_proxies),
         traceparent: extract_traceparent(&headers),
         source_connector: Some(CompactString::const_new("http")),
         ..Default::default()
     };
 
     if let Some(q) = uri.query()
-        && let Err(err) = scan_form_into_mt_request(q, &mut req, false, false)
+        && let Err(err) = scan_form_into_mt_request(q, &mut req, false, false, true)
     {
         engine
             .http_stats
@@ -724,17 +817,18 @@ async fn handle_send_get(
         return text_response(err.http_status(), err.legacy_http_body());
     }
 
-    finish_legacy_send(&engine, req).await
+    finish_legacy_send(&state, req).await
 }
 
 /// `POST /send` supporting query params, `application/x-www-form-urlencoded`, or `application/json`.
 async fn handle_send_post(
-    State(engine): State<Arc<GatewayEngine>>,
+    State(state): State<LegacyState>,
     extensions: Extensions,
     headers: HeaderMap,
     uri: Uri,
     body: Bytes,
 ) -> Response {
+    let engine = &state.engine;
     engine
         .http_stats
         .request_count
@@ -742,14 +836,14 @@ async fn handle_send_post(
     engine.http_stats.send_count.fetch_add(1, Ordering::Relaxed);
 
     let mut req = MtSubmitRequest {
-        peer_ip: peer_ip_opt(&extensions),
+        peer_ip: extract_client_ip_from_extensions(&extensions, &headers, &state.trusted_proxies),
         traceparent: extract_traceparent(&headers),
         source_connector: Some(CompactString::const_new("http")),
         ..Default::default()
     };
 
     if let Some(q) = uri.query()
-        && let Err(err) = scan_form_into_mt_request(q, &mut req, false, false)
+        && let Err(err) = scan_form_into_mt_request(q, &mut req, false, false, true)
     {
         engine
             .http_stats
@@ -784,7 +878,7 @@ async fn handle_send_post(
                 let err = GatewayError::Validation("JSON body must be an object".into());
                 return text_response(err.http_status(), err.legacy_http_body());
             };
-            if let Err(err) = apply_mt_json_map(&mut req, map, false, false) {
+            if let Err(err) = apply_mt_json_map(&mut req, map, false, false, true) {
                 engine
                     .http_stats
                     .send_error_count
@@ -793,7 +887,7 @@ async fn handle_send_post(
             }
         } else {
             let form_str = String::from_utf8_lossy(&body);
-            if let Err(err) = scan_form_into_mt_request(&form_str, &mut req, false, false) {
+            if let Err(err) = scan_form_into_mt_request(&form_str, &mut req, false, false, true) {
                 engine
                     .http_stats
                     .send_error_count
@@ -803,10 +897,11 @@ async fn handle_send_post(
         }
     }
 
-    finish_legacy_send(&engine, req).await
+    finish_legacy_send(&state, req).await
 }
 
-async fn finish_legacy_send(engine: &GatewayEngine, req: MtSubmitRequest) -> Response {
+async fn finish_legacy_send(state: &LegacyState, req: MtSubmitRequest) -> Response {
+    let engine = &state.engine;
     if let Err(err) = validate_mt_request_completeness(&req, true) {
         engine
             .http_stats
@@ -834,7 +929,7 @@ async fn finish_legacy_send(engine: &GatewayEngine, req: MtSubmitRequest) -> Res
                 .http_stats
                 .send_error_count
                 .fetch_add(1, Ordering::Relaxed);
-            record_gateway_error(engine, &err);
+            record_gateway_error(engine, &state.extra_stats, &err);
             text_response(err.http_status(), err.legacy_http_body())
         }
     }
@@ -842,7 +937,8 @@ async fn finish_legacy_send(engine: &GatewayEngine, req: MtSubmitRequest) -> Res
 
 /// `GET /metrics` — Renders all 40 Jasmin Prometheus counters (`httpapi_*`, `smppc_*`, `smppsapi_*`)
 /// plus `smsg_*` operational gauges/counters.
-async fn handle_metrics(State(engine): State<Arc<GatewayEngine>>) -> Response {
+async fn handle_metrics(State(state): State<LegacyState>) -> Response {
+    let engine = &state.engine;
     let mut out = String::with_capacity(8192);
 
     // ── 10 Jasmin httpapi_* counters ─────────────────────────────────────────
@@ -867,8 +963,22 @@ async fn handle_metrics(State(engine): State<Arc<GatewayEngine>>) -> Response {
         "httpapi_server_error_count",
         hs.server_error_count.load(Ordering::Relaxed),
     );
-    write_counter(&mut out, "httpapi_charging_error_count", 0);
-    write_counter(&mut out, "httpapi_interceptor_error_count", 0);
+    write_counter(
+        &mut out,
+        "httpapi_charging_error_count",
+        state
+            .extra_stats
+            .charging_error_count
+            .load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "httpapi_interceptor_error_count",
+        state
+            .extra_stats
+            .interceptor_error_count
+            .load(Ordering::Relaxed),
+    );
     write_counter(
         &mut out,
         "httpapi_route_error_count",
@@ -989,15 +1099,8 @@ async fn handle_metrics(State(engine): State<Arc<GatewayEngine>>) -> Response {
     }
 
     let mut per_cid = Vec::with_capacity(cids.len());
-    let mut total_pending: usize = 0;
 
     for cid in &cids {
-        for prio in 0..=3u8 {
-            total_pending += engine
-                .message_log
-                .pending_count(&PartitionKey::new(cid.clone(), prio));
-        }
-
         let stats_list = engine.connectors.connector_stats(cid);
         let mut created_at = 0u64;
         let mut last_activity = 0u64;
@@ -1006,6 +1109,7 @@ async fn handle_metrics(State(engine): State<Arc<GatewayEngine>>) -> Response {
         let mut submit_req = 0u64;
         let mut submit_ok = 0u64;
         let mut deliver = 0u64;
+        let mut data_sm_req = 0u64;
         let mut data_sm = 0u64;
         let mut elink = 0u64;
         let mut throttled = 0u64;
@@ -1020,10 +1124,17 @@ async fn handle_metrics(State(engine): State<Arc<GatewayEngine>>) -> Response {
             submit_req += st.submit_sm_request_count.load(Ordering::Relaxed);
             submit_ok += st.submit_sm_count.load(Ordering::Relaxed);
             deliver += st.deliver_sm_count.load(Ordering::Relaxed);
+            data_sm_req += st.data_sm_request_count.load(Ordering::Relaxed);
             data_sm += st.data_sm_count.load(Ordering::Relaxed);
             elink += st.elink_count.load(Ordering::Relaxed);
             throttled += st.throttled_error_count.load(Ordering::Relaxed);
         }
+
+        // Reflect actual outbound SMPP PDU sequence progression (bind + submit_sm + data_sm + enquire_link).
+        let last_seq_num = bound
+            .saturating_add(submit_req)
+            .saturating_add(data_sm_req)
+            .saturating_add(elink);
 
         per_cid.push(AggSmppc {
             cid: cid.to_string(),
@@ -1033,7 +1144,7 @@ async fn handle_metrics(State(engine): State<Arc<GatewayEngine>>) -> Response {
                 last_activity,
                 last_activity,
                 last_activity,
-                0,
+                last_seq_num,
                 bound,
                 bound,
                 disconnected,
@@ -1043,6 +1154,8 @@ async fn handle_metrics(State(engine): State<Arc<GatewayEngine>>) -> Response {
                 data_sm,
                 elink,
                 throttled,
+                // Per-connector MO interceptor errors require an upstream SmppClientStats field;
+                // SMPP server MT interceptor errors are exported via `smsg_smpps_interceptor_error_count`.
                 0,
             ],
         });
@@ -1066,7 +1179,16 @@ async fn handle_metrics(State(engine): State<Arc<GatewayEngine>>) -> Response {
         "smsg_http_send_error_count",
         hs.send_error_count.load(Ordering::Relaxed),
     );
-    write_gauge(&mut out, "smsg_wal_pending_messages", total_pending as u64);
+    write_counter(
+        &mut out,
+        "smsg_smpps_interceptor_error_count",
+        ss.interceptor_error_count.load(Ordering::Relaxed),
+    );
+    write_gauge(
+        &mut out,
+        "smsg_wal_pending_messages",
+        engine.message_log.total_pending_backlog(),
+    );
     write_gauge(
         &mut out,
         "smsg_wal_active_segments",

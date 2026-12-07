@@ -10,35 +10,190 @@
 
 pub mod admin;
 pub mod legacy;
+pub mod proxy;
 pub mod rest;
+pub mod tls;
 pub mod ui;
 pub mod v2;
 
+pub use proxy::{TrustedProxies, extract_client_ip};
+pub use tls::{
+    HttpTlsConfig, TlsListener, load_tls_server_config, serve_http, serve_http_with_tls,
+};
+
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use ipnet::IpNet;
 use smsg_engine::GatewayEngine;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 use tokio::net::TcpListener;
+use tower_http::timeout::{RequestBodyTimeoutLayer, TimeoutLayer};
 
-/// Builds the Jasmin Legacy HTTP API router (`:1401`).
+/// Default per-request HTTP timeout (30 seconds).
+pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default HTTP request body size cap (2 MiB).
+pub const DEFAULT_HTTP_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Default maximum expanded recipient count per `/secure/sendbatch` request.
+pub const DEFAULT_MAX_BATCH_RECIPIENTS: usize = 10_000;
+/// Default maximum item count per `/v2/messages:batch` request.
+pub const DEFAULT_MAX_V2_BATCH_ITEMS: usize = 10_000;
+/// Default maximum concurrent background `/secure/sendbatch` jobs.
+pub const DEFAULT_MAX_CONCURRENT_BATCHES: usize = 64;
+/// Default maximum `schedule_at` delay horizon for `/secure/sendbatch` (7 days).
+pub const DEFAULT_MAX_SCHEDULE_HORIZON: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Default per-IP failed Admin auth attempts per minute before returning `429 Too Many Requests`.
+pub const DEFAULT_ADMIN_AUTH_MAX_FAILURES_PER_MIN: u32 = 10;
+
+/// Shared configuration options for Legacy, REST/v2, and Admin HTTP routers.
+#[derive(Debug, Clone)]
+pub struct HttpServerOptions {
+    /// Trusted reverse-proxy CIDRs allowed to supply `X-Forwarded-For` / `X-Real-IP`.
+    /// Empty by default (forwarded headers are never trusted unless explicitly configured).
+    pub trusted_proxies: Vec<IpNet>,
+    /// Whether `GET /metrics` is exposed on the Legacy HTTP router (`:1401`).
+    /// Defaults to `true` for backward compatibility; set `false` when serving `/metrics`
+    /// on a dedicated internal/admin port via [`build_metrics_router`].
+    pub expose_metrics: bool,
+    /// Per-request timeout applied via `tower_http::timeout::TimeoutLayer` (and request body timeout).
+    /// Set to `None` to disable. Defaults to [`DEFAULT_HTTP_REQUEST_TIMEOUT`] (30s).
+    pub request_timeout: Option<Duration>,
+    /// Maximum request body size in bytes (`DefaultBodyLimit`). Defaults to 2 MiB.
+    pub max_body_bytes: usize,
+    /// Maximum expanded recipients per `/secure/sendbatch` request. Defaults to 10,000.
+    pub max_batch_recipients: usize,
+    /// Maximum items per `/v2/messages:batch` request. Defaults to 10,000.
+    pub max_v2_batch_items: usize,
+    /// Maximum concurrent background `/secure/sendbatch` tasks. Defaults to 64.
+    pub max_concurrent_batches: usize,
+    /// Maximum `schedule_at` delay horizon for `/secure/sendbatch`. Defaults to 7 days.
+    pub max_schedule_horizon: Duration,
+    /// Optional CORS allowed origins (Admin API router).
+    pub cors_allowed_origins: Vec<String>,
+    /// Maximum failed Admin auth attempts per IP per minute before `429 Too Many Requests`.
+    pub admin_auth_max_failures_per_min: u32,
+}
+
+impl Default for HttpServerOptions {
+    fn default() -> Self {
+        Self {
+            trusted_proxies: Vec::new(),
+            expose_metrics: true,
+            request_timeout: Some(DEFAULT_HTTP_REQUEST_TIMEOUT),
+            max_body_bytes: DEFAULT_HTTP_MAX_BODY_BYTES,
+            max_batch_recipients: DEFAULT_MAX_BATCH_RECIPIENTS,
+            max_v2_batch_items: DEFAULT_MAX_V2_BATCH_ITEMS,
+            max_concurrent_batches: DEFAULT_MAX_CONCURRENT_BATCHES,
+            max_schedule_horizon: DEFAULT_MAX_SCHEDULE_HORIZON,
+            cors_allowed_origins: Vec::new(),
+            admin_auth_max_failures_per_min: DEFAULT_ADMIN_AUTH_MAX_FAILURES_PER_MIN,
+        }
+    }
+}
+
+/// Additional HTTP-layer Prometheus counters scoped per [`GatewayEngine`] instance
+/// (tracking charging & interceptor errors across Legacy, REST, and v2 surfaces).
+#[derive(Debug, Default)]
+pub struct HttpExtraStats {
+    pub charging_error_count: AtomicU64,
+    pub interceptor_error_count: AtomicU64,
+}
+
+type ExtraStatsRegistry = Mutex<Vec<(Weak<GatewayEngine>, Arc<HttpExtraStats>)>>;
+
+/// Returns the [`HttpExtraStats`] associated with a specific [`GatewayEngine`] instance,
+/// lazily pruning entries whose engine has been dropped.
+pub(crate) fn http_extra_stats(engine: &Arc<GatewayEngine>) -> Arc<HttpExtraStats> {
+    static REGISTRY: OnceLock<ExtraStatsRegistry> = OnceLock::new();
+    let registry = REGISTRY.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.retain(|(w, _)| w.strong_count() > 0);
+    let target_weak = Arc::downgrade(engine);
+    if let Some((_, existing)) = guard.iter().find(|(w, _)| w.ptr_eq(&target_weak)) {
+        return existing.clone();
+    }
+    let stats = Arc::new(HttpExtraStats::default());
+    guard.push((target_weak, stats.clone()));
+    stats
+}
+
+/// Shared `/readyz` response helper calling [`GatewayEngine::readiness_check`].
+pub(crate) async fn readyz_response(engine: &GatewayEngine) -> Response {
+    let (status, body) = match engine.readiness_check().await {
+        Ok(()) => (StatusCode::OK, serde_json::json!({ "status": "ok" })),
+        Err(reason) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "status": "not_ready", "error": reason }),
+        ),
+    };
+    let mut resp = (status, body.to_string()).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp
+}
+
+/// Applies configured request body size limits and HTTP timeouts to a router.
+pub(crate) fn apply_http_limits(mut router: Router, options: &HttpServerOptions) -> Router {
+    router = router.layer(DefaultBodyLimit::max(options.max_body_bytes));
+    if let Some(timeout) = options.request_timeout {
+        router = router.layer(RequestBodyTimeoutLayer::new(timeout)).layer(
+            TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, timeout),
+        );
+    }
+    router
+}
+
+/// Builds the Jasmin Legacy HTTP API router (`:1401`) with default [`HttpServerOptions`].
 pub fn legacy_router(engine: Arc<GatewayEngine>) -> Router {
-    legacy::router(engine)
+    build_legacy_router_with_options(engine, HttpServerOptions::default())
 }
 
-/// Builds the combined Jasmin REST + modern v2 JSON API router (`:1402`).
+/// Builds the Jasmin Legacy HTTP API router (`:1401`) with explicit [`HttpServerOptions`].
+pub fn build_legacy_router_with_options(
+    engine: Arc<GatewayEngine>,
+    options: HttpServerOptions,
+) -> Router {
+    let router = legacy::router_with_options(engine, &options);
+    apply_http_limits(router, &options)
+}
+
+/// Builds the combined Jasmin REST + modern v2 JSON API router (`:1402`) with default [`HttpServerOptions`].
 pub fn rest_router(engine: Arc<GatewayEngine>) -> Router {
-    rest::router(engine.clone()).merge(v2::router(engine))
+    build_rest_router_with_options(engine, HttpServerOptions::default())
 }
 
-/// Builds the Admin REST API router (`127.0.0.1:8991`).
+/// Builds the combined Jasmin REST + modern v2 JSON API router (`:1402`) with explicit [`HttpServerOptions`].
+pub fn build_rest_router_with_options(
+    engine: Arc<GatewayEngine>,
+    options: HttpServerOptions,
+) -> Router {
+    let router = rest::router_with_options(engine.clone(), &options)
+        .merge(v2::router_with_options(engine, &options));
+    apply_http_limits(router, &options)
+}
+
+/// Builds the Admin REST API router (`127.0.0.1:8991`) with default [`HttpServerOptions`].
 pub fn admin_router(
     engine: Arc<GatewayEngine>,
     admin_token: Option<String>,
     insecure_dev_admin: bool,
 ) -> Router {
-    admin::router(engine, admin_token, insecure_dev_admin)
+    build_admin_router_with_options(
+        engine,
+        admin_token,
+        insecure_dev_admin,
+        HttpServerOptions::default(),
+    )
 }
 
 /// Builds the Admin REST API router (`127.0.0.1:8991`) with optional CORS origin allowlist.
@@ -48,12 +203,30 @@ pub fn admin_router_with_cors(
     insecure_dev_admin: bool,
     cors_allowed_origins: &[String],
 ) -> Router {
-    admin::router_with_cors(
-        engine,
-        admin_token,
-        insecure_dev_admin,
-        cors_allowed_origins,
-    )
+    let options = HttpServerOptions {
+        cors_allowed_origins: cors_allowed_origins.to_vec(),
+        ..HttpServerOptions::default()
+    };
+    build_admin_router_with_options(engine, admin_token, insecure_dev_admin, options)
+}
+
+/// Builds the Admin REST API router (`127.0.0.1:8991`) with explicit [`HttpServerOptions`].
+pub fn build_admin_router_with_options(
+    engine: Arc<GatewayEngine>,
+    admin_token: Option<String>,
+    insecure_dev_admin: bool,
+    options: HttpServerOptions,
+) -> Router {
+    let router = admin::router_with_options(engine, admin_token, insecure_dev_admin, &options);
+    apply_http_limits(router, &options)
+}
+
+/// Builds a standalone Prometheus metrics + readiness router (`GET /metrics`, `GET /readyz`)
+/// for dedicated internal/admin listener binding when `expose_metrics` is disabled on `:1401`.
+pub fn build_metrics_router(engine: Arc<GatewayEngine>) -> Router {
+    let options = HttpServerOptions::default();
+    let router = legacy::metrics_router(engine);
+    apply_http_limits(router, &options)
 }
 
 /// Binds a `socket2` TCP listener with `SO_REUSEADDR`, `SO_REUSEPORT` (Unix), and `TCP_NODELAY`.
@@ -84,7 +257,10 @@ mod tests {
     use axum::http::{Method, Request, StatusCode, header};
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-    use smsg_core::{Cid, Gid, Group, Money, PasswordHash, SmppClientConfig, Uid, User};
+    use smsg_core::{
+        Cid, Gid, Group, Money, PasswordHash, RedactedSmppClientConfig, RedactedUser,
+        SmppClientConfig, Uid, User,
+    };
     use smsg_engine::EngineConfig;
     use smsg_router::{MtRoute, MtRouteKind};
     use smsg_store::{ConfigStore, Ledger, MtRouteRecord, QuotaOp};
@@ -540,7 +716,33 @@ mod tests {
         assert!(v["id"].as_str().is_some());
         assert_eq!(v["parts"], 1);
 
-        // POST /v2/messages:batch -> 202 Accepted
+        // POST /v2/messages:batch -> 400 when http_bulk is false (default)
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/messages:batch")
+                    .header(header::AUTHORIZATION, &basic)
+                    .body(Body::from(
+                        serde_json::json!([
+                            { "to": "628111", "content": "msg1" }
+                        ])
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+        // Enable http_bulk for alice -> POST /v2/messages:batch -> 202 Accepted
+        let uid = Uid::new("u1").unwrap();
+        let mut alice = engine.config_store.get_user(&uid).await.unwrap().unwrap();
+        alice.mt.authorizations.http_bulk = true;
+        engine.config_store.upsert_user(&alice).await.unwrap();
+        engine.reload_snapshot().await.unwrap();
+
         let r = app
             .oneshot(
                 Request::builder()
@@ -1131,21 +1333,26 @@ mod tests {
         let admin_secret = "adm_super_secret_token_987";
         let wrong_secret = "wrong_leaked_bearer_456";
         let user_plain_pw = "UltraSecretUserPassword!23";
-        let app = admin_router(engine.clone(), Some(admin_secret.into()), false);
+        let opts = HttpServerOptions {
+            trusted_proxies: vec!["10.0.0.0/8".parse().unwrap()],
+            ..HttpServerOptions::default()
+        };
+        let app =
+            build_admin_router_with_options(engine.clone(), Some(admin_secret.into()), false, opts);
         let auth = format!("Bearer {admin_secret}");
 
-        // 1. Auth rejection -> records admin.auth_denied without leaking wrong token.
-        let r = app
-            .clone()
-            .oneshot(
-                Request::get("/admin/audit")
-                    .header(header::AUTHORIZATION, format!("Bearer {wrong_secret}"))
-                    .header("x-forwarded-for", "203.0.113.7")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
+        // 1. Auth rejection via trusted proxy -> records admin.auth_denied with real client IP.
+        let mut req1 = Request::get("/admin/audit")
+            .header(header::AUTHORIZATION, format!("Bearer {wrong_secret}"))
+            .header("x-forwarded-for", "203.0.113.7")
+            .body(Body::empty())
             .unwrap();
+        req1.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [10, 0, 0, 5],
+                54321,
+            ))));
+        let r = app.clone().oneshot(req1).await.unwrap();
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
 
         // 2. group.upsert
@@ -1915,7 +2122,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
-        let g1_users: Vec<User> = serde_json::from_str(&body_str(r).await).unwrap();
+        let g1_body = body_str(r).await;
+        assert!(!g1_body.contains("\"password\""));
+        let g1_users: Vec<RedactedUser> = serde_json::from_str(&g1_body).unwrap();
         assert_eq!(g1_users.len(), 1);
         assert_eq!(g1_users[0].uid.as_str(), "u1");
 
@@ -1930,7 +2139,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
-        let g2_users: Vec<User> = serde_json::from_str(&body_str(r).await).unwrap();
+        let g2_users: Vec<RedactedUser> = serde_json::from_str(&body_str(r).await).unwrap();
         assert_eq!(g2_users.len(), 1);
         assert_eq!(g2_users[0].uid.as_str(), "u2");
 
@@ -1961,12 +2170,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
-        let patched: User = serde_json::from_str(&body_str(r).await).unwrap();
+        let patched_raw = body_str(r).await;
+        assert!(!patched_raw.contains("\"password\""));
+        let patched: RedactedUser = serde_json::from_str(&patched_raw).unwrap();
         assert!(!patched.enabled);
         // Unspecified fields preserved:
         assert_eq!(patched.gid.as_str(), "g1");
         assert_eq!(patched.username.as_str(), "alice");
-        assert!(patched.password.verify("secret"), "password preserved");
+        let stored_u1 = engine
+            .config_store
+            .get_user(&Uid::new("u1").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored_u1.password.verify("secret"), "password preserved");
         assert!(patched.mt.authorizations.http_send);
         assert!(patched.mt.authorizations.http_bulk);
         assert_eq!(patched.mt.defaults.source_address.as_deref(), Some("ACME"));
@@ -2013,8 +2230,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
-        let patched2: User = serde_json::from_str(&body_str(r).await).unwrap();
-        assert!(patched2.password.verify(new_pw));
+        let patched2_raw = body_str(r).await;
+        assert!(!patched2_raw.contains(new_pw));
+        assert!(!patched2_raw.contains("\"password\""));
+        let patched2: RedactedUser = serde_json::from_str(&patched2_raw).unwrap();
+        let stored_u1_after = engine
+            .config_store
+            .get_user(&Uid::new("u1").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored_u1_after.password.verify(new_pw));
         assert!(patched2.mt.defaults.source_address.is_none());
         assert!(patched2.smpps.max_bindings.is_none());
         // Previously set value_filter still untouched:
@@ -2050,7 +2276,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
-        let c: SmppClientConfig = serde_json::from_str(&body_str(r).await).unwrap();
+        let c_raw = body_str(r).await;
+        assert!(!c_raw.contains("\"password\""));
+        let c: RedactedSmppClientConfig = serde_json::from_str(&c_raw).unwrap();
         assert_eq!(c.cid.as_str(), "smsc1");
 
         let conn_pw = "CarrierSecretPass!77";
@@ -2078,14 +2306,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
-        let c_patched: SmppClientConfig = serde_json::from_str(&body_str(r).await).unwrap();
+        let c_patched_raw = body_str(r).await;
+        assert!(!c_patched_raw.contains(conn_pw));
+        assert!(!c_patched_raw.contains("\"password\""));
+        let c_patched: RedactedSmppClientConfig = serde_json::from_str(&c_patched_raw).unwrap();
         assert_eq!(c_patched.host, "127.0.0.1"); // untouched
         assert_eq!(c_patched.port, 2777);
         assert_eq!(c_patched.binds, 3);
         assert_eq!(c_patched.submit_throughput, 50.5);
         assert_eq!(c_patched.source_addr.as_deref(), Some("BRAND"));
         assert!(c_patched.auto_detect_ton_npi);
-        assert_eq!(c_patched.password.as_str(), conn_pw);
+        assert!(c_patched.password_set);
+        let stored_smsc1 = engine
+            .config_store
+            .get_smpp_connector(&Cid::new("smsc1").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_smsc1.password.as_str(), conn_pw);
 
         // Invalid binds = 0 -> 400.
         let r = app
