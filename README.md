@@ -175,11 +175,13 @@ curl -fsS http://127.0.0.1:1401/ping
 
 ### Active-Active Cluster (Docker Compose)
 
-Boots 2 active-active `smsg` nodes, a 3-node NATS JetStream cluster, PostgreSQL 17, HAProxy (HTTP `:1401`, REST `:1402`, SMPP `:2775`, gRPC `:50051`), and Prometheus (`:9090`):
+Boots 2 active-active `smsg` nodes, a token-authenticated 3-node NATS JetStream cluster, PostgreSQL 17, HAProxy (HTTP `:1401` with `/metrics` blocked and query-string-free logging, REST `:1402`, SMPP `:2775`, gRPC `:50051`), and Prometheus (`127.0.0.1:9090`):
 
 ```bash
-SMSG_ADMIN_TOKEN="change-me-to-a-strong-random-token" \
-  docker compose -f deploy/docker-compose.cluster.yml up -d --build
+export SMSG_ADMIN_TOKEN="$(openssl rand -hex 32)"
+export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+export NATS_TOKEN="$(openssl rand -hex 24)"
+docker compose -f deploy/docker-compose.cluster.yml up -d --build
 
 curl -fsS http://127.0.0.1:1401/ping
 # Jasmin/PONG
@@ -190,12 +192,14 @@ Import [deploy/grafana/smsg-overview.json](deploy/grafana/smsg-overview.json) in
 ### Kubernetes (Helm)
 
 ```bash
-helm lint deploy/helm/smsg-rs
+helm lint deploy/helm/smsg-rs --set secrets.allowInsecureDefaults=true
 helm install smsg deploy/helm/smsg-rs \
   --namespace smsg --create-namespace \
-  --set admin.token="replace-with-strong-token" \
-  --set cluster.postgresUrl="postgres://smsg:smsg@postgres:5432/smsg"
+  --set secrets.adminToken="$(openssl rand -hex 32)" \
+  --set secrets.postgresUrl="postgres://smsg:replace-with-strong-password@postgres:5432/smsg"
 ```
+
+> **Production note:** Prefer `--set secrets.existingSecret=<secret-name>` (with keys `admin-token`, `postgres-url`, and optionally `nats-token`) over `--set` values. Chart rendering intentionally fails if placeholder credentials are left unchanged. The Admin API/UI (`:8991`) is isolated on a dedicated `ClusterIP`-only `<release>-smsg-rs-admin` Service so exposing `service.type=LoadBalancer` never exposes Admin publicly.
 
 ### Built-in Simulators & Load Generators
 
@@ -270,18 +274,18 @@ See [docs/api-reference.md](docs/api-reference.md) for complete Legacy HTTP, RES
 
 ## Migrating from Jasmin
 
-`smsg-rs` **never executes Python `pickle` files** (preventing CWE-502 deserialization RCE). Export your Jasmin configuration safely as `jcli` text or JSON and convert it cleanly:
+`smsg-rs` **never executes Python `pickle` files** (preventing CWE-502 deserialization RCE). Export your Jasmin configuration safely as `jcli` text or structured JSON and convert it cleanly (use `--format json` to preserve fine-grained authorizations, value filters, and IP allowlists):
 
 ```bash
-# Convert Jasmin jcli dump or JSON export into smsg-rs config (preserves legacy MD5 passwords)
-./target/release/smsg migrate jasmin --input jasmin-export.txt --output smsg-bootstrap.toml
+# Convert Jasmin jcli dump or JSON export into a full declarative smsg-rs snapshot
+./target/release/smsg migrate jasmin --input jasmin-export.json --output smsg-snapshot.json --format json
 
 # Declaratively export or apply live config snapshots (works on both SQLite & cluster PostgreSQL)
 ./target/release/smsg config export -c smsg.toml -o snapshot.json
 ./target/release/smsg config apply  -c smsg.toml -f snapshot.json --dry-run
 ```
 
-Existing Jasmin users with MD5 hashes log in seamlessly without password resets and are automatically upgraded to Argon2id on first login. See [docs/migrating-from-jasmin.md](docs/migrating-from-jasmin.md) for the full cutover playbook and `EvalPyFilter` webhook replacement guide.
+> **Password migration note:** Upstream Jasmin's `jcli` intentionally hides passwords in `user -s <uid>`, so a `jcli`-only dump locks migrated users with random Argon2id placeholders until passwords are reset. For zero-reset migration, export user `password_md5` hashes from Jasmin's store on the Jasmin host into JSON; `smsg-rs` imports them as `LegacyMd5` and transparently upgrades each user to Argon2id on first login. See [docs/migrating-from-jasmin.md](docs/migrating-from-jasmin.md) for the full cutover playbook and `EvalPyFilter` webhook replacement guide.
 
 ---
 

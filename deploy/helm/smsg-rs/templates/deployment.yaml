@@ -28,6 +28,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      automountServiceAccountToken: false
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -60,6 +61,12 @@ spec:
                 secretKeyRef:
                   name: {{ include "smsg-rs.secretName" . }}
                   key: postgres-url
+            - name: SMSG_NATS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "smsg-rs.secretName" . }}
+                  key: nats-token
+                  optional: true
           ports:
             - name: http-legacy
               containerPort: {{ .Values.ports.httpLegacy }}
@@ -81,9 +88,21 @@ spec:
             - name: grpc
               containerPort: {{ .Values.ports.grpc }}
               protocol: TCP
+          {{- $preStop := 5 }}
+          {{- if hasKey .Values.probes "preStopSleepSeconds" }}
+          {{- $preStop = int .Values.probes.preStopSleepSeconds }}
+          {{- end }}
+          {{- if gt $preStop 0 }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - sleep
+                  - {{ $preStop | quote }}
+          {{- end }}
           readinessProbe:
             httpGet:
-              path: /ping
+              path: {{ .Values.probes.readiness.path | default "/readyz" }}
               port: http-legacy
             initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
@@ -91,7 +110,7 @@ spec:
             failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
           livenessProbe:
             httpGet:
-              path: /ping
+              path: {{ .Values.probes.liveness.path | default "/ping" }}
               port: http-legacy
             initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.liveness.periodSeconds }}

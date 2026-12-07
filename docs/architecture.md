@@ -16,8 +16,8 @@ The workspace is structured as focused library crates assembled into the `smsg` 
 | `smsg-router` | All 10 Jasmin filters + 7 modern native filters (including `QuotaThreshold`), compiled `CompiledTable` (radix-trie + roaring bitmap + Aho-Corasick + prefix-anchored regexes), immutable `GatewaySnapshot` in `ArcSwap` |
 | `smsg-store` | Polymorphic `AnyMessageLog`, `AnyDlrStore`, `AnyLedger`, `AnyConfigStore`, and `AnyCdrStore` spanning Standalone (`fjall` + SQLite) and Cluster (NATS JetStream + PostgreSQL) |
 | `smsg-engine` | Unified 9-step MT ingress pipeline, egress workers, DLR rendezvous & HTTP/SMPP throwers, MO routing, SSRF-guarded webhook interceptors, opt-in CDR pipeline, active-active cluster HA (`ConnectorLeaseController`, `ClusterEsmeRouter`) |
-| `smsg-http` | Legacy HTTP (`:1401` + `/metrics`), Jasmin REST & Modern HTTP `/v2` (`:1402`), Admin REST API (`:8991`, constant-time Bearer auth, optional CORS, CDR logs/analytics), embedded Web UI (`/ui`) |
-| `smsg-grpc` | Tonic gRPC v2 service (`:50051`) including bidirectional `StreamSubmit` |
+| `smsg-http` | Legacy HTTP (`:1401` + `/ping`, `/readyz`, `/metrics`), Jasmin REST & Modern HTTP `/v2` (`:1402`), Admin REST API (`:8991`, constant-time Bearer auth, optional CORS, CDR logs/analytics), embedded Web UI (`/ui`), optional native `rustls` TLS on HTTP/Admin listeners |
+| `smsg-grpc` | Tonic gRPC v2 service (`:50051`, optional native `rustls` TLS) including bidirectional `StreamSubmit` |
 | `smsg-sim` | Built-in SMSC simulator, ESME/HTTP/gRPC load generators, and DLR/MO webhook sink (`smsg sim ...`) |
 | `smsg` | Single-binary CLI (`run`, `sim`, `config check|export|apply`, `migrate jasmin`, `user hash-password`) |
 
@@ -68,7 +68,10 @@ Ingress (HTTP / REST / v2 / gRPC / SMPP)
   ▼
 8. Ledger charge reservation (`Money` fixed-point micros)
    - Lock-free hot path (`try_charge_fast`) supporting early/late split (`early_decrement_percent`)
-     and `submit_sm_count` quotas
+     with late-portion escrow and `submit_sm_count` quotas
+   - When `[compat].refund_on_permanent_failure = true` (default), permanent carrier rejections
+     (e.g. `ESME_RINVDSTADR`), validity expirations, and dead-lettered messages automatically
+     refund upfront charges and `submit_sm_count` (set `false` for legacy Jasmin no-refund mode)
   │
   ▼
 9. Durable `MessageLog::append_ingress`
@@ -93,8 +96,11 @@ Configuration mutations (via Admin API, `smsg config apply`, or cluster NATS bro
 - Every specified bound must hold (`<=`); unlimited (`None`) user quotas do not match a threshold on that dimension.
 - Enables zero-latency quota spillover routing natively inside the compiled router without external Redis counters or webhook round-trips.
 
-### Automatic TON/NPI Inference (`auto_detect_ton_npi`)
-Each upstream SMPP connector has an opt-in `auto_detect_ton_npi` boolean (default `false`, preserving static `source_addr_ton`/`source_addr_npi` and `dest_addr_ton`/`dest_addr_npi` connector defaults). When `auto_detect_ton_npi = true`, Step 7 infers default `(ton, npi)` values via `smsg_core::detect_ton_npi` for non-empty `source_addr` and `destination_addr` whenever the incoming request did not specify explicit TON/NPI values (e.g. HTTP/REST/v2/gRPC ingress) and no interceptor locked those parameters:
+### Connector Address, TON/NPI & Optional TLV Controls
+Each upstream SMPP connector (`SmppClientConfig`) exposes fine-grained carrier interoperability options:
+- **`auto_detect_ton_npi`** (default `false`): Preserves static `source_addr_ton`/`source_addr_npi` and `dest_addr_ton`/`dest_addr_npi` connector defaults when `false`. When `true`, Step 7 infers default `(ton, npi)` values via `smsg_core::detect_ton_npi` for non-empty `source_addr` and `destination_addr` whenever the incoming request did not specify explicit TON/NPI values (e.g. HTTP/REST/v2/gRPC ingress) and no interceptor locked those parameters (stripping leading `+` on the SMPP wire for `TON=1, NPI=1`):
+- **`apply_ton_npi_on_unknown`** (default `true`): When an SMPP Server ESME submits `TON=0, NPI=0` (`UNKNOWN`), applies the connector's configured `source_addr_ton`/`npi` and `dest_addr_ton`/`npi` defaults (or `auto_detect_ton_npi` when enabled) rather than forwarding `(0, 0)` verbatim (`jookies/jasmin#497`, `#717`). Set `false` to preserve raw ESME `(0, 0)` values.
+- **`send_more_messages_to_send`** (default `true`): Controls whether multipart `submit_sm` PDUs append the optional `more_messages_to_send` (`0x0426`) TLV. Set `false` for carriers that reject `0x0426` with `ESME_ROPTPARNOTALLWD` (`jookies/jasmin#545`).
 
 | Address Pattern | Inferred `(TON, NPI)` | SMPP 3.4 Meaning |
 |---|---|---|
@@ -106,7 +112,7 @@ Each upstream SMPP connector has an opt-in `auto_detect_ton_npi` boolean (defaul
 
 ---
 
-## 4. Storage Modes: Standalone vs Active-Active Cluster
+## 4. Storage Modes, Transport Security & Active-Active Cluster
 
 All engine logic talks to four zero-cost polymorphic traits (`AnyMessageLog`, `AnyDlrStore`, `AnyLedger`, `AnyConfigStore`):
 
@@ -119,6 +125,11 @@ All engine logic talks to four zero-cost polymorphic traits (`AnyMessageLog`, `A
 | **SMSC Binds** | Direct local `ConnectorManager` per configured `binds` | `ConnectorLeaseController` over NATS JetStream KV (`SMSG_LEASES`, `SMSG_NODES`) with fair slot balancing and proactive self-fencing |
 | **Cross-Node ESME Delivery** | Local `SmppServerRegistry` | `ClusterEsmeRouter` via NATS JetStream stream `SMSG_ESME_DELIVER` so DLRs and MOs reach ESMEs bound to any gateway node |
 | **CDR / `submit_log` (Opt-in)** | SQLite `submit_log` table (`data_dir/config.db`) + optional JSONL file | PostgreSQL `submit_log` table + NATS `{nats_subject_prefix}.{kind}` pub/sub + optional JSONL file |
+
+### Transport Security (Native TLS, NATS Auth/TLS & Trusted Proxies)
+- **Native `rustls` TLS on all listeners**: In addition to hot-reloadable SMPP-over-TLS (`[smpp_server].tls_bind`/`cert_path`/`key_path`), HTTP Legacy/REST (`[http]`), Admin (`[admin]`), and gRPC (`[grpc]`) listeners support native TLS certificate/key configuration so credentials and SMS payloads are encrypted end-to-end without mandatory sidecar proxies.
+- **Structured NATS Authentication & TLS**: Cluster mode supports structured `[cluster]` NATS auth (`nats_token` / `SMSG_NATS_TOKEN`, `nats_username` + `nats_password`, or `nats_creds_path`) and TLS (`nats_tls_enabled`, `nats_tls_ca_cert`), redacting any embedded URL userinfo before logging.
+- **Trusted Proxy Client-IP Propagation**: When running behind HAProxy, Envoy, or an L4/L7 load balancer, configure `[security].trusted_proxies` (and `option forwardfor` on HTTP / PROXY protocol v2 on SMPP) so per-IP auth failure lockouts, Admin audit `source_ip`, and `smpps.ip_allowlist` evaluate the real client IP rather than the load balancer IP.
 
 ---
 
@@ -174,5 +185,6 @@ Every regression below is covered by automated integration tests in `crates/smsg
 4. **Quota drift / negative balances on crash**: Fixed-point `Money` (micros) + WAL early-charge replay (standalone) and PostgreSQL leased chunks with idempotent `settled_bills` + expired-lease reaping (cluster).
 5. **>255 concurrent multipart MT reference collisions**: 16-bit SAR reference counter (`AtomicU16`) and per-segment correlation avoid 8-bit reference wrap collisions.
 6. **Sub-1 msg/s throttling & multi-day validity/DLR retention**: Nanosecond-resolution GCRA (`governor`) handles fractional TPS (e.g. `0.2 msg/s`), and hourly keyspaces / 72 h KV TTL handle multi-day receipts cleanly.
-7. **Failover MO routing, HTTP 404 non-retry, and DLR connector attribution**: Failover routes skip failed targets cleanly, permanent 4xx webhook errors stop retry loops, and HTTP DLR callbacks include the exact originating `connector` ID.
+7. **Failover MO routing, permanent 4xx webhook non-retry, and DLR connector attribution**: Failover routes skip failed targets cleanly; outbound HTTP DLR/MO webhooks stop retrying immediately on permanent `4xx` responses (all `4xx` except retryable `408 Request Timeout` and `429 Too Many Requests`), retry `5xx`/`408`/`429`/network errors with bounded response-body reads and SSRF-pinned DNS resolution, and include the exact originating `connector` ID in DLR callbacks.
 8. **Arbitrary code execution via pickle & `EvalPyFilter`**: `smsg-rs` never deserializes Python `pickle` files and replaces in-process `EvalPyFilter` / Python interceptors with SSRF-guarded HTTP webhook interceptors.
+9. **Billing fairness on permanent upstream failure (`jookies/jasmin#603`)**: `[compat].refund_on_permanent_failure` defaults to `true`, automatically refunding upfront charges and `submit_sm_count` on permanent carrier rejections, validity expirations, and dead-lettering (with an explicit opt-out `false` toggle if strict Jasmin no-refund compatibility is required).

@@ -9,30 +9,41 @@ This runbook covers deploying, sizing, operating, and recovering multi-node acti
 ### Docker Compose (Staging / Bare-Metal)
 
 A complete reference topology lives in `deploy/docker-compose.cluster.yml`:
-- **3-node NATS JetStream cluster** (`nats-1`, `nats-2`, `nats-3`, `nats:2.11-alpine -js`)
+- **3-node NATS JetStream cluster** (`nats-1`, `nats-2`, `nats-3`, `nats:2.11-alpine -js`, token-authenticated via `NATS_TOKEN`)
 - **PostgreSQL 17** (`postgres:17-alpine`)
-- **2 active-active `smsg` nodes** (`smsg-1`, `smsg-2`) configured via `deploy/config/smsg-cluster.toml`
-- **HAProxy 3.1** (`deploy/haproxy/haproxy.cfg`) load balancing `:1401` (Legacy HTTP), `:1402` (REST/v2), `:2775` (SMPP TCP `leastconn`), and `:50051` (gRPC `h2`)
-- **Prometheus** (`deploy/prometheus/prometheus.yml`) scraping `:1401/metrics`
+- **2 active-active `smsg` nodes** (`smsg-1`, `smsg-2`) configured via `deploy/config/smsg-cluster.toml` (with `SMSG_POSTGRES_URL`, `SMSG_ADMIN_TOKEN`, and `SMSG_NATS_TOKEN` injected via environment variables)
+- **HAProxy 3.1** (`deploy/haproxy/haproxy.cfg`) load balancing `:1401` (Legacy HTTP, blocking `/metrics` externally and logging `%HP` path without query strings), `:1402` (REST/v2), `:2775` (SMPP TCP `leastconn`), and `:50051` (gRPC `h2`)
+- **Prometheus** (`deploy/prometheus/prometheus.yml`) scraping `:1401/metrics` internally, bound to `127.0.0.1:9090` on the host
 
 ```bash
 export SMSG_ADMIN_TOKEN="$(openssl rand -hex 32)"
 export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+export NATS_TOKEN="$(openssl rand -hex 24)"
 docker compose -f deploy/docker-compose.cluster.yml up -d --build
 ```
 
 ### Kubernetes / Helm
 
 The production Helm chart is located at `deploy/helm/smsg-rs/`:
-- Runs non-root (`uid/gid 10001`), read-only root filesystem, dropped capabilities, `terminationGracePeriodSeconds: 30`.
-- Includes `PodDisruptionBudget` (`minAvailable: 1`) and `HorizontalPodAutoscaler` (`2..10` replicas).
-- Reads `admin-token` and `postgres-url` from `secrets.existingSecret` (recommended in production).
+- Runs non-root (`uid/gid 10001`), read-only root filesystem, `automountServiceAccountToken: false`, `seccompProfile: { type: RuntimeDefault }`, dropped capabilities, `preStop` graceful drain sleep (`5s`), `/readyz` readinessProbe (PG/NATS readiness) + `/ping` livenessProbe, and `terminationGracePeriodSeconds: 30`.
+- Isolates Admin API/UI (`:8991`) onto a dedicated `ClusterIP`-only `<release>-smsg-rs-admin` Service so changing `service.type` to `LoadBalancer` or `NodePort` never exposes Admin publicly.
+- Includes `PodDisruptionBudget` (`minAvailable: 1`), `HorizontalPodAutoscaler` (`2..10` replicas), and an optional `NetworkPolicy` (`networkPolicy.enabled=true`).
+- Reads `admin-token`, `postgres-url`, and (optionally) `nats-token` from `secrets.existingSecret` (recommended in production). Rendering intentionally fails if `existingSecret` is unset and placeholder defaults are unchanged (override with `--set secrets.allowInsecureDefaults=true` **only** for local dev/CI chart lint checks).
 
 ```bash
-helm lint deploy/helm/smsg-rs
+helm lint deploy/helm/smsg-rs --set secrets.allowInsecureDefaults=true
+
+# With autoscaling enabled (default: 2..10 replicas):
+helm upgrade --install smsg deploy/helm/smsg-rs \
+  --namespace sms-gateway --create-namespace \
+  --set secrets.existingSecret=smsg-secrets
+
+# Or with a fixed replica count (autoscaling.enabled=false is REQUIRED, otherwise
+# HPA manages replicas and replicaCount is ignored):
 helm upgrade --install smsg deploy/helm/smsg-rs \
   --namespace sms-gateway --create-namespace \
   --set secrets.existingSecret=smsg-secrets \
+  --set autoscaling.enabled=false \
   --set replicaCount=3
 ```
 
@@ -76,6 +87,7 @@ helm upgrade --install smsg deploy/helm/smsg-rs \
 
 ### NATS JetStream (`stream_replicas = 3`)
 - Deploy **3 or 5 NATS nodes** across failure domains (AZs) with fast NVMe storage for JetStream file storage (`-sd /data`).
+- Enable structured NATS authentication and TLS in production via `[cluster]` (`nats_token` / `SMSG_NATS_TOKEN`, `nats_username`/`nats_password`, or `nats_creds_path`, plus `nats_tls_enabled = true` and `nats_tls_ca_cert`) rather than embedding plaintext credentials in `nats_urls`.
 - `smsg-rs` automatically provisions these streams and KV buckets:
   - `SMSG_MT` (`WorkQueue`, `smsg.mt.>`, 120 s dedupe window, `max_ack_pending = 262,144`)
   - `SMSG_DLQ` (`Limits`, `smsg.dlq.>`, dead-lettered MT parts)
@@ -89,9 +101,11 @@ helm upgrade --install smsg deploy/helm/smsg-rs \
 - Tables initialized automatically: `groups`, `users`, `smpp_connectors`, `http_connectors`, `filters`, `mt_routes`, `mo_routes`, `mt_interceptors`, `mo_interceptors`, `cluster_meta`, `user_quotas`, `credit_leases`, `settled_bills`.
 
 ### Verified Cluster Performance Characteristics
-From `bench/RESULTS.md` (2-node cluster on 8 total gateway vCPUs):
-- **Durable gRPC ingress**: **~236k msg/s** across 2 nodes (`p99 ~10.8 ms`, `165 MiB` RSS per node, PostgreSQL ~0% CPU).
-- **Cluster egress drain (known limitation)**: Currently **~32.5k msg/s** across 2 nodes due to per-message JetStream pull-fetch + individual ack overhead. Plan carrier egress throughput accordingly or use Standalone mode (~120k msg/s sustained ingest = egress on 8 vCPU) if a single region requires >35k msg/s egress today.
+From `bench/RESULTS.md` and `README.md` (2-node cluster on 4 + 4 gateway vCPUs, 8 SMSC binds):
+- **Durable gRPC ingress (peak, R1)**: **235,937 msg/s** across 2 nodes (`p99 10.8 ms`, `165 MiB` RSS per node, PostgreSQL ~0% CPU).
+- **Cluster simultaneous In + Out (R1, 0 ms SMSC)**: **121,033 in / 120,954 out msg/s** (100% real-time parity, 0 backlog).
+- **Cluster egress drain (R1, JetStream → 8-bind SMSC)**: **144,887 avg / 155,731 peak msg/s** (~24% CPU/node, NATS-bound).
+- **3-node NATS R3 Raft cluster (`stream_replicas = 3`, 1 ms SMSC)**: **53,985 in / 53,957 out msg/s** (100% parity, `0` errors, `p99 24.1 ms`, `48–123 MiB` RSS).
 
 ---
 
@@ -110,13 +124,13 @@ If a node loses connectivity to NATS for `self_fence_secs`, it immediately unbin
 
 ### Zero-Downtime Rolling Deploy Procedure
 1. Ensure at least 2 replicas are healthy (`up{job="smsg"} >= 2`) and `smsg_snapshot_version` matches across all nodes.
-2. Send `SIGTERM` to one node (Kubernetes rolling update or `docker compose restart smsg-1`).
+2. Send `SIGTERM` to one node (Kubernetes rolling update runs the `preStop` sleep hook first so EndpointSlices drain traffic cleanly, or run `docker compose restart smsg-1`).
 3. On `SIGTERM`, `smsg` executes graceful shutdown:
-   - Stops accepting new HTTP/REST/gRPC/SMPP connections.
-   - `ConnectorLeaseController::release_all_leases()` **unbinds** each owned SMSC slot first, then CAS-deletes its `SMSG_LEASES` key.
-   - A standby peer immediately detects the delete watch event and acquires the slot in **~80–120 ms** (verified `ESME_RALYBND = 0` on strict `binds = 1` carriers).
+   - Stops accepting new HTTP/REST/gRPC/SMPP connections and drains in-flight egress/DLR tasks.
+   - `ConnectorLeaseController::release_all_leases()` **unbinds** each owned SMSC slot first (awaiting `unbind_resp`), then CAS-deletes its `SMSG_LEASES` key.
+   - A standby peer immediately detects the delete watch event and acquires the slot in **~13–120 ms** (verified `ESME_RALYBND = 0` on strict `binds = 1` carriers).
    - Releases unused PostgreSQL credit leases cleanly back to `user_quotas`.
-4. Wait for the replaced node to pass `GET :1401/ping` (`200 Jasmin/PONG`) and verify slot rebalancing before rolling the next node.
+4. Wait for the replaced node to pass `GET :1401/readyz` (PG + NATS readiness) and `GET :1401/ping` (`200 Jasmin/PONG`), then verify slot rebalancing before rolling the next node.
 
 ---
 
@@ -129,12 +143,12 @@ Import `deploy/grafana/smsg-overview.json` into Grafana (v10+) and point it at y
 | Alert | PromQL Expression | Severity | Action |
 |---|---|---|---|
 | **GatewayNodeDown** | `up{job="smsg"} == 0` for `30s` | Critical | Check pod/container logs, NATS/Postgres connectivity; verify peer took over leased binds. |
-| **ConfigSnapshotDrift** | `max(smsg_snapshot_version) - min(smsg_snapshot_version) > 0` for `2m` | Warning | Inspect NATS connectivity for `smsg.cluster.config.changed`; trigger reload or restart lagging node. |
+| **ConfigSnapshotDrift** | `(max by (cluster) (smsg_snapshot_version) - min by (cluster) (smsg_snapshot_version)) > 0` for `5m` | Warning | `smsg_snapshot_version` reflects the cluster `cluster_meta.version` (use `for: 5m` to ignore transient rolling-deploy reloads). Inspect NATS `smsg.cluster.config.changed` connectivity or verify via `GET /admin/cluster`. |
 | **HttpErrorRateHigh** | `sum(rate(smsg_http_send_error_count[5m])) / clamp_min(sum(rate(httpapi_send_count[5m])), 1) > 0.05` | Warning | Break down by `httpapi_auth_error_count`, `httpapi_route_error_count`, `httpapi_throughput_error_count`, `httpapi_server_error_count`. |
 | **SmscThrottlingSpike** | `sum by (cid) (rate(smppc_throttled_error_count[5m])) > 1` | Warning | Lower `submit_throughput` on connector `cid` or contact carrier to raise TPS allocation. |
 | **SmscDisconnectStorm** | `sum by (cid) (rate(smppc_disconnected_count[5m])) > 0.2` | Critical | Check carrier firewall/VPN, credentials, or `ESME_RALYBND` collisions. |
-| **WalBacklogGrowing** | `smsg_wal_pending_messages > 100000` for `5m` | Warning | Egress is slower than ingress; check carrier bind health, throttling, or scale egress binds. |
-| **HighRssMemory** | `smsg_process_resident_memory_bytes > 800 * 1024 * 1024` for `5m` | Warning | Inspect WAL backlog growth (`smsg_wal_pending_messages`) and active segments (`smsg_wal_active_segments`). |
+| **WalBacklogGrowing** | `max by (cluster) (smsg_wal_pending_messages) > 100000` for `5m` | Warning | In cluster mode, `smsg_wal_pending_messages` tracks JetStream `SMSG_MT` pending backlog (use `max`, not `sum`, because every node observes the shared stream); in standalone mode it tracks local `fjall` WAL depth. Check carrier bind health, throttling, or `nats stream info SMSG_MT`. |
+| **HighRssMemory** | `smsg_process_resident_memory_bytes > 800 * 1024 * 1024` for `5m` | Warning | Inspect queue/WAL backlog (`smsg_wal_pending_messages`) and, in standalone mode, active WAL segments (`smsg_wal_active_segments`; always `0` in cluster mode since queues live in NATS JetStream). |
 
 ---
 

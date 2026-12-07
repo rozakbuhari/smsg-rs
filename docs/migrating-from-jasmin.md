@@ -1,25 +1,26 @@
 # Migrating from Jasmin SMS Gateway to smsg-rs
 
-This guide walks through migrating an existing **Jasmin 0.10–0.12** installation to `smsg-rs` with zero user password resets and minimal cutover risk.
+This guide walks through migrating an existing **Jasmin 0.10–0.12** installation to `smsg-rs` safely with minimal cutover risk — including how to handle user passwords cleanly (either zero-reset MD5 migration or controlled password rotation).
 
 ---
 
-## 1. Security First: Never Import `.jasmin` Pickle Files
+## 1. Security First: Never Import `.jasmin` Pickle Files into `smsg-rs`
 
 Jasmin persists runtime state as Python `pickle` binaries under `/etc/jasmin/store/*.jasmin`. Because Python `pickle` is a stack-based VM capable of arbitrary code execution (CWE-502), **`smsg-rs` explicitly refuses to read binary or ASCII pickle files**.
 
-Instead, export your live Jasmin configuration safely as plain text via `jcli` (or structured JSON from your automation/inventory scripts).
+Instead, export your live Jasmin configuration safely as plain text via `jcli` or as structured JSON from your automation/inventory scripts (or from a trusted one-time export script run locally on the Jasmin host itself when migrating MD5 password hashes).
 
 ### Exporting from `jcli`
 
-Connect to `jcli` (default TCP port `8990`) or script an export session that captures the list commands **and** the per-entity show commands (required for MD5 password hashes, user quotas, and SMPP connector hosts/credentials):
+Connect to `jcli` (default TCP port `8990`) or script an export session that captures the list commands **and** the per-entity show commands (required for user quotas, authorizations, value filters, and SMPP connector hosts/credentials):
 
 ```bash
-# Example helper to capture a complete, safe plain-text dump via jcli
+# Example helper to capture a safe plain-text dump via jcli
 {
   echo "group -l"
   echo "user -l"
-  # For each uid in your Jasmin instance, export full details + MD5 password hash:
+  # For each uid in your Jasmin instance, export quotas, authorizations, and filters:
+  # (NOTE: jcli intentionally omits passwords — see "Handling User Passwords" below.)
   # echo "user -s u1"
   echo "smppccm -l"
   # For each cid, export host, port, credentials, and throughput:
@@ -32,33 +33,70 @@ Connect to `jcli` (default TCP port `8990`) or script an export session that cap
 } | nc 127.0.0.1 8990 > jasmin-dump.txt
 ```
 
-> **Tip:** If you manage Jasmin via Ansible/Terraform or the Jasmin REST manager, you can also feed a structured JSON file with keys `groups`, `users`, `smpp_connectors` (`smppccm`), `http_connectors` (`httpccm`), `filters`, `mt_routes` (`mtrouter`), and `mo_routes` (`morouter`) directly into `smsg migrate jasmin`.
+### Handling User Passwords (`jcli` Hides Passwords!)
+
+> **Important:** Upstream Jasmin's `jcli` (`jasmin/protocols/cli/usersm.py`, line 542: `if key == 'password': pass`) **never prints user passwords or MD5 hashes** in `user -s <uid>`. Any user imported solely from a `jcli` text dump is created with a locked random Argon2id placeholder and cannot log in until you set or import their password.
+
+Choose one of two clean migration paths for user credentials:
+
+1. **Option 1 — Zero-Reset Migration (Export MD5 Hashes on the Trusted Jasmin Host):**
+   Run a one-time Python export script **locally on the existing Jasmin server** (using Jasmin's own trusted store files `/etc/jasmin/store/*.jasmin` — never copying pickle files to `smsg-rs`) to emit a structured JSON file containing each user's existing `password_md5` hex digest (`user.password.hex()` or `str` depending on Jasmin version):
+   ```python
+   # Run ONLY on the trusted Jasmin host under the jasmin user; restrict output file permissions (chmod 600).
+   import json, pickle
+
+   with open("/etc/jasmin/store/jcli-prod.users", "rb") as f:
+       users = pickle.load(f)
+
+   out = {
+       "users": [
+           {
+               "uid": u.uid,
+               "gid": u.group.gid,
+               "username": u.username,
+               "password_md5": u.password.hex() if isinstance(u.password, (bytes, bytearray)) else str(u.password),
+               "enabled": u.enabled,
+           }
+           for u in users
+       ]
+   }
+   with open("jasmin-users-md5.json", "w") as f:
+       json.dump(out, f, indent=2)
+   ```
+   Merge those `password_md5` values into your full JSON export (or into the generated `smsg-snapshot.json` before `smsg config apply`). `smsg-rs` imports 32-character hex `password_md5` values (or `md5:<32-hex>` strings) as `PasswordHash::LegacyMd5`; existing clients authenticate with zero password resets and are automatically upgraded to **Argon2id** on first successful login.
+
+2. **Option 2 — Clean Password Reset / Rotation:**
+   Import from your `jcli` dump (which safely locks placeholder accounts with random Argon2id hashes), then assign fresh credentials before cutover via `PATCH /admin/users/{uid}` or `smsgctl users update <uid>` (or seed passwords from your secrets manager / Ansible / Terraform inventory in the JSON input).
+
+> **Tip:** If you manage Jasmin via Ansible/Terraform or the Jasmin REST manager, you can feed a structured JSON file with keys `groups`, `users`, `smpp_connectors` (`smppccm`), `http_connectors` (`httpccm`), `filters`, `mt_routes` (`mtrouter`), and `mo_routes` (`morouter`) directly into `smsg migrate jasmin`.
 
 ---
 
 ## 2. Converting Your Export with `smsg migrate jasmin`
 
-Run the built-in migration CLI to generate either a bootstrap TOML config (for standalone or GitOps startup) or a full declarative JSON snapshot (for `smsg config apply` against standalone SQLite or cluster PostgreSQL):
+Run the built-in migration CLI. **Production migrations should always use `--format json`** so that fine-grained user authorizations (`MtAuthorizations`), value filters (`MtValueFilters`), MT defaults (`MtDefaults`), SMPP bind/IP allowlists (`SmppsCredential.bind`, `ip_allowlist`), and full SMPP connector TON/NPI/timer fields are preserved:
 
 ```bash
-# Option A: Generate a standalone smsg.toml with [bootstrap] tables
-smsg migrate jasmin \
-  --input jasmin-dump.txt \
-  --output smsg-migrated.toml
-
-# Option B: Generate a full declarative JSON snapshot (preserves all fine-grained
-# MtAuthorizations, MtValueFilters, SmppsCredential, and SmppClientConfig fields)
+# Recommended for production: Full declarative JSON snapshot
+# (preserves MtAuthorizations, MtValueFilters, MtDefaults, SmppsCredential IP allowlists,
+# and extended SmppClientConfig fields)
 smsg migrate jasmin \
   --input jasmin-dump.txt \
   --output smsg-snapshot.json \
   --format json
+
+# Minimal standalone/dev bootstrap TOML only (omits fine-grained authorizations,
+# value filters, IP allowlists, and extended connector TON/NPI/timer fields):
+smsg migrate jasmin \
+  --input jasmin-dump.txt \
+  --output smsg-migrated.toml
 ```
 
 ### What `smsg migrate jasmin` Preserves Automatically
 
-- **Groups & Users**: Enabled/disabled status (`!` prefix in `jcli`), group membership, balance, `early_percent`, `sms_count`, `http_throughput`, `smpps_throughput`, `max_bindings`, `mt_messaging_cred` authorizations, value filters, and default `src_addr`.
-- **Zero-Reset Passwords (`PasswordHash::LegacyMd5`)**: 32-character hex MD5 hashes from `user -s <uid>` (or `password_md5` in JSON) are imported as `PasswordHash::LegacyMd5`. Existing HTTP and SMPP clients continue authenticating without changing credentials; on their first successful login, `smsg-rs` transparently upgrades the stored hash to **Argon2id**.
-- **SMPP & HTTP Connectors**: Host, port, bind mode (`transceiver`/`transmitter`/`receiver`), credentials, `submit_throughput`, `dlr_msgid` base (`0`/`1`/`2`), and HTTP MO webhook URLs/methods.
+- **Groups & Users**: Enabled/disabled status (`!` prefix in `jcli`), group membership, balance, `early_percent`, `sms_count`, `http_throughput`, `smpps_throughput`, `max_bindings`, and (in `--format json`) `mt_messaging_cred` authorizations, value filters, default `src_addr`, and `smpps` bind/IP allowlists.
+- **Zero-Reset Passwords (`PasswordHash::LegacyMd5`)**: 32-character hex MD5 hashes supplied via JSON (`password_md5` or `password: "md5:<32-hex>"`) are imported as `PasswordHash::LegacyMd5`. Existing HTTP and SMPP clients continue authenticating without changing credentials; on their first successful login, `smsg-rs` transparently upgrades the stored hash to **Argon2id**. (Users imported from `jcli` text without passwords receive locked random Argon2id placeholders until reset.)
+- **SMPP & HTTP Connectors**: Host, port, bind mode (`transceiver`/`transmitter`/`receiver`), credentials, `submit_throughput`, `dlr_msgid` base (`0`/`1`/`2`), and HTTP MO webhook URLs/methods. Review generated connector settings (`source_addr_ton`/`npi`, `dest_addr_ton`/`npi`, `send_more_messages_to_send`, `apply_ton_npi_on_unknown`, reconnect timers, and custom TLV rules) before applying.
 - **All 10 Standard Jasmin Filters**:
   - `TransparentFilter`
   - `ConnectorFilter`
@@ -220,7 +258,7 @@ jasmin_rest_quirks = true
 
 # Multipart splitting defaults matching Jasmin
 long_content_max_parts = 5
-long_content_split = "sar"          # "sar" or "udh"
+long_content_split = "sar"          # "sar", "udh" (8-bit), or "udh16" (16-bit)
 
 # DLR PDU type sent to downstream ESMEs
 dlr_pdu_mode = "deliver_sm"         # "deliver_sm" or "data_sm"
@@ -228,6 +266,12 @@ smpp_receipt_on_success_submit_sm_resp = false
 
 billing_http = true
 billing_smpps = true
+
+# Refund upfront charge and submit_sm_count when a carrier permanently rejects
+# a message (e.g. ESME_RINVDSTADR), validity expires, or a message dead-letters.
+# Defaults to `true` (fixing jookies/jasmin#603); set `false` for legacy Jasmin
+# no-refund billing behavior.
+refund_on_permanent_failure = true
 ```
 
 ---
@@ -235,7 +279,7 @@ billing_smpps = true
 ## 7. Rolling Cutover Checklist
 
 1. **Stage & validate configuration**:
-   - Run `smsg migrate jasmin` and review all warnings (especially `EvalPyFilter` or users missing `user -s` password hashes).
+   - Run `smsg migrate jasmin --format json` and review all warnings (especially `EvalPyFilter`, users needing `password_md5` or password resets, and connector TON/NPI/timer fields).
    - Set a strong `[admin].token` (or `SMSG_ADMIN_TOKEN` env var) and run `smsg config check -c /etc/smsg/smsg.toml`.
 2. **Dry-run against the built-in simulator**:
    - Point staging connectors at `smsg sim smsc --bind 127.0.0.1:2776 --dlr` and a webhook sink `smsg sim sink --bind 127.0.0.1:18080`.
@@ -244,7 +288,7 @@ billing_smpps = true
    - If a carrier allows multiple binds, bring `smsg-rs` online in parallel and drain traffic gradually at your load balancer (HAProxy/Envoy).
    - If a carrier enforces a **strict single bind (`binds = 1`)**, stop the Jasmin SMPP connector (`smppccm -0 <cid>`) immediately before starting the `smsg-rs` connector (`POST /admin/connectors/smpp/<cid>/start`) to avoid `ESME_RALYBND`.
 4. **Cut over ingress traffic**:
-   - Shift HTTP (`:1401`), REST (`:1402`), and SMPP ESMEs (`:2775`) behind your load balancer.
-   - Monitor Prometheus `/metrics` (the 40 Jasmin `httpapi_*`, `smppsapi_*`, `smppc_*` counters work with existing Jasmin alert rules!) and the Grafana dashboard at `deploy/grafana/smsg-overview.json`.
+   - Shift HTTP (`:1401`), REST (`:1402`), and SMPP ESMEs (`:2775`) behind your load balancer (ensure `/metrics` is blocked externally on `:1401` and query strings are not logged by your proxy).
+   - Monitor Prometheus `/metrics` (Jasmin-compatible `httpapi_*`, `smppsapi_*`, `smppc_*` metrics plus native `smsg_*` gauges) and the Grafana dashboard at `deploy/grafana/smsg-overview.json`.
 5. **Verify password auto-upgrade & balance reconciliation**:
-   - Export a clean post-cutover baseline with `smsg config export -c /etc/smsg/smsg.toml -o baseline.json` and commit it (redacting secrets) to your ops repository.
+   - Export a clean post-cutover baseline with `smsg config export -c /etc/smsg/smsg.toml -o baseline.json` (stored with `0600` permissions) and commit a redacted copy to your ops repository.

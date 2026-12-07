@@ -31,7 +31,7 @@ x-smsg-common: &smsg-common
 
 services:
   # -------------------------------------------------------------------------
-  # 3-Node NATS JetStream Cluster
+  # 3-Node NATS JetStream Cluster (token-authenticated via NATS_TOKEN)
   # -------------------------------------------------------------------------
   nats-1:
     <<: *nats-common
@@ -45,6 +45,8 @@ services:
       - /data
       - -m
       - "8222"
+      - -auth
+      - "${NATS_TOKEN:-smsg-dev-nats-token}"
       - -cluster
       - nats://0.0.0.0:6222
       - -routes
@@ -64,6 +66,8 @@ services:
       - /data
       - -m
       - "8222"
+      - -auth
+      - "${NATS_TOKEN:-smsg-dev-nats-token}"
       - -cluster
       - nats://0.0.0.0:6222
       - -routes
@@ -83,6 +87,8 @@ services:
       - /data
       - -m
       - "8222"
+      - -auth
+      - "${NATS_TOKEN:-smsg-dev-nats-token}"
       - -cluster
       - nats://0.0.0.0:6222
       - -routes
@@ -118,7 +124,9 @@ services:
     <<: *smsg-common
     environment:
       SMSG_NODE_ID: smsg-1
-      SMSG_ADMIN_TOKEN: ${SMSG_ADMIN_TOKEN:-change-me-to-a-strong-random-token}
+      SMSG_ADMIN_TOKEN: ${SMSG_ADMIN_TOKEN:-}
+      SMSG_POSTGRES_URL: postgres://smsg:${POSTGRES_PASSWORD:-smsg}@postgres:5432/smsg
+      SMSG_NATS_TOKEN: ${NATS_TOKEN:-smsg-dev-nats-token}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - ./config/smsg-cluster.toml:/etc/smsg/smsg.toml:ro
@@ -128,7 +136,9 @@ services:
     <<: *smsg-common
     environment:
       SMSG_NODE_ID: smsg-2
-      SMSG_ADMIN_TOKEN: ${SMSG_ADMIN_TOKEN:-change-me-to-a-strong-random-token}
+      SMSG_ADMIN_TOKEN: ${SMSG_ADMIN_TOKEN:-}
+      SMSG_POSTGRES_URL: postgres://smsg:${POSTGRES_PASSWORD:-smsg}@postgres:5432/smsg
+      SMSG_NATS_TOKEN: ${NATS_TOKEN:-smsg-dev-nats-token}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - ./config/smsg-cluster.toml:/etc/smsg/smsg.toml:ro
@@ -154,7 +164,7 @@ services:
       - smsg-2
 
   # -------------------------------------------------------------------------
-  # Prometheus Metrics Scraper
+  # Prometheus Metrics Scraper (loopback-only on host)
   # -------------------------------------------------------------------------
   prometheus:
     image: prom/prometheus:v3.2.1
@@ -162,7 +172,7 @@ services:
     networks:
       - smsg-net
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus

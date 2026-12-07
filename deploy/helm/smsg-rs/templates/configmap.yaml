@@ -66,6 +66,7 @@ data:
     smpp_receipt_on_success_submit_sm_resp = {{ .Values.config.compat.smppReceiptOnSuccessSubmitSmResp }}
     billing_http = {{ .Values.config.compat.billingHttp }}
     billing_smpps = {{ .Values.config.compat.billingSmpps }}
+    refund_on_permanent_failure = {{ .Values.config.compat.refundOnPermanentFailure }}
 
     [logging]
     level = {{ .Values.config.logging.level | quote }}

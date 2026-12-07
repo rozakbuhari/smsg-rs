@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "smsg-rs.fullname" . }}-admin
+  labels:
+    {{- include "smsg-rs.labels" . | nindent 4 }}
+    app.kubernetes.io/component: admin
+  {{- with .Values.adminService.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  # Always ClusterIP so Admin API and Web UI (:8991) are never exposed via
+  # LoadBalancer/NodePort when service.type is changed on the client Service.
+  type: ClusterIP
+  selector:
+    {{- include "smsg-rs.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: admin
+      port: {{ .Values.ports.admin }}
+      targetPort: admin
+      protocol: TCP

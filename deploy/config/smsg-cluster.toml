@@ -20,9 +20,13 @@ max_unauthenticated_conns = 256
 bind = "0.0.0.0:50051"
 
 [admin]
-bind = "0.0.0.0:8991"
-# Override in production via SMSG_ADMIN_TOKEN environment variable.
-token = "change-me-to-a-strong-random-token"
+# Bind Admin API/UI to loopback by default; only bind to a private interface
+# inside an isolated VPC/mesh behind mTLS/NetworkPolicy if remote access is needed.
+bind = "127.0.0.1:8991"
+# MUST override in production via SMSG_ADMIN_TOKEN environment variable (never
+# ship a static secret in version-controlled config). Placeholder kept non-empty
+# only so offline `smsg config check` validation succeeds without env vars.
+token = "REPLACE_VIA_SMSG_ADMIN_TOKEN_ENV"
 insecure_dev_admin = false
 
 [cluster]
@@ -33,7 +37,15 @@ nats_urls = [
     "nats://nats-2:4222",
     "nats://nats-3:4222",
 ]
-postgres_url = "postgres://smsg:smsg@postgres:5432/smsg"
+# Structured NATS authentication & TLS (prefer env var SMSG_NATS_TOKEN over inline token):
+# nats_token = ""
+# nats_username = ""
+# nats_password = ""
+# nats_creds_path = "/etc/smsg/nats.creds"
+# nats_tls_enabled = false
+# nats_tls_ca_cert = "/etc/smsg/tls/nats-ca.crt"
+# Password MUST be injected via SMSG_POSTGRES_URL environment variable (never hardcoded here).
+postgres_url = "postgres://smsg@postgres:5432/smsg"
 stream_replicas = 3
 lease_ttl_secs = 15
 credit_lease_chunk = 100
@@ -41,6 +53,9 @@ credit_lease_chunk = 100
 [security]
 allow_private_webhooks = false
 allowed_webhook_cidrs = []
+# CIDRs of trusted reverse proxies (e.g. HAProxy/NLB) allowed to supply client IPs via
+# X-Forwarded-For / X-Real-IP / PROXY protocol v2.
+# trusted_proxies = ["172.16.0.0/12"]
 # Optional HMAC-SHA256 shared secret for signing outbound DLR, MO, and interceptor webhooks.
 # Override in production via SMSG_WEBHOOK_SIGNING_SECRET environment variable.
 # webhook_signing_secret = "change-me-to-a-strong-webhook-secret"
@@ -53,6 +68,9 @@ dlr_pdu_mode = "deliver_sm"
 smpp_receipt_on_success_submit_sm_resp = false
 billing_http = true
 billing_smpps = true
+# Refund upfront charge and submit_sm_count on permanent carrier rejection,
+# validity expiry, or dead-lettering (set false for legacy Jasmin no-refund parity).
+refund_on_permanent_failure = true
 
 [logging]
 level = "info"
