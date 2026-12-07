@@ -8,20 +8,23 @@ pub mod routable;
 pub mod trace;
 pub mod user;
 
-pub use auth::{AuthCache, AuthSuccess};
+pub use auth::{AuthCache, AuthSuccess, DEFAULT_LOCKOUT_DURATION, MAX_LOCKOUT_MULTIPLIER};
 pub use connector::{
-    BindMode, CustomTlv, DlrMsgIdBase, HttpConnector, HttpMethod, MoConnectorRef, SmppClientConfig,
-    SmppTlsConfig, TlvRule, TlvValueType, detect_ton_npi,
+    AddressValidationError, BindMode, CustomTlv, DlrMsgIdBase, HttpConnector, HttpMethod,
+    MAX_ALPHANUMERIC_SENDER_SEPTETS, MAX_SMPP_ADDR_OCTETS, MoConnectorRef,
+    RedactedSmppClientConfig, SmppClientConfig, SmppTlsConfig, TlvRule, TlvValueType,
+    detect_and_normalize_ton_npi, detect_ton_npi, gsm7_septet_len, normalize_wire_address,
+    resolve_address_ton_npi, strip_e164_plus, validate_smpp_address,
 };
 pub use error::{GatewayError, smpp_status};
 pub use group::Group;
 pub use ids::{Cid, Fid, Gid, IdError, Uid, validate_username};
-pub use money::Money;
+pub use money::{BillingPolicy, Money, default_refund_on_permanent_failure};
 pub use routable::{DlrLevel, PduParamLocks, RoutableMo, RoutableMt};
 pub use trace::{TRACEPARENT_HEADER, TraceContext};
 pub use user::{
     CompiledValueFilters, MtAuthorizations, MtCredential, MtDefaults, MtQuotas, MtValueFilters,
-    PasswordHash, SmppsCredential, User,
+    PasswordHash, RedactedUser, SmppsCredential, User,
 };
 
 #[cfg(test)]
@@ -125,5 +128,259 @@ mod tests {
     fn smpp_client_config_auto_detect_ton_npi_defaults_false() {
         let cfg = SmppClientConfig::new(Cid::new("smpp_01").unwrap(), "127.0.0.1", 2775);
         assert!(!cfg.auto_detect_ton_npi);
+        assert!(cfg.send_more_messages_to_send);
+        assert!(cfg.apply_ton_npi_on_unknown);
+    }
+
+    #[test]
+    fn smpp_client_config_new_flags_serde_default_true() {
+        let cfg = SmppClientConfig::new(Cid::new("smpp_01").unwrap(), "127.0.0.1", 2775);
+        let mut val = serde_json::to_value(&cfg).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.remove("send_more_messages_to_send");
+        obj.remove("apply_ton_npi_on_unknown");
+
+        let decoded: SmppClientConfig = serde_json::from_value(val).unwrap();
+        assert!(decoded.send_more_messages_to_send);
+        assert!(decoded.apply_ton_npi_on_unknown);
+
+        let mut val_false = serde_json::to_value(&cfg).unwrap();
+        val_false["send_more_messages_to_send"] = serde_json::json!(false);
+        val_false["apply_ton_npi_on_unknown"] = serde_json::json!(false);
+        let decoded_false: SmppClientConfig = serde_json::from_value(val_false).unwrap();
+        assert!(!decoded_false.send_more_messages_to_send);
+        assert!(!decoded_false.apply_ton_npi_on_unknown);
+    }
+
+    #[test]
+    fn address_normalization_and_validation_rules() {
+        // E.164 leading '+' stripping
+        assert_eq!(strip_e164_plus("+628123456789"), "628123456789");
+        assert_eq!(strip_e164_plus("628123456789"), "628123456789");
+        assert_eq!(strip_e164_plus("+ACME"), "+ACME");
+        assert_eq!(strip_e164_plus("+"), "+");
+
+        // normalize_wire_address strips '+' only for TON=1 E.164 digits
+        assert_eq!(normalize_wire_address("+628123456789", 1), "628123456789");
+        assert_eq!(normalize_wire_address("+628123456789", 5), "+628123456789");
+
+        // detect_and_normalize_ton_npi strips '+' when detecting (1, 1)
+        assert_eq!(detect_and_normalize_ton_npi(""), ("", 0, 0));
+        assert_eq!(
+            detect_and_normalize_ton_npi("+628123456789"),
+            ("628123456789", 1, 1)
+        );
+        assert_eq!(
+            detect_and_normalize_ton_npi("628123456789"),
+            ("628123456789", 1, 1)
+        );
+        assert_eq!(detect_and_normalize_ton_npi("9988"), ("9988", 2, 1));
+        assert_eq!(detect_and_normalize_ton_npi("ACME-OTP"), ("ACME-OTP", 5, 0));
+
+        // Empty source_addr resolves to (0, 0), never (2, 1)
+        assert_eq!(resolve_address_ton_npi("", 2, 1, false), ("", 0, 0));
+        assert_eq!(resolve_address_ton_npi("", 2, 1, true), ("", 0, 0));
+        assert_eq!(
+            resolve_address_ton_npi("+628123456789", 1, 1, false),
+            ("628123456789", 1, 1)
+        );
+        assert_eq!(resolve_address_ton_npi("ACME", 2, 1, true), ("ACME", 5, 0));
+
+        // Validation: empty, NUL, 20-octet cap, TON=5 11-septet GSM-7 rules
+        assert!(validate_smpp_address("", 0, true).is_ok());
+        assert_eq!(
+            validate_smpp_address("", 1, false),
+            Err(AddressValidationError::Empty)
+        );
+        assert_eq!(
+            validate_smpp_address("628\x00123", 1, false),
+            Err(AddressValidationError::ContainsNul)
+        );
+        assert!(validate_smpp_address(&"1".repeat(20), 1, false).is_ok());
+        assert_eq!(
+            validate_smpp_address(&"1".repeat(21), 1, false),
+            Err(AddressValidationError::TooLong { len: 21, max: 20 })
+        );
+
+        // TON=5 alphanumeric sender validation
+        assert_eq!(gsm7_septet_len("ACME-OTP-01"), Ok(11));
+        assert!(validate_smpp_address("ACME-OTP-01", 5, true).is_ok());
+        assert_eq!(
+            validate_smpp_address("ACME-OTP-012", 5, true),
+            Err(AddressValidationError::AlphanumericTooLong {
+                septets: 12,
+                max: 11
+            })
+        );
+        // Extension char '€' counts as 2 septets
+        assert_eq!(gsm7_septet_len("BANK€12345"), Ok(11));
+        assert!(validate_smpp_address("BANK€12345", 5, true).is_ok());
+        assert_eq!(
+            validate_smpp_address("BANK€123456", 5, true),
+            Err(AddressValidationError::AlphanumericTooLong {
+                septets: 12,
+                max: 11
+            })
+        );
+        // Non-GSM-7 char rejected on TON=5
+        assert_eq!(
+            validate_smpp_address("BANK🚀", 5, true),
+            Err(AddressValidationError::AlphanumericNonGsm7 {
+                ch: '🚀',
+                code: '🚀' as u32
+            })
+        );
+    }
+
+    #[test]
+    fn billing_policy_defaults_refund_on_permanent_failure_true() {
+        assert!(default_refund_on_permanent_failure());
+        assert!(BillingPolicy::default().refund_on_permanent_failure);
+
+        let from_empty: BillingPolicy = serde_json::from_str("{}").unwrap();
+        assert!(from_empty.refund_on_permanent_failure);
+
+        let opt_out: BillingPolicy =
+            serde_json::from_str(r#"{"refund_on_permanent_failure":false}"#).unwrap();
+        assert!(!opt_out.refund_on_permanent_failure);
+    }
+
+    #[test]
+    fn pdu_param_locks_supports_source_and_destination_addr() {
+        assert_eq!(
+            PduParamLocks::from_param_name("source_addr"),
+            Some(PduParamLocks::SOURCE_ADDR)
+        );
+        assert_eq!(
+            PduParamLocks::from_param_name("destination_addr"),
+            Some(PduParamLocks::DESTINATION_ADDR)
+        );
+        assert_eq!(
+            PduParamLocks::from_param_name("source_addr_ton"),
+            Some(PduParamLocks::SOURCE_ADDR_TON)
+        );
+        assert_eq!(PduParamLocks::from_param_name("nonexistent_param"), None);
+
+        let locks = PduParamLocks::SOURCE_ADDR | PduParamLocks::DESTINATION_ADDR;
+        assert!(locks.contains(PduParamLocks::SOURCE_ADDR));
+        assert!(locks.contains(PduParamLocks::DESTINATION_ADDR));
+        assert!(!locks.contains(PduParamLocks::VALIDITY_PERIOD));
+    }
+
+    #[test]
+    fn redacted_user_and_connector_dtos_omit_secrets() {
+        let uid = Uid::new("u1").unwrap();
+        let gid = Gid::new("g1").unwrap();
+        let user = User::new(
+            uid,
+            gid,
+            "alice",
+            PasswordHash::from_legacy_md5_plain("top-secret-pass"),
+        );
+
+        // Raw User still round-trips PasswordHash for internal persistence
+        let raw_user_json = serde_json::to_string(&user).unwrap();
+        assert!(raw_user_json.contains("password"));
+        let decoded_user: User = serde_json::from_str(&raw_user_json).unwrap();
+        assert_eq!(decoded_user, user);
+
+        // RedactedUser omits password entirely
+        let redacted_user = user.redacted();
+        assert_eq!(RedactedUser::from(&user), redacted_user);
+        let redacted_user_val = serde_json::to_value(&redacted_user).unwrap();
+        assert!(redacted_user_val.get("password").is_none());
+        assert_eq!(redacted_user_val["username"], "alice");
+        assert_eq!(redacted_user_val["uid"], "u1");
+
+        // SmppClientConfig raw round-trip vs RedactedSmppClientConfig
+        let mut cfg = SmppClientConfig::new(Cid::new("smpp_01").unwrap(), "127.0.0.1", 2775);
+        cfg.password = compact_str::CompactString::new("carrier-s3cr3t!");
+        let raw_cfg_json = serde_json::to_string(&cfg).unwrap();
+        assert!(raw_cfg_json.contains("carrier-s3cr3t!"));
+
+        let redacted_cfg = cfg.redacted();
+        assert_eq!(RedactedSmppClientConfig::from(&cfg), redacted_cfg);
+        assert!(redacted_cfg.password_set);
+        let redacted_cfg_json = serde_json::to_string(&redacted_cfg).unwrap();
+        assert!(!redacted_cfg_json.contains("carrier-s3cr3t!"));
+        let redacted_cfg_val = serde_json::to_value(&redacted_cfg).unwrap();
+        assert!(redacted_cfg_val.get("password").is_none());
+        assert_eq!(redacted_cfg_val["password_set"], true);
+
+        cfg.password = compact_str::CompactString::default();
+        assert!(!cfg.redacted().password_set);
+    }
+
+    #[tokio::test]
+    async fn auth_cache_throttles_unknown_probes_with_exponential_lockout() {
+        use std::time::Duration;
+
+        assert_eq!(DEFAULT_LOCKOUT_DURATION, Duration::from_secs(30));
+
+        let cache = AuthCache::with_lockout(100, 2, 2, Duration::from_millis(60));
+        let ip: IpAddr = "203.0.113.10".parse().unwrap();
+
+        assert!(!cache.is_ip_blocked(ip));
+        // 2 failures allowed within quota/sec
+        assert!(!cache.record_auth_failure(ip));
+        assert!(!cache.record_auth_failure(ip));
+        // 3rd trips 1st strike (60ms lockout)
+        assert!(cache.record_auth_failure(ip));
+        assert!(cache.is_ip_blocked(ip));
+
+        // Even a valid user on cache miss is blocked while IP is locked out
+        let user = User::new(
+            Uid::new("u1").unwrap(),
+            Gid::new("g1").unwrap(),
+            "alice",
+            PasswordHash::from_legacy_md5_plain("secret"),
+        );
+        assert!(
+            cache
+                .verify(&user, true, "secret", Some(ip))
+                .await
+                .is_none()
+        );
+
+        // After 1st lockout expires (~75ms), IP is unblocked
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        assert!(!cache.is_ip_blocked(ip));
+
+        // Trigger 2nd strike -> 2x base_lockout (120ms)
+        let mut tripped = false;
+        for _ in 0..5 {
+            if cache.record_auth_failure(ip) {
+                tripped = true;
+                break;
+            }
+        }
+        assert!(tripped);
+        assert!(cache.is_ip_blocked(ip));
+
+        // At 75ms it MUST still be blocked (proves exponential backoff > 60ms base)
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        assert!(cache.is_ip_blocked(ip));
+
+        // After full 120ms (+margin) it unblocks
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        assert!(!cache.is_ip_blocked(ip));
+    }
+
+    #[tokio::test]
+    async fn auth_cache_prunes_stale_failure_limiter_entries() {
+        use std::net::Ipv4Addr;
+        use std::time::Duration;
+
+        // 1000 failures/sec quota -> 1ms replenishment period so entries become stale quickly.
+        let cache = AuthCache::with_lockout(16, 2, 1000, Duration::from_millis(50));
+        for i in 1u8..=30 {
+            let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, i));
+            cache.record_auth_failure(ip);
+        }
+        assert!(cache.failure_limiter_len() > 0);
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        cache.prune_failure_limiter();
+        assert_eq!(cache.failure_limiter_len(), 0);
     }
 }

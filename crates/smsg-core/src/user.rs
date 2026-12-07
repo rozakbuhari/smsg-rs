@@ -244,4 +244,49 @@ impl User {
             smpps: SmppsCredential::default(),
         }
     }
+
+    /// Returns a redacted Admin/API view of this user with `password` (`PasswordHash`) omitted.
+    pub fn redacted(&self) -> RedactedUser {
+        RedactedUser::from(self)
+    }
+}
+
+/// Redacted public/admin API view of [`User`] that omits `password` (`PasswordHash`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RedactedUser {
+    pub uid: Uid,
+    pub gid: Gid,
+    pub username: CompactString,
+    pub enabled: bool,
+    pub auth_epoch: u64,
+    pub mt: MtCredential,
+    pub smpps: SmppsCredential,
+}
+
+impl From<&User> for RedactedUser {
+    fn from(user: &User) -> Self {
+        Self {
+            uid: user.uid.clone(),
+            gid: user.gid.clone(),
+            username: user.username.clone(),
+            enabled: user.enabled,
+            auth_epoch: user.auth_epoch,
+            mt: user.mt.clone(),
+            smpps: user.smpps.clone(),
+        }
+    }
+}
+
+impl From<User> for RedactedUser {
+    fn from(user: User) -> Self {
+        Self {
+            uid: user.uid,
+            gid: user.gid,
+            username: user.username,
+            enabled: user.enabled,
+            auth_epoch: user.auth_epoch,
+            mt: user.mt,
+            smpps: user.smpps,
+        }
+    }
 }

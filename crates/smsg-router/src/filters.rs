@@ -308,23 +308,22 @@ impl CompiledFilter {
             Self::SourceAddr(re) => re.is_match(ctx.source_addr),
             Self::DestinationAddr(re) => re.is_match(ctx.destination_addr),
             Self::ShortMessage(re) => {
-                let lossy = String::from_utf8_lossy(ctx.short_message);
-                re.is_match(&lossy)
+                let decoded = decode_short_message_for_filter(ctx);
+                re.is_match(&decoded)
             }
             Self::DateInterval { start, end } => {
                 let d = ctx.datetime.date_naive();
                 d >= *start && d <= *end
             }
             Self::TimeInterval { start, end } => {
-                let t = ctx.datetime.time();
-                t >= *start && t <= *end
+                matches_time_interval(ctx.datetime.time(), *start, *end)
             }
             Self::Tag(tag) => ctx.tags.iter().any(|t| t == tag),
             Self::Not(inner) => !inner.matches(ctx),
             Self::Any(list) => list.iter().any(|f| f.matches(ctx)),
             Self::PrefixList(prefixes) => prefixes
                 .iter()
-                .any(|p| ctx.destination_addr.starts_with(p.as_str())),
+                .any(|p| prefix_matches_dst(ctx.destination_addr, p.as_str())),
             Self::Length { min, max } => {
                 let len = ctx.short_message.len();
                 min.is_none_or(|m| len >= m) && max.is_none_or(|m| len <= m)
@@ -345,6 +344,41 @@ impl CompiledFilter {
     }
 }
 
+/// Decodes `ctx.short_message` according to `ctx.data_coding` so `ShortMessage` regexes
+/// match UCS-2 / UTF-16BE (`coding=8`, e.g. Arabic/Persian) and GSM-7 special characters
+/// (`@`, `$`, `_`, `€`) accurately (`jookies/jasmin#320`, `#1245`).
+#[inline]
+pub(crate) fn decode_short_message_for_filter(ctx: &FilterContext<'_>) -> String {
+    smsg_sms::coding::decode_text(ctx.short_message, ctx.data_coding)
+}
+
+/// Evaluates an inclusive time-of-day interval, including midnight-wrapping intervals
+/// where `start > end` (e.g. `22:00:00..=06:00:00`).
+#[inline]
+fn matches_time_interval(t: NaiveTime, start: NaiveTime, end: NaiveTime) -> bool {
+    if start <= end {
+        t >= start && t <= end
+    } else {
+        t >= start || t <= end
+    }
+}
+
+/// Matches a `PrefixList` entry against `dst`, normalizing a single leading `'+'`
+/// on `dst` when `prefix` is a non-empty ASCII digit prefix (consistent with `DigitTrie`).
+#[inline]
+pub(crate) fn prefix_matches_dst(dst: &str, prefix: &str) -> bool {
+    if dst.starts_with(prefix) {
+        return true;
+    }
+    if !prefix.is_empty()
+        && prefix.bytes().all(|b| b.is_ascii_digit())
+        && let Some(stripped) = dst.strip_prefix('+')
+    {
+        return stripped.starts_with(prefix);
+    }
+    false
+}
+
 #[inline]
 fn matches_quota_threshold(
     submit_sm_count_lte: Option<u64>,
@@ -363,9 +397,10 @@ fn matches_quota_threshold(
 
 /// Naive reference evaluator for a single `FilterDef` against a `FilterContext`.
 ///
-/// Implements exact Jasmin semantics (prefix-anchored regexes, lossy UTF-8 short_message
-/// matching, inclusive date/time intervals) and serves as the ground-truth oracle for
-/// `proptest` equivalence verification against `CompiledTable`.
+/// Implements exact Jasmin semantics (prefix-anchored regexes, `data_coding`-aware
+/// `short_message` decoding, inclusive date/time intervals including midnight wrap)
+/// and serves as the ground-truth oracle for `proptest` equivalence verification
+/// against `CompiledTable`.
 pub fn eval_filter(filter: &FilterDef, ctx: &FilterContext<'_>) -> bool {
     match filter {
         FilterDef::Transparent => true,
@@ -380,8 +415,8 @@ pub fn eval_filter(filter: &FilterDef, ctx: &FilterContext<'_>) -> bool {
             .unwrap_or(false),
         FilterDef::ShortMessage(pat) => compile_anchored_regex(pat)
             .map(|re| {
-                let lossy = String::from_utf8_lossy(ctx.short_message);
-                re.is_match(&lossy)
+                let decoded = decode_short_message_for_filter(ctx);
+                re.is_match(&decoded)
             })
             .unwrap_or(false),
         FilterDef::DateInterval { start, end } => {
@@ -389,15 +424,14 @@ pub fn eval_filter(filter: &FilterDef, ctx: &FilterContext<'_>) -> bool {
             d >= *start && d <= *end
         }
         FilterDef::TimeInterval { start, end } => {
-            let t = ctx.datetime.time();
-            t >= *start && t <= *end
+            matches_time_interval(ctx.datetime.time(), *start, *end)
         }
         FilterDef::Tag(tag) => ctx.tags.iter().any(|t| t == tag),
         FilterDef::Not(inner) => !eval_filter(inner, ctx),
         FilterDef::Any(list) => list.iter().any(|f| eval_filter(f, ctx)),
         FilterDef::PrefixList(prefixes) => prefixes
             .iter()
-            .any(|p| ctx.destination_addr.starts_with(p.as_str())),
+            .any(|p| prefix_matches_dst(ctx.destination_addr, p.as_str())),
         FilterDef::Length { min, max } => {
             let len = ctx.short_message.len();
             min.is_none_or(|m| len >= m) && max.is_none_or(|m| len <= m)

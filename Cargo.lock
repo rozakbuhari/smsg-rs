@@ -3448,6 +3448,7 @@ dependencies = [
  "rand 0.9.5",
  "regex",
  "serde",
+ "serde_json",
  "smallvec",
  "subtle",
  "thiserror",
@@ -3580,6 +3581,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "smsg-core",
+ "smsg-sms",
  "thiserror",
 ]
 

@@ -1,4 +1,7 @@
-use crate::filters::{CompiledFilter, FilterContext, FilterDef, RouterError, anchor_pattern};
+use crate::filters::{
+    CompiledFilter, FilterContext, FilterDef, RouterError, anchor_pattern,
+    decode_short_message_for_filter,
+};
 use crate::routes::{MoRoute, MoRouteKind, MtRoute, MtRouteKind, RouteEntry, WeightedTarget};
 use compact_str::CompactString;
 use radix_trie::{Trie, TrieCommon};
@@ -100,14 +103,16 @@ impl DigitTrie {
         true
     }
 
-    /// Walks `dst` along ASCII digit bytes and invokes `f` for every matched node's bitmap.
+    /// Walks `dst` along ASCII digit bytes (normalizing a single leading `'+'` for E.164
+    /// addresses such as `"+628..."`) and invokes `f` for every matched node's bitmap.
     #[inline]
     pub fn for_each_match<'a>(&'a self, dst: &str, mut f: impl FnMut(&'a RoaringBitmap)) {
         if self.bitmaps.is_empty() {
             return;
         }
+        let normalized = dst.strip_prefix('+').unwrap_or(dst);
         let mut cur = 0usize;
-        for b in dst.bytes() {
+        for b in normalized.bytes() {
             if !b.is_ascii_digit() {
                 break;
             }
@@ -407,8 +412,8 @@ impl<R> CompiledTable<R> {
         }
 
         if !self.msg_regex_set.is_empty() && self.msg_regex_set.min_route_id < best_id {
-            let lossy = String::from_utf8_lossy(ctx.short_message);
-            self.scan_regex_bucket(&self.msg_regex_set, &lossy, ctx, &mut best_id);
+            let decoded = decode_short_message_for_filter(ctx);
+            self.scan_regex_bucket(&self.msg_regex_set, &decoded, ctx, &mut best_id);
         }
 
         if best_id == u32::MAX {
