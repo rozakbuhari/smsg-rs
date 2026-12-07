@@ -4,19 +4,21 @@ use crate::session::tls::{build_client_tls_config, parse_server_name};
 use crate::session::window::Window;
 use crate::status::{CommandId, CommandStatus};
 use bytes::BytesMut;
-use governor::clock::DefaultClock;
+use governor::clock::{Clock, DefaultClock};
 use governor::state::{InMemoryState, NotKeyed};
 use governor::{Quota, RateLimiter};
 use rand::Rng;
 use smsg_core::{BindMode, SmppClientConfig};
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 use tokio_util::codec::{Decoder, Encoder};
 use tokio_util::sync::CancellationToken;
@@ -25,6 +27,9 @@ use tracing::{debug, info, warn};
 type DirectRateLimiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;
 
 const WRITE_COALESCE_BATCH: usize = 128;
+const MAX_RECONNECT_BACKOFF_SECS: u64 = 300;
+const AUTH_ERROR_MIN_BACKOFF_SECS: u64 = 60;
+const UNBIND_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -172,6 +177,37 @@ enum ClientCmd {
     Unbind,
 }
 
+struct PendingEntry {
+    expected_resp: Option<CommandId>,
+    kind: PendingKind,
+}
+
+impl PendingEntry {
+    fn request(
+        expected_resp: Option<CommandId>,
+        reply: oneshot::Sender<Result<Pdu, SmppClientError>>,
+    ) -> Self {
+        Self {
+            expected_resp,
+            kind: PendingKind::Request(reply),
+        }
+    }
+
+    fn enquire_link() -> Self {
+        Self {
+            expected_resp: Some(CommandId::EnquireLinkResp),
+            kind: PendingKind::EnquireLink,
+        }
+    }
+
+    fn unbind() -> Self {
+        Self {
+            expected_resp: Some(CommandId::UnbindResp),
+            kind: PendingKind::Unbind,
+        }
+    }
+}
+
 enum PendingKind {
     Request(oneshot::Sender<Result<Pdu, SmppClientError>>),
     EnquireLink,
@@ -185,6 +221,8 @@ pub struct SmppClientHandle {
     stats: Arc<SmppClientStats>,
     state_rx: watch::Receiver<SmppClientState>,
     cancel: CancellationToken,
+    unbind_requested: Arc<AtomicBool>,
+    unbind_notify: Arc<Notify>,
 }
 
 impl SmppClientHandle {
@@ -248,6 +286,8 @@ impl SmppClientHandle {
 
     /// Requests a graceful SMPP `unbind` and stops the client actor.
     pub async fn unbind(&self) {
+        self.unbind_requested.store(true, Ordering::Release);
+        self.unbind_notify.notify_one();
         let _ = self.cmd_tx.send(ClientCmd::Unbind).await;
     }
 
@@ -319,7 +359,11 @@ pub struct SmppClientSession {
     stats: Arc<SmppClientStats>,
     state_tx: watch::Sender<SmppClientState>,
     cancel: CancellationToken,
+    unbind_requested: Arc<AtomicBool>,
+    unbind_notify: Arc<Notify>,
     limiter: Option<DirectRateLimiter>,
+    interface_version: u8,
+    connect_timeout: Duration,
 }
 
 impl SmppClientSession {
@@ -334,14 +378,19 @@ impl SmppClientSession {
         let stats = Arc::new(SmppClientStats::new(max_window));
         let (state_tx, state_rx) = watch::channel(SmppClientState::Disconnected);
         let cancel = CancellationToken::new();
+        let unbind_requested = Arc::new(AtomicBool::new(false));
+        let unbind_notify = Arc::new(Notify::new());
 
         let limiter = build_rate_limiter(config.submit_throughput);
+        let connect_timeout = Duration::from_secs(config.bind_timeout_secs.max(1));
 
         let handle = SmppClientHandle {
             cmd_tx,
             stats: stats.clone(),
             state_rx,
             cancel: cancel.clone(),
+            unbind_requested: unbind_requested.clone(),
+            unbind_notify: unbind_notify.clone(),
         };
 
         let session = Self {
@@ -351,10 +400,26 @@ impl SmppClientSession {
             stats,
             state_tx,
             cancel,
+            unbind_requested,
+            unbind_notify,
             limiter,
+            interface_version: 0x34,
+            connect_timeout,
         };
 
         (session, handle, inbound_rx)
+    }
+
+    /// Configures the SMPP `interface_version` advertised in `bind_*` PDUs (default `0x34`; e.g. `0x50` for SMPP v5.0).
+    pub fn with_interface_version(mut self, version: u8) -> Self {
+        self.interface_version = version;
+        self
+    }
+
+    /// Configures the TCP connect and TLS handshake timeout (defaults to `config.bind_timeout_secs`).
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout.max(Duration::from_millis(1));
+        self
     }
 
     /// Spawns the client actor on the current Tokio runtime with full TCP/TLS auto-reconnect.
@@ -378,9 +443,9 @@ impl SmppClientSession {
 
     /// Runs the connect -> bind -> active -> jittered-reconnect loop until cancelled or unbound.
     pub async fn run_forever(mut self) {
-        let mut was_ever_bound = false;
+        let mut consecutive_failures: u32 = 0;
         loop {
-            if self.cancel.is_cancelled() {
+            if self.cancel.is_cancelled() || self.unbind_requested.load(Ordering::Acquire) {
                 break;
             }
             self.set_state(SmppClientState::Connecting);
@@ -388,7 +453,16 @@ impl SmppClientSession {
 
             let connect_res = tokio::select! {
                 _ = self.cancel.cancelled() => break,
-                res = TcpStream::connect(&addr) => res,
+                _ = self.unbind_notify.notified() => break,
+                res = tokio::time::timeout(self.connect_timeout, TcpStream::connect(&addr)) => {
+                    match res {
+                        Ok(r) => r,
+                        Err(_) => Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "SMPP client TCP connect timed out",
+                        )),
+                    }
+                }
             };
 
             let stream = match connect_res {
@@ -402,10 +476,13 @@ impl SmppClientSession {
                     if !self.config.reconnect_on_failure {
                         break;
                     }
-                    if !self
-                        .sleep_jittered(self.config.reconnect_on_failure_delay_secs)
-                        .await
-                    {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    let delay_secs = compute_reconnect_delay_secs(
+                        self.config.reconnect_on_failure_delay_secs,
+                        consecutive_failures,
+                        false,
+                    );
+                    if !self.sleep_jittered(delay_secs).await {
                         break;
                     }
                     continue;
@@ -418,11 +495,23 @@ impl SmppClientSession {
                 {
                     Ok((tls_cfg, server_name)) => {
                         let connector = TlsConnector::from(tls_cfg);
-                        match connector.connect(server_name, stream).await {
-                            Ok(tls_stream) => self.run_on_stream(tls_stream).await,
-                            Err(err) => {
+                        let tls_res = tokio::select! {
+                            _ = self.cancel.cancelled() => break,
+                            _ = self.unbind_notify.notified() => break,
+                            res = tokio::time::timeout(
+                                self.connect_timeout,
+                                connector.connect(server_name, stream),
+                            ) => res,
+                        };
+                        match tls_res {
+                            Ok(Ok(tls_stream)) => self.run_on_stream(tls_stream).await,
+                            Ok(Err(err)) => {
                                 warn!(cid = %self.config.cid, error = %err, "SMPP client TLS handshake failed");
                                 Err(SmppClientError::Tls(err.to_string()))
+                            }
+                            Err(_) => {
+                                warn!(cid = %self.config.cid, "SMPP client TLS handshake timed out");
+                                Err(SmppClientError::Tls("TLS handshake timed out".into()))
                             }
                         }
                     }
@@ -437,35 +526,45 @@ impl SmppClientSession {
 
             let graceful_stop = matches!(session_outcome, Ok(true));
             let bound_this_time = session_outcome.is_ok();
-            if bound_this_time {
-                was_ever_bound = true;
-            }
+            let is_auth_error = matches!(
+                session_outcome,
+                Err(SmppClientError::BindFailed(
+                    CommandStatus::EsmeRinvpaswd | CommandStatus::EsmeRinvsysid
+                ))
+            );
 
             self.stats
                 .disconnected_count
                 .fetch_add(1, Ordering::Relaxed);
             self.set_state(SmppClientState::Disconnected);
 
-            if graceful_stop || self.cancel.is_cancelled() {
+            if graceful_stop
+                || self.cancel.is_cancelled()
+                || self.unbind_requested.load(Ordering::Acquire)
+            {
                 break;
             }
 
-            let (should_reconnect, base_delay) = if was_ever_bound {
+            let (should_reconnect, delay_secs) = if bound_this_time {
+                consecutive_failures = 0;
                 (
                     self.config.reconnect_on_loss,
-                    self.config.reconnect_on_loss_delay_secs,
+                    self.config.reconnect_on_loss_delay_secs.max(1),
                 )
             } else {
-                (
-                    self.config.reconnect_on_failure,
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                let delay = compute_reconnect_delay_secs(
                     self.config.reconnect_on_failure_delay_secs,
-                )
+                    consecutive_failures,
+                    is_auth_error,
+                );
+                (self.config.reconnect_on_failure, delay)
             };
 
             if !should_reconnect {
                 break;
             }
-            if !self.sleep_jittered(base_delay).await {
+            if !self.sleep_jittered(delay_secs).await {
                 break;
             }
         }
@@ -478,6 +577,7 @@ impl SmppClientSession {
         let delay = Duration::from_secs_f64((base_secs.max(1) as f64) * jitter);
         tokio::select! {
             _ = self.cancel.cancelled() => false,
+            _ = self.unbind_notify.notified() => false,
             _ = tokio::time::sleep(delay) => true,
         }
     }
@@ -496,18 +596,21 @@ impl SmppClientSession {
         let mut read_buf = BytesMut::with_capacity(8192);
         let mut write_buf = BytesMut::with_capacity(8192);
         let max_window = (self.config.max_window as usize).max(1);
-        let mut window: Window<PendingKind> = Window::new(max_window);
+        let mut window: Window<PendingEntry> = Window::new(max_window);
         let mut aimd = AimdController::new(max_window);
         self.stats
             .effective_window
             .store(max_window as u64, Ordering::Relaxed);
 
-        // Step 1: Send bind request (supporting outbind if server initiates it first).
+        // Step 1: Send bind request.
         let bind_cmd_id = match self.config.bind_mode {
             BindMode::Transmitter => CommandId::BindTransmitter,
             BindMode::Receiver => CommandId::BindReceiver,
             BindMode::Transceiver => CommandId::BindTransceiver,
         };
+        let expected_bind_resp = bind_cmd_id
+            .response_id()
+            .unwrap_or(CommandId::BindTransceiverResp);
         let bind_seq = window.next_sequence();
         let bind_pdu = Pdu::bind_request(
             bind_cmd_id,
@@ -516,7 +619,7 @@ impl SmppClientSession {
                 system_id: self.config.username.clone(),
                 password: self.config.password.clone(),
                 system_type: self.config.system_type.clone(),
-                interface_version: 0x34,
+                interface_version: self.interface_version,
                 addr_ton: self.config.bind_ton,
                 addr_npi: self.config.bind_npi,
                 address_range: self.config.addr_range.clone().unwrap_or_default(),
@@ -534,6 +637,7 @@ impl SmppClientSession {
         loop {
             let maybe_pdu = tokio::select! {
                 _ = self.cancel.cancelled() => return Ok(true),
+                _ = self.unbind_notify.notified() => return Ok(true),
                 _ = &mut bind_deadline => return Err(SmppClientError::BindTimeout),
                 res = read_next_pdu(&mut stream, &mut codec, &mut read_buf, Duration::from_secs(self.config.pdu_read_timeout_secs.max(1))) => res?,
             };
@@ -543,46 +647,92 @@ impl SmppClientSession {
             };
             self.stats.touch_activity();
 
-            if pdu.command_id() == CommandId::Outbind {
-                // Carrier initiated outbind; re-send bind_receiver/transceiver immediately.
-                let seq = window.next_sequence();
-                let req = Pdu::bind_request(
-                    bind_cmd_id,
-                    seq,
-                    BindRequest {
-                        system_id: self.config.username.clone(),
-                        password: self.config.password.clone(),
-                        system_type: self.config.system_type.clone(),
-                        interface_version: 0x34,
-                        addr_ton: self.config.bind_ton,
-                        addr_npi: self.config.bind_npi,
-                        address_range: self.config.addr_range.clone().unwrap_or_default(),
-                    },
-                );
-                codec.encode(&req, &mut write_buf)?;
-                stream.write_all(&write_buf).await?;
-                stream.flush().await?;
-                write_buf.clear();
-                continue;
-            }
-
-            if pdu.command_id().is_bind_response() {
-                if !pdu.command_status().is_ok() {
-                    return Err(SmppClientError::BindFailed(pdu.command_status()));
+            match pdu.command_id() {
+                CommandId::Outbind => {
+                    // We already sent our bind request; do not transmit a duplicate bind.
+                    debug!(
+                        cid = %self.config.cid,
+                        seq = pdu.sequence_number(),
+                        "received outbind while bind already in flight; awaiting bind_resp"
+                    );
                 }
-                let bound_state = match self.config.bind_mode {
-                    BindMode::Transmitter => SmppClientState::BoundTx,
-                    BindMode::Receiver => SmppClientState::BoundRx,
-                    BindMode::Transceiver => SmppClientState::BoundTrx,
-                };
-                self.set_state(bound_state);
-                self.stats.bound_count.fetch_add(1, Ordering::Relaxed);
-                info!(cid = %self.config.cid, state = ?bound_state, "SMPP client bound");
-                break;
+                CommandId::GenericNack => {
+                    if pdu.sequence_number() == 0 || pdu.sequence_number() == bind_seq {
+                        return Err(SmppClientError::BindFailed(pdu.command_status()));
+                    }
+                }
+                cmd if cmd == expected_bind_resp => {
+                    if pdu.sequence_number() != bind_seq {
+                        warn!(
+                            cid = %self.config.cid,
+                            expected = bind_seq,
+                            got = pdu.sequence_number(),
+                            "ignoring bind_resp with mismatched sequence_number"
+                        );
+                        continue;
+                    }
+                    if !pdu.command_status().is_ok() {
+                        return Err(SmppClientError::BindFailed(pdu.command_status()));
+                    }
+                    let bound_state = match self.config.bind_mode {
+                        BindMode::Transmitter => SmppClientState::BoundTx,
+                        BindMode::Receiver => SmppClientState::BoundRx,
+                        BindMode::Transceiver => SmppClientState::BoundTrx,
+                    };
+                    self.set_state(bound_state);
+                    self.stats.bound_count.fetch_add(1, Ordering::Relaxed);
+                    info!(cid = %self.config.cid, state = ?bound_state, "SMPP client bound");
+                    break;
+                }
+                cmd if cmd.is_bind_response() => {
+                    if pdu.sequence_number() == bind_seq {
+                        warn!(
+                            cid = %self.config.cid,
+                            expected = %expected_bind_resp,
+                            got = %cmd,
+                            "received wrong bind response command_id for bind_seq"
+                        );
+                        return Err(SmppClientError::BindFailed(CommandStatus::EsmeRinvcmdid));
+                    }
+                }
+                other => {
+                    debug!(cid = %self.config.cid, %other, "ignoring non-bind PDU during bind handshake");
+                }
             }
         }
 
-        // Step 2: Active bound event loop.
+        // Step 2: Active bound event loop. Guaranteed cleanup of `window` and `pending_cmds` on ANY exit.
+        let mut pending_cmds: VecDeque<ClientCmd> = VecDeque::with_capacity(WRITE_COALESCE_BATCH);
+        let res = self
+            .run_bound_loop(
+                &mut stream,
+                &mut codec,
+                &mut read_buf,
+                &mut write_buf,
+                &mut window,
+                &mut aimd,
+                &mut pending_cmds,
+            )
+            .await;
+        fail_window(&mut window, &self.stats);
+        fail_pending_cmds(&mut pending_cmds);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_bound_loop<S>(
+        &mut self,
+        stream: &mut S,
+        codec: &mut SmppCodec,
+        read_buf: &mut BytesMut,
+        write_buf: &mut BytesMut,
+        window: &mut Window<PendingEntry>,
+        aimd: &mut AimdController,
+        pending_cmds: &mut VecDeque<ClientCmd>,
+    ) -> Result<bool, SmppClientError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let elink_period = Duration::from_secs(self.config.enquire_link_interval_secs.max(1));
         let mut elink_interval = tokio::time::interval(elink_period);
         elink_interval.reset();
@@ -596,51 +746,113 @@ impl SmppClientSession {
 
         let mut batch: Vec<ClientCmd> = Vec::with_capacity(WRITE_COALESCE_BATCH);
         let mut unbind_sent = false;
+        let mut unbind_seq: Option<u32> = None;
+        let mut unbind_deadline: Option<Instant> = None;
         let mut graceful = false;
         let mut read_scratch = [0u8; 8192];
-        let mut partial_read_deadline: Option<tokio::time::Instant> = None;
+        let mut partial_read_deadline: Option<Instant> = None;
+        let mut pacing_deadline: Option<Instant> = None;
 
         loop {
-            // Drain any complete PDUs already buffered in `read_buf`.
-            while let Some(pdu) = codec.decode(&mut read_buf)? {
+            // 1. Drain any complete PDUs already buffered in `read_buf`.
+            while let Some(pdu) = codec.decode(read_buf)? {
                 partial_read_deadline = None;
                 self.stats.touch_activity();
                 inactivity_sleep
                     .as_mut()
-                    .reset(tokio::time::Instant::now() + inactivity_dur);
+                    .reset(Instant::now() + inactivity_dur);
 
                 if handle_inbound_pdu(
                     pdu,
-                    &mut window,
-                    &mut aimd,
+                    window,
+                    aimd,
                     &self.stats,
                     &self.inbound_tx,
-                    &mut codec,
-                    &mut write_buf,
+                    codec,
+                    write_buf,
+                    unbind_seq,
                 )? {
-                    // Server initiated unbind or responded to our unbind.
                     if !write_buf.is_empty() {
-                        let _ = stream.write_all(&write_buf).await;
+                        let _ = stream.write_all(write_buf).await;
                         let _ = stream.flush().await;
                         write_buf.clear();
                     }
                     graceful = unbind_sent;
-                    fail_window(&mut window, &self.stats);
                     return Ok(graceful);
                 }
             }
+            // Re-arm partial read deadline if trailing undecoded bytes remain after decoding a frame.
+            if !read_buf.is_empty() && partial_read_deadline.is_none() {
+                partial_read_deadline = Some(Instant::now() + pdu_read_timeout);
+            }
 
+            // 2. Honour immediate unbind requests even if paced or window-full.
+            if !unbind_sent && self.unbind_requested.load(Ordering::Acquire) {
+                initiate_unbind(
+                    &self.stats,
+                    &self.state_tx,
+                    window,
+                    codec,
+                    write_buf,
+                    pending_cmds,
+                    &mut unbind_sent,
+                    &mut unbind_seq,
+                    &mut unbind_deadline,
+                    &mut graceful,
+                )?;
+            }
+
+            // 3. Dispatch ready commands from `pending_cmds` without ever blocking the event loop.
+            if pacing_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                pacing_deadline = None;
+            }
+            if !unbind_sent {
+                dispatch_pending_cmds(
+                    pending_cmds,
+                    window,
+                    aimd,
+                    self.limiter.as_ref(),
+                    &self.stats,
+                    &self.state_tx,
+                    codec,
+                    write_buf,
+                    response_timeout,
+                    &mut pacing_deadline,
+                    &mut unbind_sent,
+                    &mut unbind_seq,
+                    &mut unbind_deadline,
+                    &mut graceful,
+                )?;
+            }
+
+            // 4. Flush any encoded outbound frames BEFORE entering `select!` (and before any pacing wait).
             if !write_buf.is_empty() {
-                stream.write_all(&write_buf).await?;
+                stream.write_all(write_buf).await?;
                 stream.flush().await?;
                 write_buf.clear();
             }
 
             let avail = aimd.current_limit().saturating_sub(window.len());
             let max_batch = avail.min(WRITE_COALESCE_BATCH);
-            let can_accept_cmds = !unbind_sent && max_batch > 0;
+            let can_accept_cmds = !unbind_sent
+                && pending_cmds.is_empty()
+                && pacing_deadline.is_none()
+                && max_batch > 0;
+
             let partial_timeout_fut = async {
                 match partial_read_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let pacing_fut = async {
+                match pacing_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let unbind_timeout_fut = async {
+                match unbind_deadline {
                     Some(deadline) => tokio::time::sleep_until(deadline).await,
                     None => std::future::pending().await,
                 }
@@ -653,29 +865,41 @@ impl SmppClientSession {
                     if !unbind_sent {
                         self.set_state(SmppClientState::Unbinding);
                         let seq = window.next_sequence();
-                        let _ = codec.encode(&Pdu::unbind(seq), &mut write_buf);
-                        let _ = stream.write_all(&write_buf).await;
+                        let _ = codec.encode(&Pdu::unbind(seq), write_buf);
+                        let _ = stream.write_all(write_buf).await;
                         let _ = stream.flush().await;
                         write_buf.clear();
                     }
-                    fail_window(&mut window, &self.stats);
                     return Ok(true);
+                }
+
+                _ = self.unbind_notify.notified(), if !unbind_sent => {
+                    initiate_unbind(
+                        &self.stats,
+                        &self.state_tx,
+                        window,
+                        codec,
+                        write_buf,
+                        pending_cmds,
+                        &mut unbind_sent,
+                        &mut unbind_seq,
+                        &mut unbind_deadline,
+                        &mut graceful,
+                    )?;
                 }
 
                 read_res = stream.read(&mut read_scratch) => {
                     match read_res {
                         Ok(0) => {
-                            fail_window(&mut window, &self.stats);
                             return Ok(graceful);
                         }
                         Ok(n) => {
                             read_buf.extend_from_slice(&read_scratch[..n]);
                             if !read_buf.is_empty() && partial_read_deadline.is_none() {
-                                partial_read_deadline = Some(tokio::time::Instant::now() + pdu_read_timeout);
+                                partial_read_deadline = Some(Instant::now() + pdu_read_timeout);
                             }
                         }
                         Err(err) => {
-                            fail_window(&mut window, &self.stats);
                             return Err(SmppClientError::Io(err));
                         }
                     }
@@ -683,157 +907,68 @@ impl SmppClientSession {
 
                 _ = partial_timeout_fut => {
                     warn!(cid = %self.config.cid, "SMPP client partial PDU read timeout");
-                    fail_window(&mut window, &self.stats);
                     return Ok(false);
+                }
+
+                _ = unbind_timeout_fut => {
+                    debug!(cid = %self.config.cid, "SMPP client unbind response timed out; closing cleanly");
+                    return Ok(true);
                 }
 
                 Some((seq, pending)) = window.next_expired(), if !window.is_empty() => {
                     self.stats.in_flight.store(window.len() as u64, Ordering::Relaxed);
                     self.stats.timeout_count.fetch_add(1, Ordering::Relaxed);
-                    match pending {
+                    match pending.kind {
                         PendingKind::Request(tx) => {
                             let _ = tx.send(Err(SmppClientError::ResponseTimeout(seq)));
                         }
                         PendingKind::EnquireLink => {
                             warn!(cid = %self.config.cid, seq, "enquire_link timed out; dropping session");
-                            fail_window(&mut window, &self.stats);
                             return Ok(false);
                         }
                         PendingKind::Unbind => {
-                            fail_window(&mut window, &self.stats);
                             return Ok(true);
                         }
                     }
+                }
+
+                _ = pacing_fut => {
+                    pacing_deadline = None;
                 }
 
                 count = self.cmd_rx.recv_many(&mut batch, max_batch), if can_accept_cmds => {
                     if count == 0 {
                         // All handles dropped -> graceful unbind.
                         let seq = window.next_sequence();
-                        let _ = codec.encode(&Pdu::unbind(seq), &mut write_buf);
-                        let _ = stream.write_all(&write_buf).await;
+                        let _ = codec.encode(&Pdu::unbind(seq), write_buf);
+                        let _ = stream.write_all(write_buf).await;
                         let _ = stream.flush().await;
-                        fail_window(&mut window, &self.stats);
+                        write_buf.clear();
                         return Ok(true);
                     }
-
-                    for cmd in batch.drain(..) {
-                        match cmd {
-                            ClientCmd::Unbind => {
-                                if !unbind_sent {
-                                    unbind_sent = true;
-                                    graceful = true;
-                                    self.set_state(SmppClientState::Unbinding);
-                                    let seq = window.next_sequence();
-                                    let _ = window.insert(seq, PendingKind::Unbind, Duration::from_secs(5));
-                                    codec.encode(&Pdu::unbind(seq), &mut write_buf)?;
-                                }
-                            }
-                            ClientCmd::SubmitSm { pdu, reply } => {
-                                if !self.stats.state().can_submit() {
-                                    let _ = reply.send(Err(SmppClientError::NotBound(self.stats.state())));
-                                    continue;
-                                }
-                                if window.len() >= aimd.current_limit() {
-                                    let _ = reply.send(Err(SmppClientError::WindowFull));
-                                    continue;
-                                }
-                                if let Some(backoff) = aimd.pending_backoff() {
-                                    tokio::time::sleep(backoff).await;
-                                }
-                                if let Some(limiter) = &self.limiter {
-                                    limiter.until_ready().await;
-                                }
-                                let seq = window.next_sequence();
-                                let wire = Pdu::submit_sm(seq, *pdu);
-                                match window.insert(seq, PendingKind::Request(reply), response_timeout) {
-                                    Ok(()) => {
-                                        self.stats.submit_sm_request_count.fetch_add(1, Ordering::Relaxed);
-                                        self.stats.in_flight.store(window.len() as u64, Ordering::Relaxed);
-                                        codec.encode(&wire, &mut write_buf)?;
-                                    }
-                                    Err(PendingKind::Request(reply)) => {
-                                        let _ = reply.send(Err(SmppClientError::WindowFull));
-                                    }
-                                    Err(_) => {}
-                                }
-                            }
-                            ClientCmd::DataSm { pdu, reply } => {
-                                if !self.stats.state().can_submit() {
-                                    let _ = reply.send(Err(SmppClientError::NotBound(self.stats.state())));
-                                    continue;
-                                }
-                                if window.len() >= aimd.current_limit() {
-                                    let _ = reply.send(Err(SmppClientError::WindowFull));
-                                    continue;
-                                }
-                                if let Some(limiter) = &self.limiter {
-                                    limiter.until_ready().await;
-                                }
-                                let seq = window.next_sequence();
-                                let wire = Pdu::data_sm(seq, *pdu);
-                                match window.insert(seq, PendingKind::Request(reply), response_timeout) {
-                                    Ok(()) => {
-                                        self.stats.data_sm_request_count.fetch_add(1, Ordering::Relaxed);
-                                        self.stats.in_flight.store(window.len() as u64, Ordering::Relaxed);
-                                        codec.encode(&wire, &mut write_buf)?;
-                                    }
-                                    Err(PendingKind::Request(reply)) => {
-                                        let _ = reply.send(Err(SmppClientError::WindowFull));
-                                    }
-                                    Err(_) => {}
-                                }
-                            }
-                            ClientCmd::RawPdu { mut pdu, reply } => {
-                                if window.len() >= aimd.current_limit() {
-                                    let _ = reply.send(Err(SmppClientError::WindowFull));
-                                    continue;
-                                }
-                                let seq = if pdu.header.sequence_number == 0 {
-                                    let s = window.next_sequence();
-                                    pdu.header.sequence_number = s;
-                                    s
-                                } else {
-                                    pdu.header.sequence_number
-                                };
-                                match window.insert(seq, PendingKind::Request(reply), response_timeout) {
-                                    Ok(()) => {
-                                        self.stats.in_flight.store(window.len() as u64, Ordering::Relaxed);
-                                        codec.encode(&pdu, &mut write_buf)?;
-                                    }
-                                    Err(PendingKind::Request(reply)) => {
-                                        let _ = reply.send(Err(SmppClientError::WindowFull));
-                                    }
-                                    Err(_) => {}
-                                }
-                            }
-                        }
-                    }
-
-                    if !write_buf.is_empty() {
-                        stream.write_all(&write_buf).await?;
-                        stream.flush().await?;
-                        write_buf.clear();
-                    }
+                    pending_cmds.extend(batch.drain(..));
                 }
 
                 _ = elink_interval.tick(), if !unbind_sent => {
                     if !window.is_full() {
                         let seq = window.next_sequence();
-                        if window.insert(seq, PendingKind::EnquireLink, response_timeout).is_ok() {
-                            self.stats.elink_count.fetch_add(1, Ordering::Relaxed);
-                            self.stats.in_flight.store(window.len() as u64, Ordering::Relaxed);
-                            codec.encode(&Pdu::enquire_link(seq), &mut write_buf)?;
-                            stream.write_all(&write_buf).await?;
-                            stream.flush().await?;
-                            write_buf.clear();
+                        let buf_start = write_buf.len();
+                        if codec.encode(&Pdu::enquire_link(seq), write_buf).is_ok() {
+                            if window
+                                .insert(seq, PendingEntry::enquire_link(), response_timeout)
+                                .is_ok()
+                            {
+                                self.stats.elink_count.fetch_add(1, Ordering::Relaxed);
+                                self.stats.in_flight.store(window.len() as u64, Ordering::Relaxed);
+                            } else {
+                                write_buf.truncate(buf_start);
+                            }
                         }
                     }
                 }
 
                 _ = &mut inactivity_sleep => {
                     warn!(cid = %self.config.cid, "SMPP client inactivity timeout");
-                    fail_window(&mut window, &self.stats);
                     return Ok(false);
                 }
             }
@@ -841,16 +976,272 @@ impl SmppClientSession {
     }
 }
 
+fn compute_reconnect_delay_secs(
+    base_secs: u64,
+    consecutive_failures: u32,
+    is_auth_error: bool,
+) -> u64 {
+    let base = base_secs.max(1);
+    let exp = consecutive_failures.saturating_sub(1).min(8);
+    let backed_off = base.saturating_mul(1u64 << exp);
+    let floor = if is_auth_error {
+        AUTH_ERROR_MIN_BACKOFF_SECS.max(base)
+    } else {
+        base
+    };
+    backed_off.max(floor).min(MAX_RECONNECT_BACKOFF_SECS)
+}
+
+fn is_submit_command(cmd: CommandId) -> bool {
+    matches!(
+        cmd,
+        CommandId::SubmitSm | CommandId::DataSm | CommandId::SubmitMulti
+    )
+}
+
+fn expected_response_id(cmd: CommandId) -> Option<CommandId> {
+    cmd.response_id().or(match cmd {
+        CommandId::Other(v) if (v & 0x8000_0000) == 0 => Some(CommandId::Other(v | 0x8000_0000)),
+        _ => None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn initiate_unbind(
+    stats: &SmppClientStats,
+    state_tx: &watch::Sender<SmppClientState>,
+    window: &mut Window<PendingEntry>,
+    codec: &mut SmppCodec,
+    write_buf: &mut BytesMut,
+    pending_cmds: &mut VecDeque<ClientCmd>,
+    unbind_sent: &mut bool,
+    unbind_seq: &mut Option<u32>,
+    unbind_deadline: &mut Option<Instant>,
+    graceful: &mut bool,
+) -> Result<(), CodecError> {
+    if *unbind_sent {
+        return Ok(());
+    }
+    *unbind_sent = true;
+    *graceful = true;
+    stats.set_state(SmppClientState::Unbinding);
+    let _ = state_tx.send(SmppClientState::Unbinding);
+    fail_pending_cmds(pending_cmds);
+    let seq = window.next_sequence();
+    *unbind_seq = Some(seq);
+    *unbind_deadline = Some(Instant::now() + UNBIND_TIMEOUT);
+    let _ = window.insert(seq, PendingEntry::unbind(), UNBIND_TIMEOUT);
+    stats
+        .in_flight
+        .store(window.len() as u64, Ordering::Relaxed);
+    codec.encode(&Pdu::unbind(seq), write_buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_pending_cmds(
+    pending_cmds: &mut VecDeque<ClientCmd>,
+    window: &mut Window<PendingEntry>,
+    aimd: &AimdController,
+    limiter: Option<&DirectRateLimiter>,
+    stats: &SmppClientStats,
+    state_tx: &watch::Sender<SmppClientState>,
+    codec: &mut SmppCodec,
+    write_buf: &mut BytesMut,
+    response_timeout: Duration,
+    pacing_deadline: &mut Option<Instant>,
+    unbind_sent: &mut bool,
+    unbind_seq: &mut Option<u32>,
+    unbind_deadline: &mut Option<Instant>,
+    graceful: &mut bool,
+) -> Result<(), CodecError> {
+    while let Some(front) = pending_cmds.front() {
+        if matches!(front, ClientCmd::Unbind) {
+            let _ = pending_cmds.pop_front();
+            initiate_unbind(
+                stats,
+                state_tx,
+                window,
+                codec,
+                write_buf,
+                pending_cmds,
+                unbind_sent,
+                unbind_seq,
+                unbind_deadline,
+                graceful,
+            )?;
+            break;
+        }
+
+        let needs_submit_pacing = match front {
+            ClientCmd::SubmitSm { .. } | ClientCmd::DataSm { .. } => true,
+            ClientCmd::RawPdu { pdu, .. } => is_submit_command(pdu.command_id()),
+            ClientCmd::Unbind => false,
+        };
+
+        if needs_submit_pacing && !stats.state().can_submit() {
+            if let Some(cmd) = pending_cmds.pop_front() {
+                reply_cmd_err(cmd, SmppClientError::NotBound(stats.state()));
+            }
+            continue;
+        }
+
+        if window.len() >= aimd.current_limit() {
+            break;
+        }
+
+        if needs_submit_pacing {
+            if let Some(backoff) = aimd.pending_backoff() {
+                *pacing_deadline = Some(Instant::now() + backoff);
+                break;
+            }
+            if let Some(lim) = limiter
+                && let Err(not_until) = lim.check()
+            {
+                let wait = not_until
+                    .wait_time_from(DefaultClock::default().now())
+                    .max(Duration::from_micros(100));
+                *pacing_deadline = Some(Instant::now() + wait);
+                break;
+            }
+        }
+
+        let Some(cmd) = pending_cmds.pop_front() else {
+            break;
+        };
+
+        match cmd {
+            ClientCmd::SubmitSm { pdu, reply } => {
+                let seq = window.next_sequence();
+                let wire = Pdu::submit_sm(seq, *pdu);
+                let buf_start = write_buf.len();
+                match codec.encode(&wire, write_buf) {
+                    Ok(()) => {
+                        match window.insert(
+                            seq,
+                            PendingEntry::request(Some(CommandId::SubmitSmResp), reply),
+                            response_timeout,
+                        ) {
+                            Ok(()) => {
+                                stats
+                                    .submit_sm_request_count
+                                    .fetch_add(1, Ordering::Relaxed);
+                                stats
+                                    .in_flight
+                                    .store(window.len() as u64, Ordering::Relaxed);
+                            }
+                            Err(entry) => {
+                                write_buf.truncate(buf_start);
+                                if let PendingKind::Request(reply) = entry.kind {
+                                    let _ = reply.send(Err(SmppClientError::WindowFull));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(SmppClientError::Codec(err)));
+                    }
+                }
+            }
+            ClientCmd::DataSm { pdu, reply } => {
+                let seq = window.next_sequence();
+                let wire = Pdu::data_sm(seq, *pdu);
+                let buf_start = write_buf.len();
+                match codec.encode(&wire, write_buf) {
+                    Ok(()) => {
+                        match window.insert(
+                            seq,
+                            PendingEntry::request(Some(CommandId::DataSmResp), reply),
+                            response_timeout,
+                        ) {
+                            Ok(()) => {
+                                stats.data_sm_request_count.fetch_add(1, Ordering::Relaxed);
+                                stats
+                                    .in_flight
+                                    .store(window.len() as u64, Ordering::Relaxed);
+                            }
+                            Err(entry) => {
+                                write_buf.truncate(buf_start);
+                                if let PendingKind::Request(reply) = entry.kind {
+                                    let _ = reply.send(Err(SmppClientError::WindowFull));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(SmppClientError::Codec(err)));
+                    }
+                }
+            }
+            ClientCmd::RawPdu { mut pdu, reply } => {
+                let seq = if pdu.header.sequence_number == 0 {
+                    let s = window.next_sequence();
+                    pdu.header.sequence_number = s;
+                    s
+                } else {
+                    pdu.header.sequence_number
+                };
+                let expected = expected_response_id(pdu.command_id());
+                let buf_start = write_buf.len();
+                match codec.encode(&pdu, write_buf) {
+                    Ok(()) => {
+                        match window.insert(
+                            seq,
+                            PendingEntry::request(expected, reply),
+                            response_timeout,
+                        ) {
+                            Ok(()) => {
+                                stats
+                                    .in_flight
+                                    .store(window.len() as u64, Ordering::Relaxed);
+                            }
+                            Err(entry) => {
+                                write_buf.truncate(buf_start);
+                                if let PendingKind::Request(reply) = entry.kind {
+                                    let _ = reply.send(Err(SmppClientError::WindowFull));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(SmppClientError::Codec(err)));
+                    }
+                }
+            }
+            ClientCmd::Unbind => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
+fn reply_cmd_err(cmd: ClientCmd, err: SmppClientError) {
+    match cmd {
+        ClientCmd::SubmitSm { reply, .. }
+        | ClientCmd::DataSm { reply, .. }
+        | ClientCmd::RawPdu { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        ClientCmd::Unbind => {}
+    }
+}
+
+fn fail_pending_cmds(pending_cmds: &mut VecDeque<ClientCmd>) {
+    while let Some(cmd) = pending_cmds.pop_front() {
+        reply_cmd_err(cmd, SmppClientError::Closed);
+    }
+}
+
 /// Handles a single decoded inbound PDU on the client session.
 /// Returns `Ok(true)` if the session should terminate cleanly.
+#[allow(clippy::too_many_arguments)]
 fn handle_inbound_pdu(
     pdu: Pdu,
-    window: &mut Window<PendingKind>,
+    window: &mut Window<PendingEntry>,
     aimd: &mut AimdController,
     stats: &SmppClientStats,
     inbound_tx: &mpsc::Sender<InboundPdu>,
     codec: &mut SmppCodec,
     write_buf: &mut BytesMut,
+    unbind_seq: Option<u32>,
 ) -> Result<bool, CodecError> {
     let seq = pdu.sequence_number();
     match pdu.command_id() {
@@ -867,13 +1258,35 @@ fn handle_inbound_pdu(
             Ok(true)
         }
         CommandId::UnbindResp => {
-            let _ = window.complete(seq);
-            stats
-                .in_flight
-                .store(window.len() as u64, Ordering::Relaxed);
-            Ok(true)
+            if unbind_seq == Some(seq) {
+                let _ = window.complete_if(seq, |e| matches!(e.kind, PendingKind::Unbind));
+                stats
+                    .in_flight
+                    .store(window.len() as u64, Ordering::Relaxed);
+                Ok(true)
+            } else {
+                warn!(
+                    seq,
+                    expected = ?unbind_seq,
+                    "ignoring unexpected unbind_resp with mismatched sequence_number"
+                );
+                Ok(false)
+            }
+        }
+        CommandId::AlertNotification => {
+            // Per SMPP v3.4 §4.12, alert_notification is a one-way notification expecting NO response.
+            debug!(seq, "received alert_notification from SMSC");
+            Ok(false)
         }
         CommandId::DeliverSm => {
+            if stats.state() == SmppClientState::BoundTx {
+                warn!(seq, "rejecting inbound deliver_sm on BoundTx session");
+                codec.encode(
+                    &Pdu::deliver_sm_resp(CommandStatus::EsmeRinvbndsts, seq, ""),
+                    write_buf,
+                )?;
+                return Ok(false);
+            }
             stats.deliver_sm_count.fetch_add(1, Ordering::Relaxed);
             let status = if let PduBody::DeliverSm(body) = pdu.body {
                 match inbound_tx.try_send(InboundPdu::DeliverSm {
@@ -890,6 +1303,14 @@ fn handle_inbound_pdu(
             Ok(false)
         }
         CommandId::DataSm => {
+            if stats.state() == SmppClientState::BoundTx {
+                warn!(seq, "rejecting inbound data_sm on BoundTx session");
+                codec.encode(
+                    &Pdu::data_sm_resp(CommandStatus::EsmeRinvbndsts, seq, ""),
+                    write_buf,
+                )?;
+                return Ok(false);
+            }
             stats.data_sm_count.fetch_add(1, Ordering::Relaxed);
             let status = if let PduBody::DataSm(body) = pdu.body {
                 match inbound_tx.try_send(InboundPdu::DataSm {
@@ -910,9 +1331,28 @@ fn handle_inbound_pdu(
             Ok(false)
         }
         cmd if cmd.is_response() => {
-            // Update AIMD congestion state
-            let congested = pdu.command_status() == CommandStatus::EsmeRthrottled
-                || pdu.congestion_state().is_some_and(|c| c >= 80);
+            let is_nack = cmd == CommandId::GenericNack;
+            let matched =
+                window.complete_if(seq, |entry| is_nack || entry.expected_resp == Some(cmd));
+
+            let Some(pending) = matched else {
+                warn!(
+                    %cmd,
+                    seq,
+                    "ignoring response PDU with unmatched sequence_number or command_id"
+                );
+                return Ok(false);
+            };
+
+            stats
+                .in_flight
+                .store(window.len() as u64, Ordering::Relaxed);
+
+            // Update AIMD congestion state (including ESME_RMSGQFUL).
+            let congested = matches!(
+                pdu.command_status(),
+                CommandStatus::EsmeRthrottled | CommandStatus::EsmeRmsgqful
+            ) || pdu.congestion_state().is_some_and(|c| c >= 80);
             if congested {
                 stats.throttled_error_count.fetch_add(1, Ordering::Relaxed);
                 aimd.on_throttle_or_congestion();
@@ -933,13 +1373,14 @@ fn handle_inbound_pdu(
                 stats.data_sm_count.fetch_add(1, Ordering::Relaxed);
             }
 
-            if let Some(pending) = window.complete(seq) {
-                stats
-                    .in_flight
-                    .store(window.len() as u64, Ordering::Relaxed);
-                if let PendingKind::Request(tx) = pending {
+            match pending.kind {
+                PendingKind::Request(tx) => {
                     let _ = tx.send(Ok(pdu));
                 }
+                PendingKind::Unbind => {
+                    return Ok(true);
+                }
+                PendingKind::EnquireLink => {}
             }
             Ok(false)
         }
@@ -981,9 +1422,9 @@ async fn read_next_pdu<S: AsyncRead + Unpin>(
     }
 }
 
-fn fail_window(window: &mut Window<PendingKind>, stats: &SmppClientStats) {
+fn fail_window(window: &mut Window<PendingEntry>, stats: &SmppClientStats) {
     for (_seq, pending) in window.drain_all() {
-        if let PendingKind::Request(tx) = pending {
+        if let PendingKind::Request(tx) = pending.kind {
             let _ = tx.send(Err(SmppClientError::Closed));
         }
     }
@@ -1009,4 +1450,31 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_backoff_is_exponential_capped_and_longer_on_auth_errors() {
+        assert_eq!(compute_reconnect_delay_secs(5, 1, false), 5);
+        assert_eq!(compute_reconnect_delay_secs(5, 2, false), 10);
+        assert_eq!(compute_reconnect_delay_secs(5, 3, false), 20);
+        assert_eq!(compute_reconnect_delay_secs(5, 4, false), 40);
+        assert_eq!(
+            compute_reconnect_delay_secs(5, 10, false),
+            MAX_RECONNECT_BACKOFF_SECS
+        );
+
+        // Auth errors enforce at least AUTH_ERROR_MIN_BACKOFF_SECS on the very first failure.
+        assert_eq!(
+            compute_reconnect_delay_secs(5, 1, true),
+            AUTH_ERROR_MIN_BACKOFF_SECS
+        );
+        assert_eq!(
+            compute_reconnect_delay_secs(5, 10, true),
+            MAX_RECONNECT_BACKOFF_SECS
+        );
+    }
 }

@@ -6,10 +6,14 @@ use compact_str::CompactString;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use smsg_core::DlrMsgIdBase;
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 /// SMPP `esm_class` bit marking an SMSC Delivery Receipt (`deliver_sm` / `data_sm`).
 pub const ESM_CLASS_DELIVERY_RECEIPT: u8 = 0x04;
+
+/// SMPP `esm_class` bits (`0x3C` mask) marking an Intermediate Delivery Notification.
+pub const ESM_CLASS_INTERMEDIATE_NOTIFICATION: u8 = 0x20;
 
 /// Parsed fields of an inbound SMPP Delivery Receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +26,10 @@ pub struct ParsedDlr {
     pub stat: CompactString,
     pub err: CompactString,
     pub text: CompactString,
+    /// `true` when `id` was extracted from the `receipted_message_id` TLV (`0x001E`)
+    /// rather than from the DLR body text (`id:...`).
+    #[serde(default)]
+    pub id_from_tlv: bool,
 }
 
 /// Outbound SMPP PDU mode for delivering a receipt back to an ESME.
@@ -68,20 +76,26 @@ pub struct OutboundReceiptParams<'a> {
 
 static RE_TEXT_SPLIT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)\btext:(.*)$").expect("valid regex"));
+static RE_ANY_META_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:id|sub|dlvrd|submit[ _]*date|done[ _]*date|stat|err):")
+        .expect("valid regex")
+});
+static RE_TRAILING_ERR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\berr:\s*(\S+)\s*$").expect("valid regex"));
 static RE_ID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bid:(\S+)").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"(?i)\bid:\s*(\S+)").expect("valid regex"));
 static RE_SUB: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bsub:(\S+)").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"(?i)\bsub:\s*(\S+)").expect("valid regex"));
 static RE_DLVRD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bdlvrd:(\S+)").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"(?i)\bdlvrd:\s*(\S+)").expect("valid regex"));
 static RE_SUBMIT_DATE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bsubmit[ _]+date:(\S+)").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"(?i)\bsubmit[ _]*date:\s*(\S+)").expect("valid regex"));
 static RE_DONE_DATE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bdone[ _]+date:(\S+)").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"(?i)\bdone[ _]*date:\s*(\S+)").expect("valid regex"));
 static RE_STAT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bstat:(\S+)").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"(?i)\bstat:\s*(\S+)").expect("valid regex"));
 static RE_ERR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\berr:(\S+)").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"(?i)\berr:\s*(\S+)").expect("valid regex"));
 
 /// Map an SMPP v3.4/v5.0 `message_state` TLV byte (`0..=9`) to its canonical DLR `stat` string.
 #[inline]
@@ -195,19 +209,43 @@ pub fn default_dlr_dlvrd_for_stat(stat: &str) -> &'static str {
 }
 
 /// Parse an inbound SMPP Delivery Receipt from `short_message`, optional `message_payload` TLV,
-/// and optional `receipted_message_id` / `message_state` TLVs.
+/// and optional `receipted_message_id` / `message_state` TLVs (assuming default/ASCII `data_coding = 0`).
 ///
-/// - TLVs (`receipted_message_id` and `message_state`) take highest priority.
-/// - Remaining fields are extracted via lossy UTF-8 regex from `short_message` (or `message_payload`
-///   when `short_message` is empty).
-/// - `sub`, `dlvrd`, and `err` are zero-padded to 3 characters when present.
-/// - Missing optional fields default to `"ND"` (`text` defaults to `""`).
-/// - Returns `Some(ParsedDlr)` if and only if both `id` and `stat` are present.
+/// For carriers that encode DLR text in UTF-16BE (`data_coding = 8`) or other SMPP encodings,
+/// use [`parse_dlr_with_coding`].
 pub fn parse_dlr(
     short_message: &[u8],
     message_payload: Option<&[u8]>,
     receipted_message_id: Option<&str>,
     message_state: Option<u8>,
+) -> Option<ParsedDlr> {
+    parse_dlr_with_coding(
+        short_message,
+        message_payload,
+        receipted_message_id,
+        message_state,
+        0,
+    )
+}
+
+/// Parse an inbound SMPP Delivery Receipt using the PDU's `data_coding` (supporting UTF-16BE
+/// `data_coding = 8` and other SMPP character encodings).
+///
+/// - TLVs (`receipted_message_id` and `message_state`) take highest priority; `id_from_tlv`
+///   records whether `id` came from `receipted_message_id` so callers avoid double-converting
+///   `DlrMsgIdBase`.
+/// - Handles `text:` placed either at the end (protecting metadata from arbitrary user text)
+///   or before `stat:` / `err:`.
+/// - Accepts optional spaces after colons (`id: 123`) and `submitdate:` / `donedate:`.
+/// - `sub`, `dlvrd`, and `err` are zero-padded to 3 characters when present.
+/// - Missing optional fields default to `"ND"` (`text` defaults to `""`).
+/// - Returns `Some(ParsedDlr)` if and only if both `id` and `stat` are present.
+pub fn parse_dlr_with_coding(
+    short_message: &[u8],
+    message_payload: Option<&[u8]>,
+    receipted_message_id: Option<&str>,
+    message_state: Option<u8>,
+    data_coding: u8,
 ) -> Option<ParsedDlr> {
     let raw = if !short_message.is_empty() {
         short_message
@@ -215,41 +253,82 @@ pub fn parse_dlr(
         message_payload.unwrap_or(&[])
     };
 
-    let body = String::from_utf8_lossy(raw);
-
-    // Split off `text:` / `Text:` first so arbitrary message text cannot shadow metadata keys.
-    let (meta, text) = if let Some(m) = RE_TEXT_SPLIT.captures(&body) {
-        let full = m.get(0).unwrap();
-        let text_val = m.get(1).map_or("", |g| g.as_str());
-        (&body[..full.start()], CompactString::new(text_val))
-    } else {
-        (body.as_ref(), CompactString::default())
+    let body: Cow<'_, str> = match crate::coding::normalize_inbound_data_coding(data_coding) {
+        3 | 5 | 6 | 7 | 8 | 9 | 10 | 13 | 14 => {
+            Cow::Owned(crate::coding::decode_text(raw, data_coding))
+        }
+        _ => String::from_utf8_lossy(raw),
     };
 
-    let id = receipted_message_id
+    let tlv_id = receipted_message_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(CompactString::new)
-        .or_else(|| capture_field(&RE_ID, meta).map(CompactString::new))?;
-
-    let stat = message_state
+        .map(CompactString::new);
+    let tlv_stat = message_state
         .and_then(message_state_to_stat)
-        .map(CompactString::const_new)
-        .or_else(|| capture_field(&RE_STAT, meta).map(normalize_dlr_stat))?;
+        .map(CompactString::const_new);
 
-    let sub = capture_field(&RE_SUB, meta)
+    // Split off `text:` / `Text:` first so trailing user text cannot shadow metadata keys,
+    // while still recovering trailing `stat:` / `err:` when a carrier puts `text:` mid-body.
+    let (meta_head, meta_tail, text) = if let Some(m) = RE_TEXT_SPLIT.captures(&body) {
+        let full = m.get(0).unwrap();
+        let before = &body[..full.start()];
+        let after = m.get(1).map_or("", |g| g.as_str());
+
+        let has_id_before = tlv_id.is_some() || capture_field(&RE_ID, before).is_some();
+        let has_stat_before = tlv_stat.is_some() || capture_field(&RE_STAT, before).is_some();
+
+        if !has_id_before || !has_stat_before {
+            if let Some(key_match) = RE_ANY_META_KEY.find(after) {
+                let text_part = after[..key_match.start()].trim_end();
+                let tail_part = &after[key_match.start()..];
+                (before, tail_part, CompactString::new(text_part))
+            } else {
+                (before, "", CompactString::new(after))
+            }
+        } else if capture_field(&RE_ERR, before).is_none()
+            && let Some(err_match) = RE_TRAILING_ERR.find(after)
+        {
+            let text_part = after[..err_match.start()].trim_end();
+            let tail_part = &after[err_match.start()..];
+            (before, tail_part, CompactString::new(text_part))
+        } else {
+            (before, "", CompactString::new(after))
+        }
+    } else {
+        (body.as_ref(), "", CompactString::default())
+    };
+
+    let find_meta = |re: &Regex| {
+        capture_field(re, meta_head).or_else(|| {
+            if meta_tail.is_empty() {
+                None
+            } else {
+                capture_field(re, meta_tail)
+            }
+        })
+    };
+
+    let (id, id_from_tlv) = match tlv_id {
+        Some(tid) => (tid, true),
+        None => (CompactString::new(find_meta(&RE_ID)?), false),
+    };
+
+    let stat = tlv_stat.or_else(|| find_meta(&RE_STAT).map(normalize_dlr_stat))?;
+
+    let sub = find_meta(&RE_SUB)
         .map(zero_pad_3)
         .unwrap_or_else(|| CompactString::const_new("ND"));
-    let dlvrd = capture_field(&RE_DLVRD, meta)
+    let dlvrd = find_meta(&RE_DLVRD)
         .map(zero_pad_3)
         .unwrap_or_else(|| CompactString::const_new("ND"));
-    let submit_date = capture_field(&RE_SUBMIT_DATE, meta)
+    let submit_date = find_meta(&RE_SUBMIT_DATE)
         .map(CompactString::new)
         .unwrap_or_else(|| CompactString::const_new("ND"));
-    let done_date = capture_field(&RE_DONE_DATE, meta)
+    let done_date = find_meta(&RE_DONE_DATE)
         .map(CompactString::new)
         .unwrap_or_else(|| CompactString::const_new("ND"));
-    let err = capture_field(&RE_ERR, meta)
+    let err = find_meta(&RE_ERR)
         .map(zero_pad_3)
         .unwrap_or_else(|| CompactString::const_new("ND"));
 
@@ -262,6 +341,7 @@ pub fn parse_dlr(
         stat,
         err,
         text,
+        id_from_tlv,
     })
 }
 
@@ -289,11 +369,16 @@ fn zero_pad_3(val: &str) -> CompactString {
     }
 }
 
-/// Normalize an SMSC message ID according to the connector's `DlrMsgIdBase`.
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Normalize an inbound DLR SMSC message ID according to the connector's `DlrMsgIdBase`.
 ///
-/// - `Same`: strips leading `'0'`s (preserving `"0"` if all zeros) and uppercases.
-/// - `RespHexDlrDec`: converts a decimal DLR ID into uppercase hex (matching hex `submit_sm_resp`).
-/// - `RespDecDlrHex`: converts a hexadecimal DLR ID into decimal (matching decimal `submit_sm_resp`).
+/// - `Same`: preserves the trimmed ID verbatim (preserving case-sensitive alphanumeric/Base64 IDs
+///   and significant leading zeros).
+/// - `RespHexDlrDec`: converts a decimal DLR ID (including arbitrary-precision `>128`-bit integers)
+///   into uppercase hex (matching hex `submit_sm_resp`).
+/// - `RespDecDlrHex`: converts a hexadecimal DLR ID (including arbitrary-precision `>128`-bit
+///   integers, with optional `0x`/`0X` prefix) into decimal (matching decimal `submit_sm_resp`).
 pub fn normalize_smsc_id(id: &str, base: DlrMsgIdBase) -> CompactString {
     let trimmed = id.trim();
     if trimmed.is_empty() {
@@ -301,43 +386,151 @@ pub fn normalize_smsc_id(id: &str, base: DlrMsgIdBase) -> CompactString {
     }
 
     match base {
-        DlrMsgIdBase::Same => strip_leading_zeros_upper(trimmed),
+        DlrMsgIdBase::Same => CompactString::new(trimmed),
         DlrMsgIdBase::RespHexDlrDec => {
-            if let Ok(n) = trimmed.parse::<u128>() {
-                CompactString::from(format!("{n:X}"))
-            } else {
-                strip_leading_zeros_upper(trimmed)
-            }
+            decimal_str_to_upper_hex(trimmed).unwrap_or_else(|| CompactString::new(trimmed))
         }
         DlrMsgIdBase::RespDecDlrHex => {
+            hex_str_to_decimal(trimmed).unwrap_or_else(|| CompactString::new(trimmed))
+        }
+    }
+}
+
+/// Normalize a `submit_sm_resp.message_id` (or `receipted_message_id` TLV) for correlation
+/// under the connector's `DlrMsgIdBase`:
+/// - `Same`: preserves the trimmed ID verbatim (case & leading zeros intact).
+/// - `RespHexDlrDec`: canonicalizes valid hex (strip optional `0x`, leading zeros, uppercase).
+/// - `RespDecDlrHex`: canonicalizes valid decimal (strip leading zeros).
+pub fn normalize_submit_resp_id(id: &str, base: DlrMsgIdBase) -> CompactString {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return CompactString::default();
+    }
+    match base {
+        DlrMsgIdBase::Same => CompactString::new(trimmed),
+        DlrMsgIdBase::RespHexDlrDec => {
             let hex_str = trimmed
                 .strip_prefix("0x")
                 .or_else(|| trimmed.strip_prefix("0X"))
                 .unwrap_or(trimmed);
-            if let Ok(n) = u128::from_str_radix(hex_str, 16) {
-                CompactString::from(format!("{n}"))
+            if !hex_str.is_empty() && hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let stripped = hex_str.trim_start_matches('0');
+                if stripped.is_empty() {
+                    CompactString::const_new("0")
+                } else {
+                    CompactString::from(stripped.to_ascii_uppercase())
+                }
             } else {
-                strip_leading_zeros_upper(trimmed)
+                CompactString::new(trimmed)
+            }
+        }
+        DlrMsgIdBase::RespDecDlrHex => {
+            if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                let stripped = trimmed.trim_start_matches('0');
+                if stripped.is_empty() {
+                    CompactString::const_new("0")
+                } else {
+                    CompactString::new(stripped)
+                }
+            } else {
+                CompactString::new(trimmed)
             }
         }
     }
 }
 
-fn strip_leading_zeros_upper(s: &str) -> CompactString {
-    let candidate = if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
-        && !rest.is_empty()
-        && rest.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        rest
+/// Normalize a [`ParsedDlr`]'s message ID without double-converting `receipted_message_id` TLVs.
+///
+/// When `parsed.id_from_tlv` is `true`, the ID came from TLV `0x001E` (already in the same base
+/// as `submit_sm_resp`), so [`normalize_submit_resp_id`] is used instead of base-converting it.
+pub fn normalize_parsed_dlr_id(parsed: &ParsedDlr, base: DlrMsgIdBase) -> CompactString {
+    if parsed.id_from_tlv {
+        normalize_submit_resp_id(&parsed.id, base)
     } else {
-        s
-    };
-    let stripped = candidate.trim_start_matches('0');
-    if stripped.is_empty() {
-        CompactString::const_new("0")
-    } else {
-        CompactString::from(stripped.to_ascii_uppercase())
+        normalize_smsc_id(&parsed.id, base)
     }
+}
+
+fn decimal_str_to_upper_hex(s: &str) -> Option<CompactString> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let trimmed = s.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some(CompactString::const_new("0"));
+    }
+    if trimmed.len() <= 38
+        && let Ok(n) = trimmed.parse::<u128>()
+    {
+        return Some(CompactString::from(format!("{n:X}")));
+    }
+
+    // Arbitrary-precision base-10 -> base-16 long division.
+    let mut digits: Vec<u8> = trimmed.bytes().map(|b| b - b'0').collect();
+    let mut hex_rev = Vec::with_capacity(digits.len());
+    while !digits.is_empty() {
+        let mut rem: u32 = 0;
+        let mut next = Vec::with_capacity(digits.len());
+        for d in digits {
+            let cur = rem * 10 + (d as u32);
+            let q = (cur / 16) as u8;
+            rem = cur % 16;
+            if !next.is_empty() || q != 0 {
+                next.push(q);
+            }
+        }
+        hex_rev.push(HEX_UPPER[rem as usize]);
+        digits = next;
+    }
+    hex_rev.reverse();
+    let out = std::str::from_utf8(&hex_rev).ok()?;
+    Some(CompactString::new(out))
+}
+
+fn hex_str_to_decimal(s: &str) -> Option<CompactString> {
+    let hex_str = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    if hex_str.is_empty() || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let trimmed = hex_str.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some(CompactString::const_new("0"));
+    }
+    if trimmed.len() <= 32
+        && let Ok(n) = u128::from_str_radix(trimmed, 16)
+    {
+        return Some(CompactString::from(format!("{n}")));
+    }
+
+    // Arbitrary-precision base-16 -> base-10 multiply-and-add.
+    let mut dec_rev: Vec<u8> = vec![0];
+    for b in trimmed.bytes() {
+        let val = match b {
+            b'0'..=b'9' => (b - b'0') as u32,
+            b'a'..=b'f' => (b - b'a' + 10) as u32,
+            b'A'..=b'F' => (b - b'A' + 10) as u32,
+            _ => return None,
+        };
+        let mut carry = val;
+        for digit in &mut dec_rev {
+            let cur = (*digit as u32) * 16 + carry;
+            *digit = (cur % 10) as u8;
+            carry = cur / 10;
+        }
+        while carry > 0 {
+            dec_rev.push((carry % 10) as u8);
+            carry /= 10;
+        }
+    }
+    dec_rev.reverse();
+    let mut out = String::with_capacity(dec_rev.len());
+    for d in dec_rev {
+        out.push((b'0' + d) as char);
+    }
+    Some(CompactString::from(out))
 }
 
 /// Returns `true` if `stat` is a terminal/final SMPP delivery state.
@@ -452,8 +645,14 @@ mod tests {
 
     #[test]
     fn normalize_smsc_id_all_bases() {
-        assert_eq!(normalize_smsc_id("0000", DlrMsgIdBase::Same), "0");
-        assert_eq!(normalize_smsc_id("00ab12", DlrMsgIdBase::Same), "AB12");
+        // Same preserves case-sensitive IDs and significant leading zeros verbatim.
+        assert_eq!(normalize_smsc_id("0000", DlrMsgIdBase::Same), "0000");
+        assert_eq!(normalize_smsc_id("00ab12", DlrMsgIdBase::Same), "00ab12");
+        assert_eq!(normalize_smsc_id("aB3x", DlrMsgIdBase::Same), "aB3x");
+        assert_ne!(
+            normalize_smsc_id("aB3x", DlrMsgIdBase::Same),
+            normalize_smsc_id("AB3X", DlrMsgIdBase::Same)
+        );
         assert_eq!(
             normalize_smsc_id("006699", DlrMsgIdBase::RespHexDlrDec),
             "1A2B"
@@ -510,8 +709,15 @@ mod tests {
         assert_eq!(dlr2.stat, "UNDELIV");
         assert_eq!(dlr2.text, "stat:DELIVRD id:FAKE");
 
-        // 0x hex prefix normalization
-        assert_eq!(normalize_smsc_id("0x001a2b", DlrMsgIdBase::Same), "1A2B");
+        // 0x hex prefix normalization on RespDecDlrHex / RespHexDlrDec submit_resp
+        assert_eq!(
+            normalize_submit_resp_id("0x001a2b", DlrMsgIdBase::RespHexDlrDec),
+            "1A2B"
+        );
+        assert_eq!(
+            normalize_smsc_id("0x001a2b", DlrMsgIdBase::RespDecDlrHex),
+            "6699"
+        );
     }
 
     #[test]
@@ -594,5 +800,77 @@ mod tests {
                 "dlvrd mismatch for {stat}"
             );
         }
+    }
+
+    #[test]
+    fn parse_dlr_utf16be_space_after_colon_compact_dates_and_text_before_stat() {
+        // 1. UTF-16BE DLR (data_coding = 8)
+        let dlr_text = "id:UTF16-99 sub:001 dlvrd:001 submit date:2612050715 done date:2612050716 stat:DELIVRD err:000 text:Привет";
+        let utf16_bytes = crate::coding::encode_text(dlr_text, 8).unwrap();
+        let parsed = parse_dlr_with_coding(&utf16_bytes, None, None, None, 8).unwrap();
+        assert_eq!(parsed.id, "UTF16-99");
+        assert_eq!(parsed.stat, "DELIVRD");
+        assert_eq!(parsed.text, "Привет");
+        assert!(!parsed.id_from_tlv);
+
+        // 2. Space after colon + submitdate:/donedate: without space/underscore
+        let spaced = b"id: 98765 sub: 1 dlvrd: 1 submitdate: 2612050715 donedate: 2612050716 stat: DELIVRD err: 0";
+        let p2 = parse_dlr(spaced, None, None, None).unwrap();
+        assert_eq!(p2.id, "98765");
+        assert_eq!(p2.sub, "001");
+        assert_eq!(p2.dlvrd, "001");
+        assert_eq!(p2.submit_date, "2612050715");
+        assert_eq!(p2.done_date, "2612050716");
+        assert_eq!(p2.stat, "DELIVRD");
+        assert_eq!(p2.err, "000");
+
+        // 3. `text:` placed BEFORE `stat:` and `err:`
+        let mid_text = b"id:MID-1 sub:001 dlvrd:001 submit date:2612050715 done date:2612050716 text:Hello world stat:DELIVRD err:000";
+        let p3 = parse_dlr(mid_text, None, None, None).unwrap();
+        assert_eq!(p3.id, "MID-1");
+        assert_eq!(p3.stat, "DELIVRD");
+        assert_eq!(p3.err, "000");
+        assert_eq!(p3.text, "Hello world");
+
+        // 4. `receipted_message_id` TLV sets id_from_tlv = true and prevents RespHexDlrDec double-conversion!
+        let hex_tlv_body = b"id:4096 stat:DELIVRD";
+        let p4 = parse_dlr(hex_tlv_body, None, Some("1000"), Some(2)).unwrap();
+        assert!(p4.id_from_tlv);
+        assert_eq!(p4.id, "1000");
+        // Without double conversion: TLV "1000" stays "1000" (hex), NOT converted from dec 1000 -> "3E8"!
+        assert_eq!(
+            normalize_parsed_dlr_id(&p4, DlrMsgIdBase::RespHexDlrDec),
+            "1000"
+        );
+        // Body-only decimal "4096" converts to hex "1000" cleanly:
+        let p5 = parse_dlr(hex_tlv_body, None, None, None).unwrap();
+        assert!(!p5.id_from_tlv);
+        assert_eq!(
+            normalize_parsed_dlr_id(&p5, DlrMsgIdBase::RespHexDlrDec),
+            "1000"
+        );
+    }
+
+    #[test]
+    fn normalize_smsc_id_handles_gt_128_bit_integers_without_overflow_corruption() {
+        // 2^128 = 340282366920938463463374607431768211456 = 0x100000000000000000000000000000000
+        let dec_2_128 = "340282366920938463463374607431768211456";
+        let hex_2_128 = "100000000000000000000000000000000";
+        assert_eq!(
+            normalize_smsc_id(dec_2_128, DlrMsgIdBase::RespHexDlrDec),
+            hex_2_128
+        );
+        assert_eq!(
+            normalize_smsc_id(hex_2_128, DlrMsgIdBase::RespDecDlrHex),
+            dec_2_128
+        );
+
+        // 160-bit arbitrary integer roundtrip
+        let hex_160 = "FEDCBA9876543210FEDCBA9876543210ABCDEF01";
+        let dec_160 = normalize_smsc_id(hex_160, DlrMsgIdBase::RespDecDlrHex);
+        assert_eq!(
+            normalize_smsc_id(&dec_160, DlrMsgIdBase::RespHexDlrDec),
+            hex_160
+        );
     }
 }

@@ -61,6 +61,7 @@ impl SessionState {
 
 enum OutboundPending {
     DeliverSm(oneshot::Sender<Result<CommandStatus, DeliverError>>),
+    DataSm(oneshot::Sender<Result<CommandStatus, DeliverError>>),
     EnquireLink,
     Unbind,
 }
@@ -212,6 +213,7 @@ async fn serve_connection_io(
 
     let mut partial_read_deadline: Option<tokio::time::Instant> = None;
     let mut unbind_deadline: Option<tokio::time::Instant> = None;
+    let mut unbind_seq: Option<u32> = None;
     let mut draining = false;
     let mut should_close = false;
 
@@ -542,27 +544,55 @@ async fn serve_connection_io(
                                     );
                                 }
                                 CommandId::EnquireLinkResp => {
-                                    let _ = outbound_window.complete(seq);
+                                    let _ = outbound_window.complete_if(seq, |p| {
+                                        matches!(p, OutboundPending::EnquireLink)
+                                    });
                                 }
                                 CommandId::DeliverSmResp => {
-                                    let status = pdu.command_status();
-                                    if status.is_ok() {
-                                        stats.deliver_sm_count.fetch_add(1, Ordering::Relaxed);
-                                        if let Some(us) = &user_stats {
-                                            us.deliver_sm_count.fetch_add(1, Ordering::Relaxed);
-                                        }
-                                    } else {
-                                        stats
-                                            .deliver_sm_error_count
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        if let Some(us) = &user_stats {
-                                            us.deliver_sm_error_count
-                                                .fetch_add(1, Ordering::Relaxed);
-                                        }
-                                    }
-                                    if let Some(OutboundPending::DeliverSm(tx)) =
-                                        outbound_window.complete(seq)
+                                    if let Some(OutboundPending::DeliverSm(tx)) = outbound_window
+                                        .complete_if(seq, |p| {
+                                            matches!(p, OutboundPending::DeliverSm(_))
+                                        })
                                     {
+                                        let status = pdu.command_status();
+                                        if status.is_ok() {
+                                            stats.deliver_sm_count.fetch_add(1, Ordering::Relaxed);
+                                            if let Some(us) = &user_stats {
+                                                us.deliver_sm_count.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        } else {
+                                            stats
+                                                .deliver_sm_error_count
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            if let Some(us) = &user_stats {
+                                                us.deliver_sm_error_count
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        }
+                                        let _ = tx.send(Ok(status));
+                                    }
+                                }
+                                CommandId::DataSmResp => {
+                                    if let Some(OutboundPending::DataSm(tx)) = outbound_window
+                                        .complete_if(seq, |p| {
+                                            matches!(p, OutboundPending::DataSm(_))
+                                        })
+                                    {
+                                        let status = pdu.command_status();
+                                        if status.is_ok() {
+                                            stats.deliver_sm_count.fetch_add(1, Ordering::Relaxed);
+                                            if let Some(us) = &user_stats {
+                                                us.deliver_sm_count.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        } else {
+                                            stats
+                                                .deliver_sm_error_count
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            if let Some(us) = &user_stats {
+                                                us.deliver_sm_error_count
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        }
                                         let _ = tx.send(Ok(status));
                                     }
                                 }
@@ -595,14 +625,27 @@ async fn serve_connection_io(
                                         should_close = true;
                                         break;
                                     }
-                                    if let Some(OutboundPending::DeliverSm(tx)) =
-                                        outbound_window.complete(seq)
+                                    if let Some(
+                                        OutboundPending::DeliverSm(tx)
+                                        | OutboundPending::DataSm(tx),
+                                    ) = outbound_window.complete(seq)
                                     {
                                         let _ = tx.send(Ok(pdu.command_status()));
                                     }
                                 }
+                                CommandId::QuerySm
+                                | CommandId::CancelSm
+                                | CommandId::ReplaceSm
+                                | CommandId::SubmitMulti => {
+                                    // SMPP v3.4 §2.3/§4.1: unsupported bound-state commands return
+                                    // generic_nack(ESME_RINVCMDID) without dropping the session.
+                                    let _ = codec.encode(
+                                        &Pdu::generic_nack(CommandStatus::EsmeRinvcmdid, seq),
+                                        &mut write_buf,
+                                    );
+                                }
                                 _ => {
-                                    // Strict command whitelist: reject disallowed/unknown commands with ESME_RSYSERR + disconnect.
+                                    // Disallowed/unknown commands: reject with ESME_RSYSERR + disconnect.
                                     let _ = codec.encode(
                                         &Pdu::generic_nack(CommandStatus::EsmeRsyserr, seq),
                                         &mut write_buf,
@@ -615,13 +658,25 @@ async fn serve_connection_io(
 
                         SessionState::UnbindPending => match cmd_id {
                             CommandId::UnbindResp => {
-                                let _ = outbound_window.complete(seq);
-                                should_close = true;
-                                break;
+                                if unbind_seq == Some(seq) {
+                                    let _ = outbound_window
+                                        .complete_if(seq, |p| matches!(p, OutboundPending::Unbind));
+                                    should_close = true;
+                                    break;
+                                }
                             }
                             CommandId::DeliverSmResp => {
-                                if let Some(OutboundPending::DeliverSm(tx)) =
-                                    outbound_window.complete(seq)
+                                if let Some(OutboundPending::DeliverSm(tx)) = outbound_window
+                                    .complete_if(seq, |p| {
+                                        matches!(p, OutboundPending::DeliverSm(_))
+                                    })
+                                {
+                                    let _ = tx.send(Ok(pdu.command_status()));
+                                }
+                            }
+                            CommandId::DataSmResp => {
+                                if let Some(OutboundPending::DataSm(tx)) = outbound_window
+                                    .complete_if(seq, |p| matches!(p, OutboundPending::DataSm(_)))
                                 {
                                     let _ = tx.send(Ok(pdu.command_status()));
                                 }
@@ -767,6 +822,7 @@ async fn serve_connection_io(
                         state = SessionState::UnbindPending;
                         let timeout = config.response_timeout.min(Duration::from_secs(5));
                         let seq = outbound_window.next_sequence();
+                        unbind_seq = Some(seq);
                         let _ = outbound_window.insert(seq, OutboundPending::Unbind, timeout);
                         unbind_deadline = Some(tokio::time::Instant::now() + timeout);
                         let _ = codec.encode(&Pdu::unbind(seq), &mut write_buf);
@@ -798,7 +854,7 @@ async fn serve_connection_io(
                 }
             }
 
-            // Outbound server commands (deliver_sm or live unbind_user kick).
+            // Outbound server commands (deliver_sm, data_sm, or live unbind_user kick).
             Some(cmd) = cmd_rx.recv(), if state.is_bound() => {
                 match cmd {
                     ServerSessionCmd::DeliverSm { pdu, timeout, reply } => {
@@ -812,24 +868,69 @@ async fn serve_connection_io(
                         }
                         let seq = outbound_window.next_sequence();
                         let wire = Pdu::deliver_sm(seq, *pdu);
+                        let buf_start = write_buf.len();
+                        if let Err(err) = codec.encode(&wire, &mut write_buf) {
+                            warn!(session_id, error = %err, "SMPP server failed to encode deliver_sm");
+                            let _ = reply.send(Err(DeliverError::EncodeFailed(err.to_string())));
+                            continue;
+                        }
                         match outbound_window.insert(seq, OutboundPending::DeliverSm(reply), timeout) {
                             Ok(()) => {
                                 stats.deliver_sm_request_count.fetch_add(1, Ordering::Relaxed);
                                 if let Some(us) = &user_stats {
                                     us.deliver_sm_request_count.fetch_add(1, Ordering::Relaxed);
                                 }
-                                if codec.encode(&wire, &mut write_buf).is_ok() {
-                                    stats.touch_sent();
-                                    if stream.write_all(&write_buf).await.is_err() || stream.flush().await.is_err() {
-                                        break;
-                                    }
-                                    write_buf.clear();
+                                stats.touch_sent();
+                                if stream.write_all(&write_buf).await.is_err() || stream.flush().await.is_err() {
+                                    break;
                                 }
+                                write_buf.clear();
                             }
                             Err(OutboundPending::DeliverSm(reply)) => {
+                                write_buf.truncate(buf_start);
                                 let _ = reply.send(Err(DeliverError::WindowFull));
                             }
-                            Err(_) => {}
+                            Err(_) => {
+                                write_buf.truncate(buf_start);
+                            }
+                        }
+                    }
+                    ServerSessionCmd::DataSm { pdu, timeout, reply } => {
+                        if !state.can_send_deliver() {
+                            let _ = reply.send(Err(DeliverError::SessionClosed));
+                            continue;
+                        }
+                        if outbound_window.is_full() {
+                            let _ = reply.send(Err(DeliverError::WindowFull));
+                            continue;
+                        }
+                        let seq = outbound_window.next_sequence();
+                        let wire = Pdu::data_sm(seq, *pdu);
+                        let buf_start = write_buf.len();
+                        if let Err(err) = codec.encode(&wire, &mut write_buf) {
+                            warn!(session_id, error = %err, "SMPP server failed to encode data_sm");
+                            let _ = reply.send(Err(DeliverError::EncodeFailed(err.to_string())));
+                            continue;
+                        }
+                        match outbound_window.insert(seq, OutboundPending::DataSm(reply), timeout) {
+                            Ok(()) => {
+                                stats.deliver_sm_request_count.fetch_add(1, Ordering::Relaxed);
+                                if let Some(us) = &user_stats {
+                                    us.deliver_sm_request_count.fetch_add(1, Ordering::Relaxed);
+                                }
+                                stats.touch_sent();
+                                if stream.write_all(&write_buf).await.is_err() || stream.flush().await.is_err() {
+                                    break;
+                                }
+                                write_buf.clear();
+                            }
+                            Err(OutboundPending::DataSm(reply)) => {
+                                write_buf.truncate(buf_start);
+                                let _ = reply.send(Err(DeliverError::WindowFull));
+                            }
+                            Err(_) => {
+                                write_buf.truncate(buf_start);
+                            }
                         }
                     }
                     ServerSessionCmd::Unbind => {
@@ -846,6 +947,7 @@ async fn serve_connection_io(
                                 }
                             }
                             let seq = outbound_window.next_sequence();
+                            unbind_seq = Some(seq);
                             let _ = outbound_window.insert(seq, OutboundPending::Unbind, config.response_timeout);
                             unbind_deadline = Some(tokio::time::Instant::now() + config.response_timeout);
                             if codec.encode(&Pdu::unbind(seq), &mut write_buf).is_ok() {
@@ -860,10 +962,10 @@ async fn serve_connection_io(
                 }
             }
 
-            // Outbound window timeouts (deliver_sm, enquire_link, unbind).
+            // Outbound window timeouts (deliver_sm, data_sm, enquire_link, unbind).
             Some((seq, pending)) = outbound_window.next_expired(), if !outbound_window.is_empty() => {
                 match pending {
-                    OutboundPending::DeliverSm(tx) => {
+                    OutboundPending::DeliverSm(tx) | OutboundPending::DataSm(tx) => {
                         stats.deliver_sm_error_count.fetch_add(1, Ordering::Relaxed);
                         if let Some(us) = &user_stats {
                             us.deliver_sm_error_count.fetch_add(1, Ordering::Relaxed);
@@ -892,6 +994,7 @@ async fn serve_connection_io(
                         state = SessionState::UnbindPending;
                         let timeout = config.response_timeout.min(Duration::from_secs(5));
                         let seq = outbound_window.next_sequence();
+                        unbind_seq = Some(seq);
                         let _ = outbound_window.insert(seq, OutboundPending::Unbind, timeout);
                         unbind_deadline = Some(tokio::time::Instant::now() + timeout);
                         let _ = codec.encode(&Pdu::unbind(seq), &mut write_buf);
@@ -937,14 +1040,17 @@ async fn serve_connection_io(
             _ = elink_interval.tick(), if state.is_bound() => {
                 if !outbound_window.is_full() {
                     let seq = outbound_window.next_sequence();
-                    if outbound_window.insert(seq, OutboundPending::EnquireLink, config.response_timeout).is_ok() {
-                        stats.last_sent_elink_at_unix.store(unix_now(), Ordering::Relaxed);
-                        if codec.encode(&Pdu::enquire_link(seq), &mut write_buf).is_ok() {
+                    let buf_start = write_buf.len();
+                    if codec.encode(&Pdu::enquire_link(seq), &mut write_buf).is_ok() {
+                        if outbound_window.insert(seq, OutboundPending::EnquireLink, config.response_timeout).is_ok() {
+                            stats.last_sent_elink_at_unix.store(unix_now(), Ordering::Relaxed);
                             stats.touch_sent();
                             if stream.write_all(&write_buf).await.is_err() || stream.flush().await.is_err() {
                                 break;
                             }
                             write_buf.clear();
+                        } else {
+                            write_buf.truncate(buf_start);
                         }
                     }
                 }
@@ -965,6 +1071,7 @@ async fn serve_connection_io(
                     }
                 }
                 let seq = outbound_window.next_sequence();
+                unbind_seq = Some(seq);
                 let _ = outbound_window.insert(seq, OutboundPending::Unbind, config.bind_timeout);
                 unbind_deadline = Some(tokio::time::Instant::now() + config.bind_timeout);
                 if codec.encode(&Pdu::unbind(seq), &mut write_buf).is_ok() {
@@ -977,11 +1084,11 @@ async fn serve_connection_io(
         }
     }
 
-    // Cleanup: abort in-flight submit handlers, fail pending outbound deliver_sm requests,
+    // Cleanup: abort in-flight submit handlers, fail pending outbound deliver_sm/data_sm requests,
     // unregister from registry, and decrement bound counters AT MOST ONCE.
     inbound_submits.abort_all();
     for (_seq, pending) in outbound_window.drain_all() {
-        if let OutboundPending::DeliverSm(tx) = pending {
+        if let OutboundPending::DeliverSm(tx) | OutboundPending::DataSm(tx) = pending {
             let _ = tx.send(Err(DeliverError::SessionClosed));
         }
     }

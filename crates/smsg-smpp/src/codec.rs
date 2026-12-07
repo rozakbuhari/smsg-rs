@@ -12,6 +12,10 @@ use thiserror::Error;
 use tokio_util::codec::{Decoder, Encoder};
 
 pub const DEFAULT_MAX_FRAME: usize = 65_536;
+/// Maximum `short_message` length in SMPP v3.4 §4.4.1 (use `message_payload` TLV `0x0424` for longer payloads).
+pub const MAX_SHORT_MESSAGE_LEN: usize = 254;
+/// Maximum destination / unsuccessful SME count in `submit_multi` / `submit_multi_resp` (SMPP v3.4 §4.5.1/§4.5.2).
+pub const MAX_DEST_ADDRESSES: usize = 254;
 
 #[derive(Debug, Error)]
 pub enum CodecError {
@@ -25,6 +29,8 @@ pub enum CodecError {
     },
     #[error("unterminated C-Octet string in {command_id}")]
     UnterminatedCString { command_id: CommandId },
+    #[error("C-Octet string contains embedded NUL byte")]
+    EmbeddedNulInCString,
     #[error("truncated TLV 0x{tag:04x}: declared length {declared}, remaining {remaining}")]
     TruncatedTlv {
         tag: u16,
@@ -33,8 +39,10 @@ pub enum CodecError {
     },
     #[error("invalid destination flag {flag} in submit_multi")]
     InvalidDestFlag { flag: u8 },
-    #[error("short_message length {0} exceeds 255 bytes (use message_payload TLV 0x0424)")]
+    #[error("short_message length {0} exceeds 254 bytes (use message_payload TLV 0x0424)")]
     ShortMessageTooLong(usize),
+    #[error("destination/unsuccess list length {0} exceeds SMPP maximum of 254")]
+    TooManyDestinations(usize),
     #[error("TLV 0x{tag:04x} length {len} exceeds u16::MAX")]
     TlvTooLong { tag: u16, len: usize },
     #[error("encoded PDU length {len} exceeds max_frame {max_frame}")]
@@ -127,8 +135,10 @@ impl Encoder<&Pdu> for SmppCodec {
             && (item.header.command_id.is_bind_response()
                 || item.header.command_id == CommandId::SubmitSmResp);
 
-        if !no_body_on_error {
-            encode_body(item.header.command_id, &item.body, dst)?;
+        if !no_body_on_error && let Err(err) = encode_body(item.header.command_id, &item.body, dst)
+        {
+            dst.truncate(start);
+            return Err(err);
         }
 
         let total_len = dst.len() - start;
@@ -691,9 +701,13 @@ fn decode_frame(frame: Bytes) -> Result<Pdu, CodecError> {
     Ok(Pdu::new(header, body))
 }
 
-fn put_cstring(dst: &mut BytesMut, s: &str) {
+fn put_cstring(dst: &mut BytesMut, s: &str) -> Result<(), CodecError> {
+    if s.as_bytes().contains(&0) {
+        return Err(CodecError::EmbeddedNulInCString);
+    }
     dst.put_slice(s.as_bytes());
     dst.put_u8(0);
+    Ok(())
 }
 
 fn put_tlvs(dst: &mut BytesMut, tlvs: &[Tlv]) -> Result<(), CodecError> {
@@ -717,7 +731,18 @@ fn encode_body(
     dst: &mut BytesMut,
 ) -> Result<(), CodecError> {
     match (command_id, body) {
-        (_, PduBody::Empty) => Ok(()),
+        (
+            CommandId::GenericNack
+            | CommandId::Unbind
+            | CommandId::UnbindResp
+            | CommandId::EnquireLink
+            | CommandId::EnquireLinkResp
+            | CommandId::CancelSmResp
+            | CommandId::ReplaceSmResp
+            | CommandId::Other(_),
+            PduBody::Empty,
+        ) => Ok(()),
+        (cmd, PduBody::Empty) if cmd.is_response() => Ok(()),
         (CommandId::Other(_), PduBody::Raw(raw)) => {
             dst.put_slice(raw);
             Ok(())
@@ -726,13 +751,13 @@ fn encode_body(
             CommandId::BindReceiver | CommandId::BindTransmitter | CommandId::BindTransceiver,
             PduBody::BindRequest(b),
         ) => {
-            put_cstring(dst, &b.system_id);
-            put_cstring(dst, &b.password);
-            put_cstring(dst, &b.system_type);
+            put_cstring(dst, &b.system_id)?;
+            put_cstring(dst, &b.password)?;
+            put_cstring(dst, &b.system_type)?;
             dst.put_u8(b.interface_version);
             dst.put_u8(b.addr_ton);
             dst.put_u8(b.addr_npi);
-            put_cstring(dst, &b.address_range);
+            put_cstring(dst, &b.address_range)?;
             Ok(())
         }
         (
@@ -741,30 +766,30 @@ fn encode_body(
             | CommandId::BindTransceiverResp,
             PduBody::BindResp(b),
         ) => {
-            put_cstring(dst, &b.system_id);
+            put_cstring(dst, &b.system_id)?;
             put_tlvs(dst, &b.tlvs)
         }
         (CommandId::Outbind, PduBody::Outbind(b)) => {
-            put_cstring(dst, &b.system_id);
-            put_cstring(dst, &b.password);
+            put_cstring(dst, &b.system_id)?;
+            put_cstring(dst, &b.password)?;
             Ok(())
         }
         (CommandId::SubmitSm, PduBody::SubmitSm(b)) => {
-            if b.short_message.len() > 255 {
+            if b.short_message.len() > MAX_SHORT_MESSAGE_LEN {
                 return Err(CodecError::ShortMessageTooLong(b.short_message.len()));
             }
-            put_cstring(dst, &b.service_type);
+            put_cstring(dst, &b.service_type)?;
             dst.put_u8(b.source_addr_ton);
             dst.put_u8(b.source_addr_npi);
-            put_cstring(dst, &b.source_addr);
+            put_cstring(dst, &b.source_addr)?;
             dst.put_u8(b.dest_addr_ton);
             dst.put_u8(b.dest_addr_npi);
-            put_cstring(dst, &b.destination_addr);
+            put_cstring(dst, &b.destination_addr)?;
             dst.put_u8(b.esm_class);
             dst.put_u8(b.protocol_id);
             dst.put_u8(b.priority_flag);
-            put_cstring(dst, &b.schedule_delivery_time);
-            put_cstring(dst, &b.validity_period);
+            put_cstring(dst, &b.schedule_delivery_time)?;
+            put_cstring(dst, &b.validity_period)?;
             dst.put_u8(b.registered_delivery);
             dst.put_u8(b.replace_if_present_flag);
             dst.put_u8(b.data_coding);
@@ -774,25 +799,25 @@ fn encode_body(
             put_tlvs(dst, &b.tlvs)
         }
         (CommandId::SubmitSmResp, PduBody::SubmitSmResp(b)) => {
-            put_cstring(dst, &b.message_id);
+            put_cstring(dst, &b.message_id)?;
             put_tlvs(dst, &b.tlvs)
         }
         (CommandId::DeliverSm, PduBody::DeliverSm(b)) => {
-            if b.short_message.len() > 255 {
+            if b.short_message.len() > MAX_SHORT_MESSAGE_LEN {
                 return Err(CodecError::ShortMessageTooLong(b.short_message.len()));
             }
-            put_cstring(dst, &b.service_type);
+            put_cstring(dst, &b.service_type)?;
             dst.put_u8(b.source_addr_ton);
             dst.put_u8(b.source_addr_npi);
-            put_cstring(dst, &b.source_addr);
+            put_cstring(dst, &b.source_addr)?;
             dst.put_u8(b.dest_addr_ton);
             dst.put_u8(b.dest_addr_npi);
-            put_cstring(dst, &b.destination_addr);
+            put_cstring(dst, &b.destination_addr)?;
             dst.put_u8(b.esm_class);
             dst.put_u8(b.protocol_id);
             dst.put_u8(b.priority_flag);
-            put_cstring(dst, &b.schedule_delivery_time);
-            put_cstring(dst, &b.validity_period);
+            put_cstring(dst, &b.schedule_delivery_time)?;
+            put_cstring(dst, &b.validity_period)?;
             dst.put_u8(b.registered_delivery);
             dst.put_u8(b.replace_if_present_flag);
             dst.put_u8(b.data_coding);
@@ -802,61 +827,61 @@ fn encode_body(
             put_tlvs(dst, &b.tlvs)
         }
         (CommandId::DeliverSmResp, PduBody::DeliverSmResp(b)) => {
-            put_cstring(dst, &b.message_id);
+            put_cstring(dst, &b.message_id)?;
             put_tlvs(dst, &b.tlvs)
         }
         (CommandId::DataSm, PduBody::DataSm(b)) => {
-            put_cstring(dst, &b.service_type);
+            put_cstring(dst, &b.service_type)?;
             dst.put_u8(b.source_addr_ton);
             dst.put_u8(b.source_addr_npi);
-            put_cstring(dst, &b.source_addr);
+            put_cstring(dst, &b.source_addr)?;
             dst.put_u8(b.dest_addr_ton);
             dst.put_u8(b.dest_addr_npi);
-            put_cstring(dst, &b.destination_addr);
+            put_cstring(dst, &b.destination_addr)?;
             dst.put_u8(b.esm_class);
             dst.put_u8(b.registered_delivery);
             dst.put_u8(b.data_coding);
             put_tlvs(dst, &b.tlvs)
         }
         (CommandId::DataSmResp, PduBody::DataSmResp(b)) => {
-            put_cstring(dst, &b.message_id);
+            put_cstring(dst, &b.message_id)?;
             put_tlvs(dst, &b.tlvs)
         }
         (CommandId::QuerySm, PduBody::QuerySm(b)) => {
-            put_cstring(dst, &b.message_id);
+            put_cstring(dst, &b.message_id)?;
             dst.put_u8(b.source_addr_ton);
             dst.put_u8(b.source_addr_npi);
-            put_cstring(dst, &b.source_addr);
+            put_cstring(dst, &b.source_addr)?;
             Ok(())
         }
         (CommandId::QuerySmResp, PduBody::QuerySmResp(b)) => {
-            put_cstring(dst, &b.message_id);
-            put_cstring(dst, &b.final_date);
+            put_cstring(dst, &b.message_id)?;
+            put_cstring(dst, &b.final_date)?;
             dst.put_u8(b.message_state);
             dst.put_u8(b.error_code);
             Ok(())
         }
         (CommandId::CancelSm, PduBody::CancelSm(b)) => {
-            put_cstring(dst, &b.service_type);
-            put_cstring(dst, &b.message_id);
+            put_cstring(dst, &b.service_type)?;
+            put_cstring(dst, &b.message_id)?;
             dst.put_u8(b.source_addr_ton);
             dst.put_u8(b.source_addr_npi);
-            put_cstring(dst, &b.source_addr);
+            put_cstring(dst, &b.source_addr)?;
             dst.put_u8(b.dest_addr_ton);
             dst.put_u8(b.dest_addr_npi);
-            put_cstring(dst, &b.destination_addr);
+            put_cstring(dst, &b.destination_addr)?;
             Ok(())
         }
         (CommandId::ReplaceSm, PduBody::ReplaceSm(b)) => {
-            if b.short_message.len() > 255 {
+            if b.short_message.len() > MAX_SHORT_MESSAGE_LEN {
                 return Err(CodecError::ShortMessageTooLong(b.short_message.len()));
             }
-            put_cstring(dst, &b.message_id);
+            put_cstring(dst, &b.message_id)?;
             dst.put_u8(b.source_addr_ton);
             dst.put_u8(b.source_addr_npi);
-            put_cstring(dst, &b.source_addr);
-            put_cstring(dst, &b.schedule_delivery_time);
-            put_cstring(dst, &b.validity_period);
+            put_cstring(dst, &b.source_addr)?;
+            put_cstring(dst, &b.schedule_delivery_time)?;
+            put_cstring(dst, &b.validity_period)?;
             dst.put_u8(b.registered_delivery);
             dst.put_u8(b.sm_default_msg_id);
             dst.put_u8(b.short_message.len() as u8);
@@ -864,15 +889,18 @@ fn encode_body(
             Ok(())
         }
         (CommandId::SubmitMulti, PduBody::SubmitMulti(b)) => {
-            if b.short_message.len() > 255 {
+            if b.short_message.len() > MAX_SHORT_MESSAGE_LEN {
                 return Err(CodecError::ShortMessageTooLong(b.short_message.len()));
             }
-            put_cstring(dst, &b.service_type);
+            if b.dest_addresses.len() > MAX_DEST_ADDRESSES {
+                return Err(CodecError::TooManyDestinations(b.dest_addresses.len()));
+            }
+            put_cstring(dst, &b.service_type)?;
             dst.put_u8(b.source_addr_ton);
             dst.put_u8(b.source_addr_npi);
-            put_cstring(dst, &b.source_addr);
-            dst.put_u8(b.dest_addresses.len().min(255) as u8);
-            for dest in b.dest_addresses.iter().take(255) {
+            put_cstring(dst, &b.source_addr)?;
+            dst.put_u8(b.dest_addresses.len() as u8);
+            for dest in &b.dest_addresses {
                 match dest {
                     DestinationAddress::SmeAddress {
                         dest_addr_ton,
@@ -882,19 +910,19 @@ fn encode_body(
                         dst.put_u8(1);
                         dst.put_u8(*dest_addr_ton);
                         dst.put_u8(*dest_addr_npi);
-                        put_cstring(dst, destination_addr);
+                        put_cstring(dst, destination_addr)?;
                     }
                     DestinationAddress::DistributionList { dl_name } => {
                         dst.put_u8(2);
-                        put_cstring(dst, dl_name);
+                        put_cstring(dst, dl_name)?;
                     }
                 }
             }
             dst.put_u8(b.esm_class);
             dst.put_u8(b.protocol_id);
             dst.put_u8(b.priority_flag);
-            put_cstring(dst, &b.schedule_delivery_time);
-            put_cstring(dst, &b.validity_period);
+            put_cstring(dst, &b.schedule_delivery_time)?;
+            put_cstring(dst, &b.validity_period)?;
             dst.put_u8(b.registered_delivery);
             dst.put_u8(b.replace_if_present_flag);
             dst.put_u8(b.data_coding);
@@ -904,12 +932,15 @@ fn encode_body(
             put_tlvs(dst, &b.tlvs)
         }
         (CommandId::SubmitMultiResp, PduBody::SubmitMultiResp(b)) => {
-            put_cstring(dst, &b.message_id);
-            dst.put_u8(b.unsuccess_smes.len().min(255) as u8);
-            for u in b.unsuccess_smes.iter().take(255) {
+            if b.unsuccess_smes.len() > MAX_DEST_ADDRESSES {
+                return Err(CodecError::TooManyDestinations(b.unsuccess_smes.len()));
+            }
+            put_cstring(dst, &b.message_id)?;
+            dst.put_u8(b.unsuccess_smes.len() as u8);
+            for u in &b.unsuccess_smes {
                 dst.put_u8(u.dest_addr_ton);
                 dst.put_u8(u.dest_addr_npi);
-                put_cstring(dst, &u.destination_addr);
+                put_cstring(dst, &u.destination_addr)?;
                 dst.put_u32(u.error_status_code.as_u32());
             }
             Ok(())
@@ -917,10 +948,10 @@ fn encode_body(
         (CommandId::AlertNotification, PduBody::AlertNotification(b)) => {
             dst.put_u8(b.source_addr_ton);
             dst.put_u8(b.source_addr_npi);
-            put_cstring(dst, &b.source_addr);
+            put_cstring(dst, &b.source_addr)?;
             dst.put_u8(b.esme_addr_ton);
             dst.put_u8(b.esme_addr_npi);
-            put_cstring(dst, &b.esme_addr);
+            put_cstring(dst, &b.esme_addr)?;
             put_tlvs(dst, &b.tlvs)
         }
         _ => Err(CodecError::MismatchedBody { command_id }),

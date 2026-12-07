@@ -455,3 +455,300 @@ proptest! {
         let _ = codec.decode(&mut buf);
     }
 }
+
+#[test]
+fn encode_truncates_dst_on_any_encode_body_error() {
+    use tokio_util::codec::Encoder;
+    let mut codec = SmppCodec::default();
+
+    let bad_pdus: Vec<Pdu> = vec![
+        // ShortMessageTooLong (255 > 254)
+        Pdu::submit_sm(
+            1,
+            SubmitSm {
+                short_message: Bytes::from(vec![b'A'; 255]),
+                ..Default::default()
+            },
+        ),
+        // EmbeddedNulInCString
+        Pdu::submit_sm(
+            2,
+            SubmitSm {
+                source_addr: CompactString::new("BAD\0SRC"),
+                ..Default::default()
+            },
+        ),
+        // TlvTooLong (> 65535)
+        Pdu::submit_sm(
+            3,
+            SubmitSm {
+                tlvs: vec![Tlv::octet_string(
+                    tlv_tag::MESSAGE_PAYLOAD,
+                    Bytes::from(vec![b'X'; 70_000]),
+                )],
+                ..Default::default()
+            },
+        ),
+        // MismatchedBody (Empty on request PDU)
+        Pdu::new(
+            PduHeader::new(CommandId::SubmitSm, CommandStatus::EsmeRok, 4),
+            PduBody::Empty,
+        ),
+        // TooManyDestinations (255 > 254)
+        Pdu::new(
+            PduHeader::new(CommandId::SubmitMulti, CommandStatus::EsmeRok, 5),
+            PduBody::SubmitMulti(Box::new(SubmitMulti {
+                dest_addresses: (0..255)
+                    .map(|i| DestinationAddress::SmeAddress {
+                        dest_addr_ton: 1,
+                        dest_addr_npi: 1,
+                        destination_addr: CompactString::from(format!("628{i:06}")),
+                    })
+                    .collect(),
+                ..Default::default()
+            })),
+        ),
+    ];
+
+    for bad in &bad_pdus {
+        let mut buf = BytesMut::from(&b"EXISTING-VALID-BYTES"[..]);
+        assert!(
+            codec.encode(bad, &mut buf).is_err(),
+            "expected encode error for {bad:?}"
+        );
+        assert_eq!(
+            buf.as_ref(),
+            b"EXISTING-VALID-BYTES",
+            "dst must be truncated back to start on encode error"
+        );
+    }
+}
+
+#[test]
+fn put_cstring_rejects_embedded_nul_in_all_string_fields() {
+    let mut codec = SmppCodec::default();
+    let cases = vec![
+        Pdu::submit_sm(
+            1,
+            SubmitSm {
+                service_type: CompactString::new("CM\0T"),
+                ..Default::default()
+            },
+        ),
+        Pdu::submit_sm(
+            2,
+            SubmitSm {
+                source_addr: CompactString::new("SRC\0INJECT"),
+                ..Default::default()
+            },
+        ),
+        Pdu::submit_sm(
+            3,
+            SubmitSm {
+                destination_addr: CompactString::new("628\x00123"),
+                ..Default::default()
+            },
+        ),
+        Pdu::submit_sm(
+            4,
+            SubmitSm {
+                validity_period: CompactString::new("0000\0R"),
+                ..Default::default()
+            },
+        ),
+        Pdu::bind_request(
+            CommandId::BindTransceiver,
+            5,
+            BindRequest {
+                system_id: CompactString::new("es\0me"),
+                ..Default::default()
+            },
+        ),
+    ];
+    for pdu in cases {
+        let err = codec.encode_to_bytes(&pdu).unwrap_err();
+        assert!(
+            matches!(err, CodecError::EmbeddedNulInCString),
+            "expected EmbeddedNulInCString, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn sm_length_cap_254_submit_multi_cap_254_and_reject_empty_request_bodies() {
+    let mut codec = SmppCodec::default();
+
+    // Exactly 254 bytes succeeds; 255 fails with ShortMessageTooLong(255).
+    let ok_sm = Pdu::submit_sm(
+        1,
+        SubmitSm {
+            short_message: Bytes::from(vec![b'A'; 254]),
+            ..Default::default()
+        },
+    );
+    assert!(codec.encode_to_bytes(&ok_sm).is_ok());
+
+    for bad_pdu in [
+        Pdu::submit_sm(
+            2,
+            SubmitSm {
+                short_message: Bytes::from(vec![b'A'; 255]),
+                ..Default::default()
+            },
+        ),
+        Pdu::deliver_sm(
+            3,
+            DeliverSm {
+                short_message: Bytes::from(vec![b'A'; 255]),
+                ..Default::default()
+            },
+        ),
+        Pdu::new(
+            PduHeader::new(CommandId::ReplaceSm, CommandStatus::EsmeRok, 4),
+            PduBody::ReplaceSm(Box::new(ReplaceSm {
+                short_message: Bytes::from(vec![b'A'; 255]),
+                ..Default::default()
+            })),
+        ),
+        Pdu::new(
+            PduHeader::new(CommandId::SubmitMulti, CommandStatus::EsmeRok, 5),
+            PduBody::SubmitMulti(Box::new(SubmitMulti {
+                short_message: Bytes::from(vec![b'A'; 255]),
+                ..Default::default()
+            })),
+        ),
+    ] {
+        assert!(matches!(
+            codec.encode_to_bytes(&bad_pdu),
+            Err(CodecError::ShortMessageTooLong(255))
+        ));
+    }
+
+    // SubmitMulti / SubmitMultiResp: 254 allowed, 255 rejected with TooManyDestinations(255).
+    let make_dests = |n: usize| -> Vec<DestinationAddress> {
+        (0..n)
+            .map(|i| DestinationAddress::SmeAddress {
+                dest_addr_ton: 1,
+                dest_addr_npi: 1,
+                destination_addr: CompactString::from(format!("628{i:04}")),
+            })
+            .collect()
+    };
+    let ok_multi = Pdu::new(
+        PduHeader::new(CommandId::SubmitMulti, CommandStatus::EsmeRok, 6),
+        PduBody::SubmitMulti(Box::new(SubmitMulti {
+            dest_addresses: make_dests(254),
+            ..Default::default()
+        })),
+    );
+    assert!(codec.encode_to_bytes(&ok_multi).is_ok());
+
+    let bad_multi = Pdu::new(
+        PduHeader::new(CommandId::SubmitMulti, CommandStatus::EsmeRok, 7),
+        PduBody::SubmitMulti(Box::new(SubmitMulti {
+            dest_addresses: make_dests(255),
+            ..Default::default()
+        })),
+    );
+    assert!(matches!(
+        codec.encode_to_bytes(&bad_multi),
+        Err(CodecError::TooManyDestinations(255))
+    ));
+
+    let make_unsuccess = |n: usize| -> Vec<UnsuccessSme> {
+        (0..n)
+            .map(|i| UnsuccessSme {
+                dest_addr_ton: 1,
+                dest_addr_npi: 1,
+                destination_addr: CompactString::from(format!("628{i:04}")),
+                error_status_code: CommandStatus::EsmeRinvdstadr,
+            })
+            .collect()
+    };
+    let ok_multi_resp = Pdu::new(
+        PduHeader::new(CommandId::SubmitMultiResp, CommandStatus::EsmeRok, 8),
+        PduBody::SubmitMultiResp(SubmitMultiResp {
+            message_id: CompactString::new("m1"),
+            unsuccess_smes: make_unsuccess(254),
+        }),
+    );
+    assert!(codec.encode_to_bytes(&ok_multi_resp).is_ok());
+
+    let bad_multi_resp = Pdu::new(
+        PduHeader::new(CommandId::SubmitMultiResp, CommandStatus::EsmeRok, 9),
+        PduBody::SubmitMultiResp(SubmitMultiResp {
+            message_id: CompactString::new("m1"),
+            unsuccess_smes: make_unsuccess(255),
+        }),
+    );
+    assert!(matches!(
+        codec.encode_to_bytes(&bad_multi_resp),
+        Err(CodecError::TooManyDestinations(255))
+    ));
+
+    // Request PDUs with mandatory bodies must reject PduBody::Empty with MismatchedBody.
+    for cmd in [
+        CommandId::BindReceiver,
+        CommandId::BindTransmitter,
+        CommandId::BindTransceiver,
+        CommandId::Outbind,
+        CommandId::SubmitSm,
+        CommandId::DeliverSm,
+        CommandId::DataSm,
+        CommandId::QuerySm,
+        CommandId::CancelSm,
+        CommandId::ReplaceSm,
+        CommandId::SubmitMulti,
+        CommandId::AlertNotification,
+    ] {
+        let pdu = Pdu::new(
+            PduHeader::new(cmd, CommandStatus::EsmeRok, 10),
+            PduBody::Empty,
+        );
+        assert!(
+            matches!(
+                codec.encode_to_bytes(&pdu),
+                Err(CodecError::MismatchedBody { command_id }) if command_id == cmd
+            ),
+            "expected MismatchedBody for {cmd} with PduBody::Empty"
+        );
+    }
+}
+
+#[test]
+fn is_delivery_receipt_recognizes_intermediate_notifications() {
+    let dlr_standard = DeliverSm {
+        esm_class: 0x04,
+        ..Default::default()
+    };
+    assert!(dlr_standard.is_delivery_receipt());
+    assert!(!dlr_standard.is_intermediate_notification());
+
+    let dlr_intermediate = DeliverSm {
+        esm_class: 0x20,
+        ..Default::default()
+    };
+    assert!(dlr_intermediate.is_delivery_receipt());
+    assert!(dlr_intermediate.is_intermediate_notification());
+
+    let dlr_intermediate_udhi = DeliverSm {
+        esm_class: 0x60,
+        ..Default::default()
+    };
+    assert!(dlr_intermediate_udhi.is_delivery_receipt());
+    assert!(dlr_intermediate_udhi.is_intermediate_notification());
+
+    let normal_mo = DeliverSm {
+        esm_class: 0x40,
+        ..Default::default()
+    };
+    assert!(!normal_mo.is_delivery_receipt());
+    assert!(!normal_mo.is_intermediate_notification());
+
+    let data_intermediate = DataSm {
+        esm_class: 0x20,
+        ..Default::default()
+    };
+    assert!(data_intermediate.is_delivery_receipt());
+    assert!(data_intermediate.is_intermediate_notification());
+}

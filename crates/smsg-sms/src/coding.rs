@@ -1,6 +1,10 @@
 //! SMPP `data_coding` validation, GSM message class helpers, and text encode/decode.
 
-use crate::gsm0338::{decode_gsm0338_unpacked, encode_gsm0338_unpacked};
+use crate::gsm0338::{
+    NationalLanguageShift, decode_gsm0338_unpacked, decode_gsm0338_with_shift,
+    encode_gsm0338_unpacked,
+};
+use crate::split::ESM_CLASS_UDHI;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
@@ -126,10 +130,12 @@ pub const fn is_binary_coding(data_coding: u8) -> bool {
     matches!(data_coding, 0x02 | 0x04 | 0x14..=0x17 | 0xF4..=0xF7)
 }
 
-/// Returns `true` if `data_coding` indicates GSM Class 2 (SIM/USIM data download).
+/// Returns `true` if `data_coding` indicates GSM Class 2 SIM/USIM data download
+/// (`0xF2`, `0xF6`, or 8-bit binary Class 2 `0x16`), excluding Class 2 text codings
+/// (`0x12` GSM-7, `0x1A` UCS-2) so multipart text MOs are still reassembled.
 #[inline]
 pub const fn is_sim_data_download(data_coding: u8) -> bool {
-    matches!(gsm_message_class(data_coding), Some(2))
+    (is_gsm_message_class(data_coding) && (data_coding & 0x03) == 2) || data_coding == 0x16
 }
 
 /// Normalize an inbound or message-class `data_coding` byte to its underlying base alphabet:
@@ -154,6 +160,50 @@ pub const fn normalize_inbound_data_coding(data_coding: u8) -> u8 {
     }
 }
 
+/// Encode UTF-8 text using an `encoding_rs` encoding, replacing any unmappable characters
+/// cleanly with ASCII `'?'` instead of WHATWG HTML numeric character references (`&#NNNN;`).
+fn encode_with_question_mark_replacement(
+    encoding: &'static encoding_rs::Encoding,
+    text: &str,
+) -> Vec<u8> {
+    let mut encoder = encoding.new_encoder();
+    let mut out = Vec::with_capacity(text.len() + 16);
+    let mut scratch = [0u8; 256];
+    let mut src = text;
+    loop {
+        let (result, read, written) =
+            encoder.encode_from_utf8_without_replacement(src, &mut scratch, true);
+        out.extend_from_slice(&scratch[..written]);
+        src = &src[read..];
+        match result {
+            encoding_rs::EncoderResult::InputEmpty => break,
+            encoding_rs::EncoderResult::OutputFull => continue,
+            encoding_rs::EncoderResult::Unmappable(_) => {
+                // Feed '?' through the encoder so stateful encodings (ISO-2022-JP)
+                // emit the proper shift back to ASCII before '?'.
+                let mut q_src = "?";
+                while !q_src.is_empty() {
+                    let (q_res, q_read, q_written) = encoder.encode_from_utf8_without_replacement(
+                        q_src,
+                        &mut scratch,
+                        src.is_empty(),
+                    );
+                    out.extend_from_slice(&scratch[..q_written]);
+                    q_src = &q_src[q_read..];
+                    if matches!(q_res, encoding_rs::EncoderResult::InputEmpty) {
+                        break;
+                    }
+                    if matches!(q_res, encoding_rs::EncoderResult::Unmappable(_)) {
+                        out.push(b'?');
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Encode UTF-8 text into SMPP `short_message` bytes according to `data_coding`.
 ///
 /// Supported `data_coding` values include standard SMPP `{0..=10, 13, 14}`,
@@ -169,11 +219,18 @@ pub fn encode_text(text: &str, data_coding: u8) -> Result<Bytes, SmsEncodingErro
             .chars()
             .map(|c| if c.is_ascii() { c as u8 } else { b'?' })
             .collect(),
-        2 | 4 | 13 => return Ok(Bytes::copy_from_slice(text.as_bytes())),
-        3 => encoding_rs::WINDOWS_1252.encode(text).0.into_owned(),
-        5 | 9 => encoding_rs::SHIFT_JIS.encode(text).0.into_owned(),
-        6 => encoding_rs::ISO_8859_5.encode(text).0.into_owned(),
-        7 => encoding_rs::ISO_8859_8.encode(text).0.into_owned(),
+        2 | 4 => return Ok(Bytes::copy_from_slice(text.as_bytes())),
+        // True ISO-8859-1 (Latin-1): U+0000..=U+00FF map 1:1 to 0x00..=0xFF; others -> '?' (NOT Windows-1252).
+        3 => text
+            .chars()
+            .map(|c| {
+                let cp = c as u32;
+                if cp <= 0xFF { cp as u8 } else { b'?' }
+            })
+            .collect(),
+        5 | 9 => encode_with_question_mark_replacement(encoding_rs::SHIFT_JIS, text),
+        6 => encode_with_question_mark_replacement(encoding_rs::ISO_8859_5, text),
+        7 => encode_with_question_mark_replacement(encoding_rs::ISO_8859_8, text),
         8 => {
             let mut buf = Vec::with_capacity(text.len() * 2);
             for unit in text.encode_utf16() {
@@ -181,8 +238,10 @@ pub fn encode_text(text: &str, data_coding: u8) -> Result<Bytes, SmsEncodingErro
             }
             buf
         }
-        10 => encoding_rs::ISO_2022_JP.encode(text).0.into_owned(),
-        14 => encoding_rs::EUC_KR.encode(text).0.into_owned(),
+        10 => encode_with_question_mark_replacement(encoding_rs::ISO_2022_JP, text),
+        // Extended Kanji JIS (JIS X 0212 / EUC-JP) instead of raw UTF-8.
+        13 => encode_with_question_mark_replacement(encoding_rs::EUC_JP, text),
+        14 => encode_with_question_mark_replacement(encoding_rs::EUC_KR, text),
         _ => return Err(SmsEncodingError::InvalidDataCoding(data_coding)),
     };
     Ok(Bytes::from(out))
@@ -193,8 +252,24 @@ pub fn encode_text(text: &str, data_coding: u8) -> Result<Bytes, SmsEncodingErro
 /// Handles inbound `0xF0`-masked GSM message class values as well as all standard
 /// SMPP `data_coding` values without panicking on invalid byte sequences.
 pub fn decode_text(bytes: &[u8], data_coding: u8) -> String {
+    decode_text_with_shift(bytes, data_coding, NationalLanguageShift::DEFAULT)
+}
+
+/// Lossily decode SMPP `short_message` bytes into a UTF-8 `String`, applying the given
+/// 3GPP TS 23.038 National Language Shift tables when `data_coding` normalizes to GSM-7 (`0`).
+pub fn decode_text_with_shift(
+    bytes: &[u8],
+    data_coding: u8,
+    shift: NationalLanguageShift,
+) -> String {
     match normalize_inbound_data_coding(data_coding) {
-        0 => decode_gsm0338_unpacked(bytes),
+        0 => {
+            if shift.is_default() {
+                decode_gsm0338_unpacked(bytes)
+            } else {
+                decode_gsm0338_with_shift(bytes, shift)
+            }
+        }
         1 => bytes
             .iter()
             .map(|&b| {
@@ -205,15 +280,32 @@ pub fn decode_text(bytes: &[u8], data_coding: u8) -> String {
                 }
             })
             .collect(),
-        3 => encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned(),
+        // True ISO-8859-1 (Latin-1): 0x00..=0xFF map 1:1 to U+0000..=U+00FF (NOT Windows-1252).
+        3 => bytes.iter().map(|&b| b as char).collect(),
         5 | 9 => encoding_rs::SHIFT_JIS.decode(bytes).0.into_owned(),
         6 => encoding_rs::ISO_8859_5.decode(bytes).0.into_owned(),
         7 => encoding_rs::ISO_8859_8.decode(bytes).0.into_owned(),
         8 => decode_utf16be_lossy(bytes),
         10 => encoding_rs::ISO_2022_JP.decode(bytes).0.into_owned(),
+        13 => encoding_rs::EUC_JP.decode(bytes).0.into_owned(),
         14 => encoding_rs::EUC_KR.decode(bytes).0.into_owned(),
         _ => String::from_utf8_lossy(bytes).into_owned(),
     }
+}
+
+/// Decode an SMPP `short_message` that may carry a UDH (`esm_class & 0x40 != 0`),
+/// automatically stripping the UDH and applying any National Language Shift IEIs (`0x24`/`0x25`).
+pub fn decode_text_with_udh(bytes: &[u8], data_coding: u8, esm_class: u8) -> String {
+    if (esm_class & ESM_CLASS_UDHI) != 0 && !bytes.is_empty() {
+        let udhl = bytes[0] as usize;
+        if let Some(udh_end) = 1usize.checked_add(udhl)
+            && udh_end <= bytes.len()
+        {
+            let shift = NationalLanguageShift::from_udh(bytes);
+            return decode_text_with_shift(&bytes[udh_end..], data_coding, shift);
+        }
+    }
+    decode_text(bytes, data_coding)
 }
 
 fn decode_utf16be_lossy(bytes: &[u8]) -> String {
@@ -336,8 +428,13 @@ mod tests {
         let b14 = encode_text("안녕하세요", 14).unwrap();
         assert_eq!(decode_text(&b14, 14), "안녕하세요");
 
-        // Raw UTF-8 (2, 4, 13)
-        for dc in [2, 4, 13] {
+        // Extended Kanji JIS (13 -> EUC-JP)
+        let b13 = encode_text("日本語", 13).unwrap();
+        assert_eq!(decode_text(&b13, 13), "日本語");
+        assert_ne!(b13.as_ref(), "日本語".as_bytes());
+
+        // Raw 8-bit octets (2, 4)
+        for dc in [2, 4] {
             let b = encode_text("raw-bytes-🚀", dc).unwrap();
             assert_eq!(decode_text(&b, dc), "raw-bytes-🚀");
         }
@@ -347,5 +444,35 @@ mod tests {
     fn decode_utf16be_odd_and_unpaired_surrogate_is_lossy_safe() {
         let s = decode_text(&[0x00, 0x41, 0xD8, 0x3D, 0x42], 8);
         assert_eq!(s, "A\u{FFFD}\u{FFFD}");
+    }
+
+    #[test]
+    fn no_html_entities_true_iso_8859_1_dc13_and_sim_class2_text() {
+        // Unmappable emoji must become '?', NEVER HTML numeric entity "&#128512;".
+        for dc in [3, 5, 6, 7, 9, 10, 13, 14] {
+            let encoded = encode_text("Hi😀ok", dc).unwrap();
+            let decoded = decode_text(&encoded, dc);
+            assert!(
+                !decoded.contains("&#"),
+                "dc={dc} emitted HTML entity: {decoded:?}"
+            );
+            assert_eq!(decoded, "Hi?ok", "dc={dc} mismatch");
+        }
+
+        // True ISO-8859-1 (dc=3): '€' is NOT 0x80 (Windows-1252); byte 0x80 decodes as U+0080.
+        let latin1_euro = encode_text("10€", 3).unwrap();
+        assert_eq!(latin1_euro.as_ref(), b"10?");
+        assert_eq!(decode_text(&[0x80, 0xE9], 3), "\u{0080}é");
+
+        // ISO-2022-JP stateful shift back to ASCII before '?' replacement.
+        let jp_emoji = encode_text("日本語😀ABC", 10).unwrap();
+        assert_eq!(decode_text(&jp_emoji, 10), "日本語?ABC");
+
+        // is_sim_data_download excludes Class 2 text codings (0x12 GSM-7, 0x1A UCS-2).
+        assert!(is_sim_data_download(0xF6));
+        assert!(is_sim_data_download(0xF2));
+        assert!(is_sim_data_download(0x16));
+        assert!(!is_sim_data_download(0x12));
+        assert!(!is_sim_data_download(0x1A));
     }
 }

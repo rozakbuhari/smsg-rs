@@ -408,6 +408,122 @@ mod tests {
         smsc.shutdown();
     }
 
+    #[tokio::test]
+    async fn smsc_rejects_pre_bind_and_rx_only_submit_sm_with_rinvbndsts() {
+        let smsc = SmscSimulator::start(SmscSimConfig::default())
+            .await
+            .expect("start smsc");
+
+        let mut codec = SmppCodec::default();
+        let mut stream = TcpStream::connect(smsc.local_addr()).await.unwrap();
+        let mut out = BytesMut::new();
+        let mut inp = BytesMut::with_capacity(1024);
+
+        // 1. SubmitSm BEFORE any Bind must be rejected with ESME_RINVBNDSTS.
+        codec
+            .encode(&Pdu::submit_sm(1, SubmitSm::default()), &mut out)
+            .unwrap();
+        stream.write_all(&out).await.unwrap();
+        out.clear();
+        let r1 = read_next_pdu(&mut stream, &mut codec, &mut inp).await;
+        assert_eq!(r1.header.command_id, CommandId::SubmitSmResp);
+        assert_eq!(r1.header.command_status, CommandStatus::EsmeRinvbndsts);
+        assert_eq!(smsc.stats().snapshot().submits_received, 0);
+
+        // 2. BindReceiver (RX-only) then SubmitSm -> rejected with ESME_RINVBNDSTS.
+        codec
+            .encode(
+                &Pdu::bind_request(
+                    CommandId::BindReceiver,
+                    2,
+                    BindRequest {
+                        system_id: CompactString::const_new("rx_only"),
+                        ..Default::default()
+                    },
+                ),
+                &mut out,
+            )
+            .unwrap();
+        stream.write_all(&out).await.unwrap();
+        out.clear();
+        let br = read_next_pdu(&mut stream, &mut codec, &mut inp).await;
+        assert_eq!(br.header.command_status, CommandStatus::EsmeRok);
+
+        codec
+            .encode(&Pdu::submit_sm(3, SubmitSm::default()), &mut out)
+            .unwrap();
+        stream.write_all(&out).await.unwrap();
+        out.clear();
+        let r2 = read_next_pdu(&mut stream, &mut codec, &mut inp).await;
+        assert_eq!(r2.header.command_id, CommandId::SubmitSmResp);
+        assert_eq!(r2.header.command_status, CommandStatus::EsmeRinvbndsts);
+        assert_eq!(smsc.stats().snapshot().submits_received, 0);
+
+        smsc.shutdown();
+    }
+
+    #[tokio::test]
+    async fn esme_loadgen_exits_on_codec_error_and_encodes_gsm7_and_ucs2() {
+        use tokio::net::TcpListener;
+
+        // 1. Server sends BindResp OK followed by a malformed PDU (command_length = 4 < 16) ->
+        //    esme loadgen reader MUST exit cleanly instead of looping infinitely!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(parking_lot::Mutex::new(None::<(u8, Bytes)>));
+        let cap_clone = captured.clone();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut codec = SmppCodec::default();
+            let mut rbuf = BytesMut::with_capacity(4096);
+            let mut wbuf = BytesMut::new();
+            let bind = read_next_pdu(&mut sock, &mut codec, &mut rbuf).await;
+            codec
+                .encode(
+                    &Pdu::bind_resp(
+                        CommandId::BindTransceiverResp,
+                        CommandStatus::EsmeRok,
+                        bind.sequence_number(),
+                        "bad-srv",
+                    ),
+                    &mut wbuf,
+                )
+                .unwrap();
+            sock.write_all(&wbuf).await.unwrap();
+            let sm = read_next_pdu(&mut sock, &mut codec, &mut rbuf).await;
+            if let PduBody::SubmitSm(body) = sm.body {
+                *cap_clone.lock() = Some((body.data_coding, body.short_message));
+            }
+            // Send corrupt frame with command_length = 4 -> triggers CodecError::InvalidCommandLength
+            sock.write_all(&4u32.to_be_bytes()).await.unwrap();
+            let _ = sock.flush().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let report = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_esme_load(EsmeLoadConfig {
+                target: addr,
+                binds: 1,
+                window: 4,
+                rate: 100,
+                duration: Duration::from_millis(80),
+                message: "Hi 🚀".to_owned(), // non-GSM-7 -> must use data_coding=8 UTF-16BE
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("esme loadgen must not hang on CodecError")
+        .expect("esme loadgen completes");
+        assert!(report.total_sent >= 1);
+
+        let (dc, sm) = captured.lock().clone().expect("captured submit_sm");
+        assert_eq!(dc, 8);
+        assert_eq!(smsg_sms::decode_text(&sm, 8), "Hi 🚀");
+        let _ = srv.await;
+    }
+
     async fn read_next_pdu(
         stream: &mut TcpStream,
         codec: &mut SmppCodec,

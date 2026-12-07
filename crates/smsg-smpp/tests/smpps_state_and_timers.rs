@@ -151,7 +151,7 @@ fn session_state_helper_methods() {
 }
 
 #[tokio::test]
-async fn command_whitelist_rejects_disallowed_commands_with_rsyserr_and_disconnect() {
+async fn command_whitelist_rejects_disallowed_commands_and_nacks_unsupported_bound_commands() {
     tokio::time::pause();
 
     let cfg = Arc::new(SmppServerConfig::default());
@@ -160,7 +160,7 @@ async fn command_whitelist_rejects_disallowed_commands_with_rsyserr_and_disconne
     let stats = Arc::new(SmppServerStats::new());
     let cancel = CancellationToken::new();
 
-    // Test every disallowed command in BOTH OPEN and BOUND_TRX states.
+    // Test every disallowed/unsupported command in BOTH OPEN and BOUND_TRX states.
     for bind_first in [false, true] {
         for (name, pdu) in disallowed_pdus() {
             let (mut client, server) = tokio::io::duplex(4096);
@@ -188,21 +188,49 @@ async fn command_whitelist_rejects_disallowed_commands_with_rsyserr_and_disconne
             }
 
             let expected_seq = pdu.sequence_number();
+            let is_unsupported_bound_cmd = bind_first
+                && matches!(
+                    pdu.command_id(),
+                    CommandId::QuerySm
+                        | CommandId::CancelSm
+                        | CommandId::ReplaceSm
+                        | CommandId::SubmitMulti
+                );
+
             write_pdu(&mut client, &pdu).await;
             let resp = read_pdu(&mut client, &mut rbuf)
                 .await
                 .unwrap_or_else(|| panic!("expected generic_nack for {name} (bound={bind_first})"));
             assert_eq!(resp.command_id(), CommandId::GenericNack, "{name}");
-            assert_eq!(
-                resp.command_status(),
-                CommandStatus::EsmeRsyserr,
-                "{name} (bound={bind_first})"
-            );
             assert_eq!(resp.sequence_number(), expected_seq, "{name}");
-            assert!(
-                read_pdu(&mut client, &mut rbuf).await.is_none(),
-                "{name} must disconnect"
-            );
+
+            if is_unsupported_bound_cmd {
+                assert_eq!(
+                    resp.command_status(),
+                    CommandStatus::EsmeRinvcmdid,
+                    "{name} in bound state must return ESME_RINVCMDID"
+                );
+                // Session MUST remain open and healthy after ESME_RINVCMDID.
+                write_pdu(&mut client, &Pdu::enquire_link(900)).await;
+                let el_resp = read_pdu(&mut client, &mut rbuf)
+                    .await
+                    .expect("session must stay alive after unsupported bound command");
+                assert_eq!(el_resp.command_id(), CommandId::EnquireLinkResp);
+                assert_eq!(el_resp.command_status(), CommandStatus::EsmeRok);
+                assert_eq!(el_resp.sequence_number(), 900);
+                write_pdu(&mut client, &Pdu::unbind(901)).await;
+                let _ = read_pdu(&mut client, &mut rbuf).await;
+            } else {
+                assert_eq!(
+                    resp.command_status(),
+                    CommandStatus::EsmeRsyserr,
+                    "{name} (bound={bind_first})"
+                );
+                assert!(
+                    read_pdu(&mut client, &mut rbuf).await.is_none(),
+                    "{name} must disconnect"
+                );
+            }
             srv.await.unwrap();
         }
     }

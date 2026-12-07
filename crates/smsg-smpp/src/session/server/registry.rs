@@ -1,4 +1,4 @@
-use crate::pdu::DeliverSm;
+use crate::pdu::{DataSm, DeliverSm};
 use crate::session::server::stats::{UserSmppStats, UserSmppStatsSnapshot};
 use crate::status::CommandStatus;
 use compact_str::CompactString;
@@ -22,12 +22,19 @@ pub enum DeliverError {
     Timeout,
     #[error("session outbound deliver_sm window is full")]
     WindowFull,
+    #[error("failed to encode outbound PDU: {0}")]
+    EncodeFailed(String),
 }
 
 /// Commands sent from [`SmppServerRegistry`] to an active server session task.
 pub(crate) enum ServerSessionCmd {
     DeliverSm {
         pdu: Box<DeliverSm>,
+        timeout: Duration,
+        reply: oneshot::Sender<Result<CommandStatus, DeliverError>>,
+    },
+    DataSm {
+        pdu: Box<DataSm>,
         timeout: Duration,
         reply: oneshot::Sender<Result<CommandStatus, DeliverError>>,
     },
@@ -215,6 +222,42 @@ impl SmppServerRegistry {
         pdu: DeliverSm,
         timeout: Duration,
     ) -> Result<CommandStatus, DeliverError> {
+        self.deliver_with_failover(system_id, timeout, move |reply| {
+            ServerSessionCmd::DeliverSm {
+                pdu: Box::new(pdu.clone()),
+                timeout,
+                reply,
+            }
+        })
+        .await
+    }
+
+    /// Delivers a `data_sm` PDU to `system_id` using round-robin across ONLY `BOUND_RX` and
+    /// `BOUND_TRX` sessions, failing over automatically to surviving sibling binds if a session
+    /// drops or times out.
+    pub async fn deliver_data_sm(
+        &self,
+        system_id: &str,
+        pdu: DataSm,
+        timeout: Duration,
+    ) -> Result<CommandStatus, DeliverError> {
+        self.deliver_with_failover(system_id, timeout, move |reply| ServerSessionCmd::DataSm {
+            pdu: Box::new(pdu.clone()),
+            timeout,
+            reply,
+        })
+        .await
+    }
+
+    async fn deliver_with_failover<F>(
+        &self,
+        system_id: &str,
+        timeout: Duration,
+        make_cmd: F,
+    ) -> Result<CommandStatus, DeliverError>
+    where
+        F: Fn(oneshot::Sender<Result<CommandStatus, DeliverError>>) -> ServerSessionCmd,
+    {
         let bucket = self
             .users
             .read(system_id, |_, v| v.clone())
@@ -240,17 +283,14 @@ impl SmppServerRegistry {
         let mut last_err = DeliverError::NoBoundReceiver(system_id.to_string());
         for candidate in candidates {
             let (tx, rx) = oneshot::channel();
-            let cmd = ServerSessionCmd::DeliverSm {
-                pdu: Box::new(pdu.clone()),
-                timeout,
-                reply: tx,
-            };
+            let cmd = make_cmd(tx);
             if candidate.cmd_tx.send(cmd).await.is_err() {
                 last_err = DeliverError::SessionClosed;
                 continue;
             }
             match tokio::time::timeout(timeout + Duration::from_millis(250), rx).await {
                 Ok(Ok(Ok(status))) => return Ok(status),
+                Ok(Ok(Err(err @ DeliverError::EncodeFailed(_)))) => return Err(err),
                 Ok(Ok(Err(err))) => {
                     last_err = err;
                     // Fail over to the next surviving RX/TRX sibling bind.
