@@ -18,8 +18,46 @@ use serde::{Deserialize, Serialize};
 use smsg_core::Money;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Optional structured NATS authentication and TLS settings for cluster connections.
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NatsClientConfig {
+    /// Static NATS bearer token authentication.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// NATS username (must be paired with `password`).
+    #[serde(default)]
+    pub username: Option<String>,
+    /// NATS password (must be paired with `username`).
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Path to a NATS `.creds` NKey/JWT credentials file.
+    #[serde(default)]
+    pub creds_path: Option<PathBuf>,
+    /// Require TLS when connecting to NATS servers.
+    #[serde(default)]
+    pub tls_enabled: bool,
+    /// Optional custom PEM CA certificate bundle for verifying NATS TLS servers.
+    #[serde(default)]
+    pub tls_ca_cert: Option<PathBuf>,
+}
+
+impl fmt::Debug for NatsClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NatsClientConfig")
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("creds_path", &self.creds_path)
+            .field("tls_enabled", &self.tls_enabled)
+            .field("tls_ca_cert", &self.tls_ca_cert)
+            .finish()
+    }
+}
 
 /// Configuration for the distributed NATS JetStream + PostgreSQL cluster backend.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,9 +101,95 @@ pub struct ClusterStores {
     pub ledger: Arc<ClusterLedger>,
 }
 
-/// Connects to NATS JetStream and PostgreSQL, initializes all cluster schemas, streams,
-/// and KV buckets, and returns ready-to-use `ClusterStores`.
+/// Redacts embedded userinfo (`scheme://user:pass@host`) from a NATS URL for safe logging/errors.
+pub(crate) fn redact_nats_url(raw: &str) -> String {
+    if let Some(scheme_end) = raw.find("://") {
+        let rest = &raw[scheme_end + 3..];
+        if let Some(at_pos) = rest.find('@') {
+            return format!("{}://***@{}", &raw[..scheme_end], &rest[at_pos + 1..]);
+        }
+    }
+    raw.to_string()
+}
+
+/// Builds `async_nats::ConnectOptions` from structured [`NatsClientConfig`] auth and TLS settings.
+pub async fn build_nats_connect_options(
+    nats_cfg: &NatsClientConfig,
+) -> StoreResult<async_nats::ConnectOptions> {
+    let mut opts = async_nats::ConnectOptions::new().client_capacity(8192);
+
+    if let Some(ref creds_path) = nats_cfg.creds_path {
+        let contents = tokio::fs::read_to_string(creds_path).await.map_err(|e| {
+            StoreError::Nats(format!(
+                "read NATS credentials file '{}': {e}",
+                creds_path.display()
+            ))
+        })?;
+        let has_jwt = contents.contains("-----BEGIN NATS USER JWT-----");
+        let has_seed = contents.contains("-----BEGIN USER NKEY SEED-----");
+        if !has_jwt || !has_seed {
+            return Err(StoreError::Cluster(format!(
+                "NATS credentials file '{}' is missing required JWT or NKEY SEED block",
+                creds_path.display()
+            )));
+        }
+        return Err(StoreError::Cluster(
+            "NATS .creds NKey/JWT auth requires enabling the `nkeys` feature on `async-nats` in workspace Cargo.toml (use `token` or `username`/`password`, or enable `async-nats` feature `nkeys`)"
+                .into(),
+        ));
+    }
+
+    if let Some(ref token) = nats_cfg.token {
+        if token.is_empty() {
+            return Err(StoreError::Cluster(
+                "NATS auth token must not be empty".into(),
+            ));
+        }
+        opts = opts.token(token.clone());
+    } else {
+        match (&nats_cfg.username, &nats_cfg.password) {
+            (Some(user), Some(pass)) => {
+                opts = opts.user_and_password(user.clone(), pass.clone());
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(StoreError::Cluster(
+                    "NATS username and password must both be set when using user/password auth"
+                        .into(),
+                ));
+            }
+            (None, None) => {}
+        }
+    }
+
+    if let Some(ref ca_cert) = nats_cfg.tls_ca_cert {
+        if !ca_cert.exists() {
+            return Err(StoreError::Cluster(format!(
+                "NATS TLS CA certificate '{}' does not exist",
+                ca_cert.display()
+            )));
+        }
+        opts = opts
+            .add_root_certificates(ca_cert.clone())
+            .require_tls(true);
+    } else if nats_cfg.tls_enabled {
+        opts = opts.require_tls(true);
+    }
+
+    Ok(opts)
+}
+
+/// Connects to NATS JetStream and PostgreSQL using default NATS client options, initializes
+/// all cluster schemas, streams, and KV buckets, and returns ready-to-use `ClusterStores`.
 pub async fn connect_cluster_stores(cfg: &ClusterStoreConfig) -> StoreResult<ClusterStores> {
+    connect_cluster_stores_with_nats(cfg, &NatsClientConfig::default()).await
+}
+
+/// Connects to NATS JetStream (with optional structured auth & TLS) and PostgreSQL, initializes
+/// all cluster schemas, streams, and KV buckets, and returns ready-to-use `ClusterStores`.
+pub async fn connect_cluster_stores_with_nats(
+    cfg: &ClusterStoreConfig,
+    nats_cfg: &NatsClientConfig,
+) -> StoreResult<ClusterStores> {
     if cfg.nats_urls.is_empty() {
         return Err(StoreError::Cluster(
             "cluster.nats_urls must contain at least one NATS URL".into(),
@@ -76,20 +200,22 @@ pub async fn connect_cluster_stores(cfg: &ClusterStoreConfig) -> StoreResult<Clu
         .nats_urls
         .iter()
         .map(|raw| {
-            raw.parse::<async_nats::ServerAddr>()
-                .map_err(|e| StoreError::Nats(format!("invalid NATS URL '{raw}': {e}")))
+            raw.parse::<async_nats::ServerAddr>().map_err(|e| {
+                StoreError::Nats(format!("invalid NATS URL '{}': {e}", redact_nats_url(raw)))
+            })
         })
         .collect::<StoreResult<Vec<_>>>()?;
 
-    let nats = async_nats::ConnectOptions::new()
-        .client_capacity(8192)
+    let nats_opts = build_nats_connect_options(nats_cfg).await?;
+    let egress_opts = build_nats_connect_options(nats_cfg).await?;
+
+    let nats = nats_opts
         .connect(addrs.clone())
         .await
         .map_err(|e| StoreError::Nats(format!("connect NATS: {e}")))?;
     let jetstream = async_nats::jetstream::new(nats.clone());
 
-    let egress_nats = async_nats::ConnectOptions::new()
-        .client_capacity(8192)
+    let egress_nats = egress_opts
         .connect(addrs)
         .await
         .map_err(|e| StoreError::Nats(format!("connect NATS egress: {e}")))?;

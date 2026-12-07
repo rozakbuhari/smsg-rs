@@ -1,4 +1,5 @@
 use crate::error::{StoreError, StoreResult};
+use crate::standalone::log::refresh_replayed_part_timestamps;
 use crate::traits::{
     ArrivalSignal, ChargeToken, DlqEntry, DlrOrigin, EgressDisposition, EgressOutcome,
     IngressEnvelope, LeasedPart, MessageLog, MtPart, PartitionKey, RecordId,
@@ -10,19 +11,20 @@ use async_nats::jetstream::stream::{self, RawMessageErrorKind, RetentionPolicy, 
 use async_nats::jetstream::{self, AckKind};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures_util::future::try_join_all;
-use futures_util::{FutureExt, StreamExt};
+use futures_util::future::join_all;
+use futures_util::{FutureExt, StreamExt, TryStreamExt};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use smsg_core::{Cid, TRACEPARENT_HEADER, Uid};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 const MT_STREAM_NAME: &str = "SMSG_MT";
 const DLQ_STREAM_NAME: &str = "SMSG_DLQ";
@@ -36,6 +38,12 @@ const PULL_EXPIRES: Duration = Duration::from_secs(30);
 const PULL_HEARTBEAT: Duration = Duration::from_secs(10);
 const IN_FLIGHT_SHARDS: usize = 64;
 const NATS_MSG_ID_HEADER: &str = "Nats-Msg-Id";
+const FORMAT_HEADER: &str = "X-Smsg-Format";
+const FORMAT_MULTIPART_V1: &str = "multipart-v1";
+const ATTEMPTS_OFFSET_HEADER: &str = "X-Smsg-Attempts";
+const NOT_BEFORE_HEADER: &str = "X-Smsg-Not-Before";
+const STATS_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const DLQ_NEXT_MSG_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Bincode-serialized JetStream message payload for each MT part.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,10 +53,46 @@ pub struct ClusterQueuePayload {
     pub dlr_origin: Option<DlrOrigin>,
 }
 
-struct InFlightMessage {
+/// Atomic JetStream envelope grouping all segments of a multipart SMS into a single
+/// JetStream publish so partial unbilled segments can never be committed on publish error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ClusterMultipartEnvelope {
+    parts: Vec<ClusterQueuePayload>,
+}
+
+struct MultipartTracker {
     msg: Arc<jetstream::Message>,
-    partition: PartitionKey,
-    cid: Cid,
+    remaining: AtomicUsize,
+}
+
+enum InFlightMessage {
+    Single {
+        msg: Arc<jetstream::Message>,
+        partition: PartitionKey,
+        cid: Cid,
+    },
+    Multipart {
+        tracker: Arc<MultipartTracker>,
+        payload: Box<ClusterQueuePayload>,
+        attempts: u32,
+        partition: PartitionKey,
+        cid: Cid,
+    },
+}
+
+impl InFlightMessage {
+    fn partition(&self) -> &PartitionKey {
+        match self {
+            Self::Single { partition, .. } | Self::Multipart { partition, .. } => partition,
+        }
+    }
+
+    fn jetstream_msg(&self) -> Arc<jetstream::Message> {
+        match self {
+            Self::Single { msg, .. } => Arc::clone(msg),
+            Self::Multipart { tracker, .. } => Arc::clone(&tracker.msg),
+        }
+    }
 }
 
 #[repr(align(64))]
@@ -62,8 +106,25 @@ impl InFlightShard {
 
 struct PartitionStream {
     rx: Mutex<mpsc::Receiver<jetstream::Message>>,
+    expanded: Mutex<VecDeque<LeasedPart>>,
     cancel: CancellationToken,
     worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct CachedStreamStats {
+    subject_pending: RwLock<HashMap<String, usize>>,
+    total_messages: AtomicU64,
+    last_sequence: AtomicU64,
+}
+
+impl CachedStreamStats {
+    fn new() -> Self {
+        Self {
+            subject_pending: RwLock::new(HashMap::new()),
+            total_messages: AtomicU64::new(0),
+            last_sequence: AtomicU64::new(0),
+        }
+    }
 }
 
 /// Distributed `MessageLog` backed by NATS JetStream `WorkQueue` (`SMSG_MT`) and DLQ (`SMSG_DLQ`).
@@ -77,6 +138,9 @@ pub struct ClusterMessageLog {
     arrival_signals: RwLock<HashMap<Cid, ArrivalSignal>>,
     in_flight: Box<[InFlightShard; IN_FLIGHT_SHARDS]>,
     next_record_id: AtomicU64,
+    stats: Arc<CachedStreamStats>,
+    stats_cancel: CancellationToken,
+    stats_worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ClusterMessageLog {
@@ -122,6 +186,25 @@ impl ClusterMessageLog {
             .map_err(|e| StoreError::Nats(format!("ensure {DLQ_STREAM_NAME} stream: {e}")))?;
 
         let in_flight = Box::new(std::array::from_fn(|_| InFlightShard::new()));
+        let stats = Arc::new(CachedStreamStats::new());
+        let stats_cancel = CancellationToken::new();
+
+        let stats_stream = mt_stream.clone();
+        let stats_ref = Arc::clone(&stats);
+        let stats_cancel_clone = stats_cancel.clone();
+        let stats_worker = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(STATS_REFRESH_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stats_cancel_clone.cancelled() => break,
+                    _ = interval.tick() => {
+                        let _ = refresh_stream_stats_once(&stats_stream, &stats_ref).await;
+                    }
+                }
+            }
+        });
 
         Ok(Self {
             jetstream: ingress_jetstream,
@@ -133,7 +216,26 @@ impl ClusterMessageLog {
             arrival_signals: RwLock::new(HashMap::new()),
             in_flight,
             next_record_id: AtomicU64::new(1),
+            stats,
+            stats_cancel,
+            stats_worker: Mutex::new(Some(stats_worker)),
         })
+    }
+
+    /// Queries JetStream `SMSG_MT` stream metadata and per-subject counts on demand,
+    /// updating the synchronous backlog cache used by [`MessageLog::pending_count`].
+    pub async fn refresh_pending_stats(&self) -> StoreResult<u64> {
+        refresh_stream_stats_once(&self.mt_stream, &self.stats).await
+    }
+
+    /// Returns the most recently observed total message backlog across `SMSG_MT`.
+    pub fn total_pending_backlog(&self) -> u64 {
+        self.stats.total_messages.load(Ordering::Acquire)
+    }
+
+    /// Returns the most recently observed JetStream `SMSG_MT` last sequence number.
+    pub fn last_stream_seq(&self) -> u64 {
+        self.stats.last_sequence.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -202,6 +304,7 @@ impl ClusterMessageLog {
 
         let ps = Arc::new(PartitionStream {
             rx: Mutex::new(rx),
+            expanded: Mutex::new(VecDeque::new()),
             cancel,
             worker: Mutex::new(Some(worker)),
         });
@@ -212,6 +315,12 @@ impl ClusterMessageLog {
     /// Cancels all active partition pull streams and immediately NAKs any prefetched-but-unleased
     /// messages still buffered locally so surviving nodes can take over without waiting for `ack_wait`.
     pub async fn shutdown(&self) {
+        self.stats_cancel.cancel();
+        let stats_handle = self.stats_worker.lock().take();
+        if let Some(handle) = stats_handle {
+            handle.abort();
+            let _ = handle.await;
+        }
         let removed: Vec<Arc<PartitionStream>> = {
             let _init_guard = self.stream_init_lock.lock().await;
             self.streams.write().drain().map(|(_, ps)| ps).collect()
@@ -222,6 +331,10 @@ impl ClusterMessageLog {
     /// Synchronously cancels and aborts all active partition pull streams without awaiting NAKs.
     /// Used on abrupt `Drop` so no orphaned pull tasks keep draining the shared `WorkQueue` consumer.
     pub fn abort_streams_sync(&self) {
+        self.stats_cancel.cancel();
+        if let Some(handle) = self.stats_worker.lock().take() {
+            handle.abort();
+        }
         let removed: Vec<Arc<PartitionStream>> =
             self.streams.write().drain().map(|(_, ps)| ps).collect();
         for ps in removed {
@@ -230,6 +343,7 @@ impl ClusterMessageLog {
                 handle.abort();
             }
             ps.rx.lock().close();
+            ps.expanded.lock().clear();
         }
     }
 }
@@ -238,6 +352,39 @@ impl Drop for ClusterMessageLog {
     fn drop(&mut self) {
         self.abort_streams_sync();
     }
+}
+
+async fn refresh_stream_stats_once(
+    mt_stream: &stream::Stream,
+    stats: &CachedStreamStats,
+) -> StoreResult<u64> {
+    let info = mt_stream
+        .get_info()
+        .await
+        .map_err(|e| StoreError::Nats(format!("get {MT_STREAM_NAME} info: {e}")))?;
+    stats
+        .total_messages
+        .store(info.state.messages, Ordering::Release);
+    stats
+        .last_sequence
+        .fetch_max(info.state.last_sequence, Ordering::AcqRel);
+
+    let mut per_subject = HashMap::new();
+    if info.state.messages > 0 {
+        let mut subjects_stream = mt_stream
+            .info_with_subjects("smsg.mt.>")
+            .await
+            .map_err(|e| StoreError::Nats(format!("get {MT_STREAM_NAME} subject counts: {e}")))?;
+        while let Some((subject, count)) = subjects_stream
+            .try_next()
+            .await
+            .map_err(|e| StoreError::Nats(format!("iterate {MT_STREAM_NAME} subjects: {e}")))?
+        {
+            per_subject.insert(subject, count);
+        }
+    }
+    *stats.subject_pending.write() = per_subject;
+    Ok(info.state.messages)
 }
 
 async fn ensure_consumer(
@@ -477,6 +624,7 @@ async fn stop_and_nak_streams(removed: Vec<Arc<PartitionStream>>) {
         while let Ok(msg) = rx.try_recv() {
             to_nak.push(msg);
         }
+        ps.expanded.lock().clear();
     }
 
     if !to_nak.is_empty() {
@@ -511,6 +659,13 @@ pub(crate) fn sanitize_nats_token(raw: &str) -> String {
     out
 }
 
+/// Computes `LeasedPart::attempts` from JetStream delivery count (`info.delivered` starts at 1)
+/// plus any retry-offset header so first delivery is `0` (matching standalone).
+pub(crate) fn compute_cluster_attempts(delivered: i64, offset: u32) -> u32 {
+    let retries = u32::try_from(delivered.saturating_sub(1).max(0)).unwrap_or(u32::MAX);
+    offset.saturating_add(retries)
+}
+
 impl MessageLog for ClusterMessageLog {
     async fn append_ingress(&self, env: IngressEnvelope) -> StoreResult<RecordId> {
         if env.parts.is_empty() {
@@ -519,7 +674,94 @@ impl MessageLog for ClusterMessageLog {
             ));
         }
 
-        let mut ack_futs = Vec::with_capacity(env.parts.len());
+        // Single-part SMS: single JetStream publish is inherently atomic.
+        if env.parts.len() == 1 {
+            let part = env.parts.into_iter().next().expect("len == 1");
+            let safe_cid = sanitize_nats_token(part.cid.as_str());
+            let subject = format!("smsg.mt.{safe_cid}.{}", part.priority);
+
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                NATS_MSG_ID_HEADER,
+                format!("{}:{}", part.parent_msg_id, part.part_no),
+            );
+            if let Some(ref tp) = part.traceparent {
+                headers.insert(TRACEPARENT_HEADER, tp.as_str());
+            }
+
+            let payload = ClusterQueuePayload {
+                part,
+                charge: env.charge,
+                dlr_origin: env.dlr_origin,
+            };
+            let encoded =
+                bincode::serialize(&payload).map_err(|e| StoreError::Codec(e.to_string()))?;
+
+            let ack_fut = self
+                .jetstream
+                .publish_with_headers(subject, headers, Bytes::from(encoded))
+                .await
+                .map_err(|e| StoreError::Nats(format!("publish ingress MT part: {e}")))?;
+            let ack = ack_fut
+                .await
+                .map_err(|e| StoreError::Nats(format!("await ingress publish ack: {e}")))?;
+            self.stats
+                .last_sequence
+                .fetch_max(ack.sequence, Ordering::AcqRel);
+            return Ok(RecordId(ack.sequence));
+        }
+
+        // Multipart SMS targeting a single `(cid, priority)` partition (the standard case):
+        // publish all segments in ONE atomic JetStream message so partial unbilled SMS segments
+        // can NEVER be delivered to handsets if NATS fails mid-submission.
+        let first_cid = env.parts[0].cid.clone();
+        let first_priority = env.parts[0].priority;
+        let same_partition = env
+            .parts
+            .iter()
+            .all(|p| p.cid == first_cid && p.priority == first_priority);
+
+        if same_partition {
+            let safe_cid = sanitize_nats_token(first_cid.as_str());
+            let subject = format!("smsg.mt.{safe_cid}.{first_priority}");
+            let mut headers = HeaderMap::new();
+            headers.insert(NATS_MSG_ID_HEADER, format!("{}:all", env.parent_msg_id));
+            headers.insert(FORMAT_HEADER, FORMAT_MULTIPART_V1);
+            if let Some(ref tp) = env.parts[0].traceparent {
+                headers.insert(TRACEPARENT_HEADER, tp.as_str());
+            }
+
+            let parts: Vec<ClusterQueuePayload> = env
+                .parts
+                .into_iter()
+                .map(|part| ClusterQueuePayload {
+                    part,
+                    charge: env.charge.clone(),
+                    dlr_origin: env.dlr_origin.clone(),
+                })
+                .collect();
+            let envelope = ClusterMultipartEnvelope { parts };
+            let encoded =
+                bincode::serialize(&envelope).map_err(|e| StoreError::Codec(e.to_string()))?;
+
+            let ack_fut = self
+                .jetstream
+                .publish_with_headers(subject, headers, Bytes::from(encoded))
+                .await
+                .map_err(|e| StoreError::Nats(format!("publish multipart MT envelope: {e}")))?;
+            let ack = ack_fut
+                .await
+                .map_err(|e| StoreError::Nats(format!("await multipart MT publish ack: {e}")))?;
+            self.stats
+                .last_sequence
+                .fetch_max(ack.sequence, Ordering::AcqRel);
+            return Ok(RecordId(ack.sequence));
+        }
+
+        // Fallback for synthetic mixed-partition envelopes: pre-serialize all parts first,
+        // publish all, await all acks without short-circuiting, and purge any already-committed
+        // sequences on error so no partial envelope leaks.
+        let mut prepared = Vec::with_capacity(env.parts.len());
         for part in env.parts {
             let safe_cid = sanitize_nats_token(part.cid.as_str());
             let subject = format!("smsg.mt.{safe_cid}.{}", part.priority);
@@ -540,27 +782,65 @@ impl MessageLog for ClusterMessageLog {
             };
             let encoded =
                 bincode::serialize(&payload).map_err(|e| StoreError::Codec(e.to_string()))?;
-
-            let ack_fut = self
-                .jetstream
-                .publish_with_headers(subject, headers, Bytes::from(encoded))
-                .await
-                .map_err(|e| StoreError::Nats(format!("publish ingress MT part: {e}")))?;
-            ack_futs.push(ack_fut);
+            prepared.push((subject, headers, Bytes::from(encoded)));
         }
 
-        let acks = try_join_all(
+        let mut ack_futs = Vec::with_capacity(prepared.len());
+        let mut publish_err: Option<StoreError> = None;
+        for (subject, headers, body) in prepared {
+            match self
+                .jetstream
+                .publish_with_headers(subject, headers, body)
+                .await
+            {
+                Ok(ack_fut) => ack_futs.push(ack_fut),
+                Err(e) => {
+                    publish_err = Some(StoreError::Nats(format!("publish ingress MT part: {e}")));
+                    break;
+                }
+            }
+        }
+
+        let results = join_all(
             ack_futs
                 .into_iter()
                 .map(std::future::IntoFuture::into_future),
         )
-        .await
-        .map_err(|e| StoreError::Nats(format!("await ingress publish ack: {e}")))?;
+        .await;
 
-        let last_seq = acks
+        let mut committed_seqs = Vec::with_capacity(results.len());
+        for res in results {
+            match res {
+                Ok(ack) => committed_seqs.push(ack.sequence),
+                Err(e) => {
+                    if publish_err.is_none() {
+                        publish_err =
+                            Some(StoreError::Nats(format!("await ingress publish ack: {e}")));
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = publish_err {
+            for seq in committed_seqs {
+                if let Err(del_err) = self.mt_stream.delete_message(seq).await {
+                    warn!(
+                        seq,
+                        error = %del_err,
+                        "failed to rollback partially published multipart MT sequence"
+                    );
+                }
+            }
+            return Err(err);
+        }
+
+        let last_seq = committed_seqs
             .last()
-            .map(|ack| ack.sequence)
+            .copied()
             .unwrap_or_else(|| self.next_record_id.fetch_add(1, Ordering::Relaxed));
+        self.stats
+            .last_sequence
+            .fetch_max(last_seq, Ordering::AcqRel);
         Ok(RecordId(last_seq))
     }
 
@@ -575,15 +855,31 @@ impl MessageLog for ClusterMessageLog {
         }
 
         let stream = self.get_or_create_stream(key, lease_ttl).await?;
+        let mut leased = Vec::with_capacity(max.min(64));
 
+        // 1. Drain any overflow parts already expanded from an atomic multipart envelope.
+        {
+            let mut expanded = stream.expanded.lock();
+            while leased.len() < max {
+                match expanded.pop_front() {
+                    Some(part) => leased.push(part),
+                    None => break,
+                }
+            }
+        }
+        if leased.len() >= max {
+            return Ok(leased);
+        }
+
+        let remaining_cap = max - leased.len();
         let raw_msgs = {
             let mut rx = stream.rx.lock();
             let mut buf = Vec::new();
-            while buf.len() < max {
+            while buf.len() < remaining_cap {
                 match rx.try_recv() {
                     Ok(msg) => {
                         if buf.is_empty() {
-                            buf.reserve(max.min(256));
+                            buf.reserve(remaining_cap.min(256));
                         }
                         buf.push(msg);
                     }
@@ -595,11 +891,108 @@ impl MessageLog for ClusterMessageLog {
         };
 
         if raw_msgs.is_empty() {
-            return Ok(Vec::new());
+            return Ok(leased);
         }
 
-        let mut leased = Vec::with_capacity(raw_msgs.len());
+        let now = Utc::now();
         for msg in raw_msgs {
+            // Honor delayed retry timestamp if this single-part retry arrived early.
+            if let Some(not_before) = msg
+                .headers
+                .as_ref()
+                .and_then(|h| h.get(NOT_BEFORE_HEADER))
+                .and_then(|v| DateTime::parse_from_rfc3339(v.as_str()).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+                && not_before > now
+            {
+                let delay = (not_before - now)
+                    .to_std()
+                    .unwrap_or(Duration::from_millis(100));
+                let _ = msg.ack_with(AckKind::Nak(Some(delay))).await;
+                continue;
+            }
+
+            let base_attempts = msg
+                .headers
+                .as_ref()
+                .and_then(|h| h.get(ATTEMPTS_OFFSET_HEADER))
+                .and_then(|v| v.as_str().parse::<u32>().ok())
+                .unwrap_or(0);
+            let delivered = msg.info().map(|info| info.delivered).unwrap_or(1);
+            let attempts = compute_cluster_attempts(delivered, base_attempts);
+
+            let is_multipart = msg
+                .headers
+                .as_ref()
+                .and_then(|h| h.get(FORMAT_HEADER))
+                .is_some_and(|v| v.as_str() == FORMAT_MULTIPART_V1);
+
+            if is_multipart {
+                let mut envelope: ClusterMultipartEnvelope = match bincode::deserialize(
+                    &msg.payload,
+                ) {
+                    Ok(env) => env,
+                    Err(e) => {
+                        warn!(partition = ?key, error = %e, "corrupt multipart MT envelope in JetStream; terminating");
+                        let _ = msg.ack_with(AckKind::Term).await;
+                        continue;
+                    }
+                };
+                if envelope.parts.is_empty() {
+                    let _ = msg.ack().await;
+                    continue;
+                }
+                let header_tp = msg
+                    .headers
+                    .as_ref()
+                    .and_then(|h| h.get(TRACEPARENT_HEADER))
+                    .map(|v| v.as_str().to_owned());
+                let tracker = Arc::new(MultipartTracker {
+                    msg: Arc::new(msg),
+                    remaining: AtomicUsize::new(envelope.parts.len()),
+                });
+
+                let mut overflow = Vec::new();
+                for mut payload in envelope.parts.drain(..) {
+                    if payload.part.traceparent.is_none()
+                        && let Some(ref tp) = header_tp
+                    {
+                        payload.part.traceparent = Some(tp.clone());
+                    }
+                    let record_id = RecordId(self.next_record_id.fetch_add(1, Ordering::Relaxed));
+                    let cid = payload.part.cid.clone();
+                    let leased_part = LeasedPart {
+                        record_id,
+                        part: payload.part.clone(),
+                        charge: payload.charge.clone(),
+                        dlr_origin: payload.dlr_origin.clone(),
+                        attempts,
+                    };
+                    self.shard(record_id.0).lock().insert(
+                        record_id.0,
+                        InFlightMessage::Multipart {
+                            tracker: Arc::clone(&tracker),
+                            payload: Box::new(payload),
+                            attempts,
+                            partition: key.clone(),
+                            cid,
+                        },
+                    );
+                    if leased.len() < max {
+                        leased.push(leased_part);
+                    } else {
+                        overflow.push(leased_part);
+                    }
+                }
+                if !overflow.is_empty() {
+                    let mut expanded = stream.expanded.lock();
+                    for item in overflow {
+                        expanded.push_back(item);
+                    }
+                }
+                continue;
+            }
+
             let mut payload: ClusterQueuePayload = match bincode::deserialize(&msg.payload) {
                 Ok(p) => p,
                 Err(e) => {
@@ -618,16 +1011,11 @@ impl MessageLog for ClusterMessageLog {
                 payload.part.traceparent = Some(tp);
             }
 
-            let attempts = msg
-                .info()
-                .map(|info| u32::try_from(info.delivered).unwrap_or(u32::MAX))
-                .unwrap_or(1);
-
             let record_id = RecordId(self.next_record_id.fetch_add(1, Ordering::Relaxed));
             let cid = payload.part.cid.clone();
             self.shard(record_id.0).lock().insert(
                 record_id.0,
-                InFlightMessage {
+                InFlightMessage::Single {
                     msg: Arc::new(msg),
                     partition: key.clone(),
                     cid,
@@ -651,7 +1039,7 @@ impl MessageLog for ClusterMessageLog {
             .shard(record_id.0)
             .lock()
             .get(&record_id.0)
-            .map(|entry| Arc::clone(&entry.msg));
+            .map(InFlightMessage::jetstream_msg);
 
         let Some(msg) = msg else {
             return Ok(false);
@@ -672,47 +1060,108 @@ impl MessageLog for ClusterMessageLog {
             return Ok(());
         };
 
-        match disp.outcome {
-            EgressOutcome::Ack { .. } => {
-                entry
-                    .msg
-                    .ack()
-                    .await
-                    .map_err(|e| StoreError::Nats(format!("ack MT message: {e}")))?;
-            }
-            EgressOutcome::RetryAt { due, .. } => {
-                let delay = (due - Utc::now())
-                    .to_std()
-                    .unwrap_or(Duration::from_millis(100));
-                entry
-                    .msg
-                    .ack_with(AckKind::Nak(Some(delay)))
-                    .await
-                    .map_err(|e| StoreError::Nats(format!("nak MT message with delay: {e}")))?;
-            }
-            EgressOutcome::DeadLetter { reason } => {
-                let safe_cid = sanitize_nats_token(entry.cid.as_str());
-                let dlq_subject = format!("smsg.dlq.{safe_cid}");
-                let mut headers = HeaderMap::new();
-                headers.insert("X-Dlq-Reason", reason.as_str());
-                headers.insert("X-Parent-Msg-Id", disp.parent_msg_id.to_string());
-                headers.insert("X-Part-No", disp.part_no.to_string());
-                headers.insert("X-Dlq-At", Utc::now().to_rfc3339());
+        match entry {
+            InFlightMessage::Single { msg, cid, .. } => match disp.outcome {
+                EgressOutcome::Ack { .. } => {
+                    msg.ack()
+                        .await
+                        .map_err(|e| StoreError::Nats(format!("ack MT message: {e}")))?;
+                }
+                EgressOutcome::RetryAt { due, .. } => {
+                    let delay = (due - Utc::now())
+                        .to_std()
+                        .unwrap_or(Duration::from_millis(100));
+                    msg.ack_with(AckKind::Nak(Some(delay)))
+                        .await
+                        .map_err(|e| StoreError::Nats(format!("nak MT message with delay: {e}")))?;
+                }
+                EgressOutcome::DeadLetter { reason } => {
+                    let safe_cid = sanitize_nats_token(cid.as_str());
+                    let dlq_subject = format!("smsg.dlq.{safe_cid}");
+                    let mut headers = HeaderMap::new();
+                    headers.insert("X-Dlq-Reason", reason.as_str());
+                    headers.insert("X-Parent-Msg-Id", disp.parent_msg_id.to_string());
+                    headers.insert("X-Part-No", disp.part_no.to_string());
+                    headers.insert("X-Dlq-At", Utc::now().to_rfc3339());
 
-                let ack_fut = self
-                    .jetstream
-                    .publish_with_headers(dlq_subject, headers, entry.msg.payload.clone())
-                    .await
-                    .map_err(|e| StoreError::Nats(format!("publish DLQ message: {e}")))?;
-                ack_fut
-                    .await
-                    .map_err(|e| StoreError::Nats(format!("await DLQ publish ack: {e}")))?;
+                    let ack_fut = self
+                        .jetstream
+                        .publish_with_headers(dlq_subject, headers, msg.payload.clone())
+                        .await
+                        .map_err(|e| StoreError::Nats(format!("publish DLQ message: {e}")))?;
+                    ack_fut
+                        .await
+                        .map_err(|e| StoreError::Nats(format!("await DLQ publish ack: {e}")))?;
 
-                entry
-                    .msg
-                    .ack_with(AckKind::Term)
-                    .await
-                    .map_err(|e| StoreError::Nats(format!("term dead-lettered MT message: {e}")))?;
+                    msg.ack_with(AckKind::Term).await.map_err(|e| {
+                        StoreError::Nats(format!("term dead-lettered MT message: {e}"))
+                    })?;
+                }
+            },
+            InFlightMessage::Multipart {
+                tracker,
+                payload,
+                attempts,
+                cid,
+                ..
+            } => {
+                match disp.outcome {
+                    EgressOutcome::Ack { .. } => {}
+                    EgressOutcome::RetryAt { due, .. } => {
+                        let safe_cid = sanitize_nats_token(cid.as_str());
+                        let subject = format!("smsg.mt.{safe_cid}.{}", payload.part.priority);
+                        let mut headers = HeaderMap::new();
+                        headers.insert(NATS_MSG_ID_HEADER, format!("retry:{}", Uuid::now_v7()));
+                        headers.insert(
+                            ATTEMPTS_OFFSET_HEADER,
+                            attempts.saturating_add(1).to_string(),
+                        );
+                        headers.insert(NOT_BEFORE_HEADER, due.to_rfc3339());
+                        if let Some(ref tp) = payload.part.traceparent {
+                            headers.insert(TRACEPARENT_HEADER, tp.as_str());
+                        }
+                        let encoded = bincode::serialize(&*payload)
+                            .map_err(|e| StoreError::Codec(e.to_string()))?;
+                        let ack_fut = self
+                            .jetstream
+                            .publish_with_headers(subject, headers, Bytes::from(encoded))
+                            .await
+                            .map_err(|e| {
+                                StoreError::Nats(format!("publish multipart retry part: {e}"))
+                            })?;
+                        ack_fut.await.map_err(|e| {
+                            StoreError::Nats(format!("await multipart retry publish ack: {e}"))
+                        })?;
+                    }
+                    EgressOutcome::DeadLetter { reason } => {
+                        let safe_cid = sanitize_nats_token(cid.as_str());
+                        let dlq_subject = format!("smsg.dlq.{safe_cid}");
+                        let mut headers = HeaderMap::new();
+                        headers.insert("X-Dlq-Reason", reason.as_str());
+                        headers.insert("X-Parent-Msg-Id", disp.parent_msg_id.to_string());
+                        headers.insert("X-Part-No", disp.part_no.to_string());
+                        headers.insert("X-Dlq-At", Utc::now().to_rfc3339());
+                        let encoded = bincode::serialize(&*payload)
+                            .map_err(|e| StoreError::Codec(e.to_string()))?;
+                        let ack_fut = self
+                            .jetstream
+                            .publish_with_headers(dlq_subject, headers, Bytes::from(encoded))
+                            .await
+                            .map_err(|e| {
+                                StoreError::Nats(format!("publish multipart DLQ part: {e}"))
+                            })?;
+                        ack_fut.await.map_err(|e| {
+                            StoreError::Nats(format!("await multipart DLQ publish ack: {e}"))
+                        })?;
+                    }
+                }
+                if tracker.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    tracker
+                        .msg
+                        .ack()
+                        .await
+                        .map_err(|e| StoreError::Nats(format!("ack multipart MT envelope: {e}")))?;
+                }
             }
         }
 
@@ -720,17 +1169,30 @@ impl MessageLog for ClusterMessageLog {
     }
 
     fn pending_count(&self, key: &PartitionKey) -> usize {
-        self.in_flight
+        let local_in_flight: usize = self
+            .in_flight
             .iter()
             .map(|shard| {
                 shard
                     .0
                     .lock()
                     .values()
-                    .filter(|entry| &entry.partition == key)
+                    .filter(|entry| entry.partition() == key)
                     .count()
             })
-            .sum()
+            .sum();
+
+        let safe_cid = sanitize_nats_token(key.cid.as_str());
+        let subject = format!("smsg.mt.{safe_cid}.{}", key.priority);
+        let cached_js = self
+            .stats
+            .subject_pending
+            .read()
+            .get(&subject)
+            .copied()
+            .unwrap_or(0);
+
+        local_in_flight.max(cached_js)
     }
 
     async fn release_connector(&self, cid: &Cid) {
@@ -756,53 +1218,85 @@ impl MessageLog for ClusterMessageLog {
             .get_info()
             .await
             .map_err(|e| StoreError::Nats(format!("get {DLQ_STREAM_NAME} info: {e}")))?;
-        if info.state.messages == 0
-            || info.state.last_sequence == 0
-            || info.state.first_sequence > info.state.last_sequence
-        {
+        if info.state.messages == 0 {
             return Ok(Vec::new());
         }
 
-        let mut out = Vec::new();
-        for seq in info.state.first_sequence..=info.state.last_sequence {
-            if out.len() >= limit {
-                break;
-            }
-            let raw = match self.dlq_stream.get_raw_message(seq).await {
-                Ok(msg) => msg,
-                Err(err) if err.kind() == RawMessageErrorKind::NoMessageFound => continue,
-                Err(err) => {
-                    return Err(StoreError::Nats(format!(
-                        "get DLQ message seq {seq}: {err}"
-                    )));
-                }
-            };
+        let filter_subject = match cid {
+            Some(c) => format!("smsg.dlq.{}", sanitize_nats_token(c.as_str())),
+            None => "smsg.dlq.>".to_string(),
+        };
 
-            let payload: ClusterQueuePayload = match bincode::deserialize(&raw.payload) {
+        let consumer = self
+            .dlq_stream
+            .create_consumer(pull::OrderedConfig {
+                filter_subject,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| StoreError::Nats(format!("create DLQ ordered consumer: {e}")))?;
+
+        let c_info = consumer
+            .get_info()
+            .await
+            .map_err(|e| StoreError::Nats(format!("get DLQ consumer info: {e}")))?;
+        if c_info.num_pending == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut messages = consumer
+            .messages()
+            .await
+            .map_err(|e| StoreError::Nats(format!("open DLQ ordered stream: {e}")))?;
+
+        let mut out = Vec::with_capacity(limit.min(c_info.num_pending as usize));
+        while out.len() < limit {
+            let item = match tokio::time::timeout(DLQ_NEXT_MSG_TIMEOUT, messages.next()).await {
+                Ok(Some(item)) => item,
+                Ok(None) | Err(_) => break,
+            };
+            let msg = item.map_err(|e| StoreError::Nats(format!("read DLQ message: {e}")))?;
+
+            let msg_info = msg
+                .info()
+                .map_err(|e| StoreError::Nats(format!("parse DLQ message info: {e}")))?;
+            let seq = msg_info.stream_sequence;
+            let published = msg_info.published;
+            let reached_end = msg_info.pending == 0;
+
+            let payload: ClusterQueuePayload = match bincode::deserialize(&msg.payload) {
                 Ok(p) => p,
                 Err(e) => {
                     warn!(seq, error = %e, "skipping corrupt DLQ payload in JetStream");
+                    if reached_end {
+                        break;
+                    }
                     continue;
                 }
             };
             if cid.is_some_and(|c| c != &payload.part.cid) {
+                if reached_end {
+                    break;
+                }
                 continue;
             }
 
-            let reason = raw
+            let reason = msg
                 .headers
-                .get("X-Dlq-Reason")
+                .as_ref()
+                .and_then(|h| h.get("X-Dlq-Reason"))
                 .map(|v| v.as_str().to_owned())
                 .unwrap_or_default();
-            let dead_lettered_at = raw
+            let dead_lettered_at = msg
                 .headers
-                .get("X-Dlq-At")
+                .as_ref()
+                .and_then(|h| h.get("X-Dlq-At"))
                 .and_then(|v| DateTime::parse_from_rfc3339(v.as_str()).ok())
                 .map(|dt| dt.with_timezone(&Utc))
                 .or_else(|| {
                     DateTime::<Utc>::from_timestamp(
-                        raw.time.unix_timestamp(),
-                        raw.time.nanosecond(),
+                        published.unix_timestamp(),
+                        published.nanosecond(),
                     )
                 })
                 .unwrap_or_else(Utc::now);
@@ -825,6 +1319,10 @@ impl MessageLog for ClusterMessageLog {
                 reason,
                 dead_lettered_at,
             });
+
+            if reached_end {
+                break;
+            }
         }
 
         Ok(out)
@@ -845,8 +1343,15 @@ impl MessageLog for ClusterMessageLog {
             }
         };
 
-        let payload: ClusterQueuePayload =
+        let mut payload: ClusterQueuePayload =
             bincode::deserialize(&raw.payload).map_err(|e| StoreError::Codec(e.to_string()))?;
+
+        // Refresh `created_at` and shift `expires_at` so age/validity-expired messages
+        // do not immediately re-dead-letter when replayed.
+        refresh_replayed_part_timestamps(&mut payload.part);
+
+        let re_encoded =
+            bincode::serialize(&payload).map_err(|e| StoreError::Codec(e.to_string()))?;
 
         let safe_cid = sanitize_nats_token(payload.part.cid.as_str());
         let subject = format!("smsg.mt.{safe_cid}.{}", payload.part.priority);
@@ -858,15 +1363,21 @@ impl MessageLog for ClusterMessageLog {
                 seq, payload.part.parent_msg_id, payload.part.part_no
             ),
         );
+        if let Some(ref tp) = payload.part.traceparent {
+            headers.insert(TRACEPARENT_HEADER, tp.as_str());
+        }
 
         let ack_fut = self
             .jetstream
-            .publish_with_headers(subject, headers, raw.payload)
+            .publish_with_headers(subject, headers, Bytes::from(re_encoded))
             .await
             .map_err(|e| StoreError::Nats(format!("publish replayed DLQ seq {seq}: {e}")))?;
-        ack_fut
+        let ack = ack_fut
             .await
             .map_err(|e| StoreError::Nats(format!("await replay publish ack seq {seq}: {e}")))?;
+        self.stats
+            .last_sequence
+            .fetch_max(ack.sequence, Ordering::AcqRel);
 
         self.dlq_stream
             .delete_message(seq)

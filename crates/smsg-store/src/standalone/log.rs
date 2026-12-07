@@ -1,4 +1,5 @@
 use crate::error::{StoreError, StoreResult};
+use crate::standalone::ledger::UserCheckpointWatermark;
 use crate::traits::{
     BillingEvent, ChargeToken, DlqEntry, DlrOrigin, EgressDisposition, EgressOutcome,
     IngressEnvelope, LeasedPart, MessageLog, MtPart, PartitionKey, QuotaOp, RecordId,
@@ -18,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio_util::time::DelayQueue;
+use tokio_util::time::{DelayQueue, delay_queue};
 use tracing::{debug, error, warn};
 use uuid::Uuid;
 
@@ -48,6 +49,9 @@ pub struct WalConfig {
     pub channel_capacity: usize,
     /// Durability mode passed to `db.persist(...)` (default: `PersistMode::SyncData`).
     pub sync_mode: PersistMode,
+    /// Maximum total parts held in in-memory ready queues before rejecting new ingress with
+    /// [`StoreError::QueueFull`] (default: 1,000,000; `0` disables the limit).
+    pub max_queue_depth: usize,
 }
 
 impl Default for WalConfig {
@@ -59,6 +63,7 @@ impl Default for WalConfig {
             group_commit_max_msgs: 4096,
             channel_capacity: 16_384,
             sync_mode: PersistMode::SyncData,
+            max_queue_depth: 1_000_000,
         }
     }
 }
@@ -72,7 +77,6 @@ pub struct RecoveryReport {
     pub last_wal_seq: u64,
     pub uncheckpointed_billing: Vec<BillingEvent>,
     pub uncheckpointed_early_charges: Vec<(u64, ChargeToken)>,
-    pub uncheckpointed_quota_ops: Vec<(u64, Uid, QuotaOp)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,10 +109,9 @@ enum WalEntry {
         outcome: TerminalOutcome,
         settle_late_bill: Option<(Uid, Money)>,
     },
-    QuotaOp {
-        uid: Uid,
-        op: QuotaOp,
-    },
+    /// Retained solely for backward-compatible bincode decoding of legacy WAL segments.
+    #[allow(dead_code)]
+    QuotaOp { uid: Uid, op: QuotaOp },
 }
 
 struct SegmentState {
@@ -149,9 +152,19 @@ enum DelayedWork {
     LeaseExpiry { record_id: u64, generation: u64 },
 }
 
-struct DelayScheduleMsg {
-    delay: Duration,
-    work: DelayedWork,
+enum DelayCommand {
+    ScheduleRetry {
+        delay: Duration,
+        part: Box<LeasedPart>,
+    },
+    ScheduleLease {
+        record_id: u64,
+        generation: u64,
+        delay: Duration,
+    },
+    CancelLease {
+        record_id: u64,
+    },
 }
 
 enum WalCommand {
@@ -164,11 +177,6 @@ enum WalCommand {
         retry_part: Option<Box<LeasedPart>>,
         dlq_part: Option<Box<LeasedPart>>,
         reply: oneshot::Sender<StoreResult<()>>,
-    },
-    QuotaOp {
-        uid: Uid,
-        op: QuotaOp,
-        reply: oneshot::Sender<StoreResult<u64>>,
     },
     Flush {
         reply: oneshot::Sender<StoreResult<()>>,
@@ -188,6 +196,10 @@ struct SharedState {
     checkpoint_seq: AtomicU64,
     /// Monotonic lease generation counter for O(1) lease extension invalidation.
     next_lease_gen: AtomicU64,
+    /// Total parts currently queued across all in-memory partition queues.
+    total_queued: AtomicUsize,
+    /// Current number of active timers inside the delay promoter's `DelayQueue`.
+    active_delay_timers: AtomicUsize,
     /// All active (non-dropped) WAL segments keyed by segment ID.
     segments: Mutex<BTreeMap<u64, Arc<SegmentState>>>,
     /// Current writable segment ID.
@@ -198,19 +210,21 @@ struct SharedState {
     queues: Mutex<HashMap<PartitionKey, VecDeque<LeasedPart>>>,
     /// Currently leased parts awaiting egress disposition or lease expiry.
     in_flight: Mutex<HashMap<u64, InFlightEntry>>,
-    /// Channel to schedule delayed retries and lease expirations.
-    delay_tx: mpsc::UnboundedSender<DelayScheduleMsg>,
+    /// Channel to schedule/cancel delayed retries and lease expirations.
+    delay_tx: mpsc::UnboundedSender<DelayCommand>,
 }
 
 impl SharedState {
     fn enqueue_ready(&self, part: LeasedPart) {
         let key = PartitionKey::new(part.part.cid.clone(), part.part.priority);
         self.queues.lock().entry(key).or_default().push_back(part);
+        self.total_queued.fetch_add(1, Ordering::AcqRel);
     }
 
     fn enqueue_front(&self, part: LeasedPart) {
         let key = PartitionKey::new(part.part.cid.clone(), part.part.priority);
         self.queues.lock().entry(key).or_default().push_front(part);
+        self.total_queued.fetch_add(1, Ordering::AcqRel);
     }
 
     fn try_reap_segments(&self) -> usize {
@@ -250,7 +264,11 @@ impl SharedState {
         dropped
     }
 
-    fn rotate_if_needed(&self) -> StoreResult<Arc<SegmentState>> {
+    fn rotate_if_needed(
+        &self,
+        staged_entries: usize,
+        staged_bytes: u64,
+    ) -> StoreResult<Arc<SegmentState>> {
         let active_id = self.active_seg_id.load(Ordering::Acquire);
         let current = {
             let segs = self.segments.lock();
@@ -259,8 +277,14 @@ impl SharedState {
                 .ok_or_else(|| StoreError::Internal("active WAL segment missing".into()))?
         };
 
-        let entries = current.entry_count.load(Ordering::Relaxed);
-        let bytes = current.byte_count.load(Ordering::Relaxed);
+        let entries = current
+            .entry_count
+            .load(Ordering::Relaxed)
+            .saturating_add(staged_entries);
+        let bytes = current
+            .byte_count
+            .load(Ordering::Relaxed)
+            .saturating_add(staged_bytes);
         if entries < self.config.segment_max_entries && bytes < self.config.segment_max_bytes {
             return Ok(current);
         }
@@ -284,6 +308,22 @@ impl SharedState {
     }
 }
 
+/// Refreshes `created_at` to `now` and preserves the original validity duration on `expires_at`
+/// when replaying a dead-lettered message so age/validity-expired messages do not immediately
+/// re-dead-letter on egress.
+pub(crate) fn refresh_replayed_part_timestamps(part: &mut MtPart) {
+    let now = Utc::now();
+    if let Some(old_exp) = part.expires_at {
+        let orig_ttl = old_exp.signed_duration_since(part.created_at);
+        if orig_ttl > chrono::Duration::zero() {
+            part.expires_at = Some(now + orig_ttl);
+        } else {
+            part.expires_at = None;
+        }
+    }
+    part.created_at = now;
+}
+
 /// Zero-tombstone rotating `fjall` WAL with dual-buffer ping-pong group commit.
 pub struct StandaloneMessageLog {
     shared: Arc<SharedState>,
@@ -299,11 +339,22 @@ impl StandaloneMessageLog {
         config: WalConfig,
         checkpoint_wal_seq: u64,
     ) -> StoreResult<(Self, RecoveryReport)> {
+        Self::open_with_watermarks(path, config, checkpoint_wal_seq, &HashMap::new())
+    }
+
+    /// Opens a standalone `fjall` database at `path` using per-user `(wal_seq, lease_seq)`
+    /// watermarks so crash recovery never skips or double-replays per-user charges.
+    pub fn open_with_watermarks(
+        path: impl AsRef<Path>,
+        config: WalConfig,
+        checkpoint_wal_seq: u64,
+        user_watermarks: &HashMap<Uid, UserCheckpointWatermark>,
+    ) -> StoreResult<(Self, RecoveryReport)> {
         let db = Database::builder(path)
             .cache_size(config.cache_size_bytes)
             .manual_journal_persist(true)
             .open()?;
-        Self::open_with_db(db, config, checkpoint_wal_seq)
+        Self::open_with_db_and_watermarks(db, config, checkpoint_wal_seq, user_watermarks)
     }
 
     /// Opens the rotating WAL on an existing `fjall::Database` instance.
@@ -311,6 +362,16 @@ impl StandaloneMessageLog {
         db: Database,
         config: WalConfig,
         checkpoint_wal_seq: u64,
+    ) -> StoreResult<(Self, RecoveryReport)> {
+        Self::open_with_db_and_watermarks(db, config, checkpoint_wal_seq, &HashMap::new())
+    }
+
+    /// Opens the rotating WAL on an existing `fjall::Database` using per-user watermarks.
+    pub fn open_with_db_and_watermarks(
+        db: Database,
+        config: WalConfig,
+        checkpoint_wal_seq: u64,
+        user_watermarks: &HashMap<Uid, UserCheckpointWatermark>,
     ) -> StoreResult<(Self, RecoveryReport)> {
         let mut seg_ids: Vec<(u64, String)> = db
             .list_keyspace_names()
@@ -356,12 +417,18 @@ impl StandaloneMessageLog {
                         env,
                     } => {
                         if let Some(ref charge) = env.charge
-                            && seq > checkpoint_wal_seq
+                            && (charge.early > Money::ZERO || charge.parts > 0)
                         {
-                            seg.record_billing_seq(seq);
-                            report
-                                .uncheckpointed_early_charges
-                                .push((seq, charge.clone()));
+                            let needs_replay = match user_watermarks.get(&charge.uid) {
+                                Some(wm) => !wm.covers_early_charge(seq, charge.lease_seq),
+                                None => seq > checkpoint_wal_seq,
+                            };
+                            if needs_replay {
+                                seg.record_billing_seq(seq);
+                                report
+                                    .uncheckpointed_early_charges
+                                    .push((seq, charge.clone()));
+                            }
                         }
 
                         let part_count = env.parts.len().max(1) as u64;
@@ -405,23 +472,24 @@ impl StandaloneMessageLog {
                                 origin_seg.live_entries.fetch_sub(1, Ordering::Relaxed);
                             }
                         }
-                        if let Some((uid, amount)) = settle_late_bill
-                            && seq > checkpoint_wal_seq
-                        {
-                            seg.record_billing_seq(seq);
-                            report.uncheckpointed_billing.push(BillingEvent {
-                                parent_msg_id,
-                                part_no,
-                                uid,
-                                amount,
-                            });
+                        if let Some((uid, amount)) = settle_late_bill {
+                            let needs_replay = match user_watermarks.get(&uid) {
+                                Some(wm) => seq > wm.wal_seq,
+                                None => seq > checkpoint_wal_seq,
+                            };
+                            if needs_replay {
+                                seg.record_billing_seq(seq);
+                                report.uncheckpointed_billing.push(BillingEvent {
+                                    parent_msg_id,
+                                    part_no,
+                                    uid,
+                                    amount,
+                                });
+                            }
                         }
                     }
-                    WalEntry::QuotaOp { uid, op } => {
-                        if seq > checkpoint_wal_seq {
-                            seg.record_billing_seq(seq);
-                            report.uncheckpointed_quota_ops.push((seq, uid, op));
-                        }
+                    WalEntry::QuotaOp { .. } => {
+                        // Legacy variant retained for wire compatibility only.
                     }
                 }
             }
@@ -452,6 +520,7 @@ impl StandaloneMessageLog {
 
         let mut queues: HashMap<PartitionKey, VecDeque<LeasedPart>> = HashMap::new();
         let mut record_to_segment: HashMap<u64, u64> = HashMap::new();
+        let mut total_queued: usize = 0;
         let now = Utc::now();
 
         for (rid, (seg_id, leased, retry_due)) in pending {
@@ -460,15 +529,14 @@ impl StandaloneMessageLog {
                 Some(due) if due > now => {
                     report.recovered_retries += 1;
                     let delay = (due - now).to_std().unwrap_or(Duration::ZERO);
-                    let _ = delay_tx.send(DelayScheduleMsg {
+                    let _ = delay_tx.send(DelayCommand::ScheduleRetry {
                         delay,
-                        work: DelayedWork::Retry {
-                            part: Box::new(leased),
-                        },
+                        part: Box::new(leased),
                     });
                 }
                 _ => {
                     report.recovered_pending += 1;
+                    total_queued += 1;
                     let key = PartitionKey::new(leased.part.cid.clone(), leased.part.priority);
                     queues.entry(key).or_default().push_back(leased);
                 }
@@ -488,6 +556,8 @@ impl StandaloneMessageLog {
             next_record_id: AtomicU64::new(max_record_id + 1),
             checkpoint_seq: AtomicU64::new(checkpoint_wal_seq),
             next_lease_gen: AtomicU64::new(1),
+            total_queued: AtomicUsize::new(total_queued),
+            active_delay_timers: AtomicUsize::new(0),
             segments: Mutex::new(segments_map),
             active_seg_id: AtomicU64::new(active_seg_id),
             record_to_segment: Mutex::new(record_to_segment),
@@ -512,20 +582,6 @@ impl StandaloneMessageLog {
         ))
     }
 
-    /// Appends a quota mutation record to the WAL for crash-safe ledger replay.
-    pub async fn append_quota_op(&self, uid: Uid, op: QuotaOp) -> StoreResult<u64> {
-        let tx = self.sender()?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send(WalCommand::QuotaOp {
-            uid,
-            op,
-            reply: reply_tx,
-        })
-        .await
-        .map_err(|_| StoreError::ChannelClosed)?;
-        reply_rx.await.map_err(|_| StoreError::ChannelClosed)?
-    }
-
     /// Advances the SQLite checkpoint watermark and drops any sealed segments now eligible.
     pub fn advance_checkpoint(&self, wal_seq: u64) -> usize {
         self.shared
@@ -545,6 +601,16 @@ impl StandaloneMessageLog {
     /// Returns the number of live (non-dropped) WAL segment keyspaces.
     pub fn active_segment_count(&self) -> usize {
         self.shared.segments.lock().len()
+    }
+
+    /// Returns total parts currently queued across all in-memory partition queues.
+    pub fn total_queued_count(&self) -> usize {
+        self.shared.total_queued.load(Ordering::Acquire)
+    }
+
+    /// Returns the current number of active entries inside the background `DelayQueue`.
+    pub fn active_delay_timer_count(&self) -> usize {
+        self.shared.active_delay_timers.load(Ordering::Acquire)
     }
 
     /// Flushes all pending commands through the group-commit pipeline.
@@ -593,6 +659,17 @@ impl Drop for StandaloneMessageLog {
 
 impl MessageLog for StandaloneMessageLog {
     async fn append_ingress(&self, env: IngressEnvelope) -> StoreResult<RecordId> {
+        let max_depth = self.shared.config.max_queue_depth;
+        if max_depth > 0 {
+            let current = self.shared.total_queued.load(Ordering::Acquire);
+            if current.saturating_add(env.parts.len()) > max_depth {
+                return Err(StoreError::QueueFull {
+                    current,
+                    max: max_depth,
+                });
+            }
+        }
+
         let tx = self.sender()?;
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(WalCommand::Ingress {
@@ -627,6 +704,9 @@ impl MessageLog for StandaloneMessageLog {
         }
 
         if !leased.is_empty() {
+            self.shared
+                .total_queued
+                .fetch_sub(leased.len(), Ordering::AcqRel);
             let mut in_flight = self.shared.in_flight.lock();
             for item in &leased {
                 let lease_gen = self.shared.next_lease_gen.fetch_add(1, Ordering::Relaxed);
@@ -637,12 +717,10 @@ impl MessageLog for StandaloneMessageLog {
                         generation: lease_gen,
                     },
                 );
-                let _ = self.shared.delay_tx.send(DelayScheduleMsg {
+                let _ = self.shared.delay_tx.send(DelayCommand::ScheduleLease {
+                    record_id: item.record_id.0,
+                    generation: lease_gen,
                     delay: lease_ttl,
-                    work: DelayedWork::LeaseExpiry {
-                        record_id: item.record_id.0,
-                        generation: lease_gen,
-                    },
                 });
             }
         }
@@ -660,25 +738,25 @@ impl MessageLog for StandaloneMessageLog {
             entry.generation = lease_gen;
             lease_gen
         };
-        let _ = self.shared.delay_tx.send(DelayScheduleMsg {
+        let _ = self.shared.delay_tx.send(DelayCommand::ScheduleLease {
+            record_id: record_id.0,
+            generation: new_gen,
             delay: ttl,
-            work: DelayedWork::LeaseExpiry {
-                record_id: record_id.0,
-                generation: new_gen,
-            },
         });
         Ok(true)
     }
 
     async fn settle_egress(&self, disp: EgressDisposition) -> StoreResult<()> {
+        // Peek (do NOT remove) from `in_flight` until `fjall` commit + persist succeed inside
+        // `flush_batch`, so I/O failures never silently drop leased parts from `in_flight`.
         let (retry_part, dlq_part) = match &disp.outcome {
             EgressOutcome::RetryAt { .. } => {
                 let mut part = self
                     .shared
                     .in_flight
                     .lock()
-                    .remove(&disp.record_id.0)
-                    .map(|e| Box::new(e.part));
+                    .get(&disp.record_id.0)
+                    .map(|e| Box::new(e.part.clone()));
                 if let Some(ref mut p) = part {
                     p.attempts = p.attempts.saturating_add(1);
                 }
@@ -689,14 +767,11 @@ impl MessageLog for StandaloneMessageLog {
                     .shared
                     .in_flight
                     .lock()
-                    .remove(&disp.record_id.0)
-                    .map(|e| Box::new(e.part));
+                    .get(&disp.record_id.0)
+                    .map(|e| Box::new(e.part.clone()));
                 (None, part)
             }
-            EgressOutcome::Ack { .. } => {
-                self.shared.in_flight.lock().remove(&disp.record_id.0);
-                (None, None)
-            }
+            EgressOutcome::Ack { .. } => (None, None),
         };
 
         let tx = self.sender()?;
@@ -764,14 +839,25 @@ impl MessageLog for StandaloneMessageLog {
             .await
             .map_err(|e| StoreError::Internal(format!("replay_dlq lookup join error: {e}")))??;
 
-        let Some(rec) = found else {
+        let Some(mut rec) = found else {
             return Ok(false);
         };
+
+        // Refresh timestamps so age/validity-expired messages do not immediately re-dead-letter.
+        refresh_replayed_part_timestamps(&mut rec.part);
+
+        // Zero out upfront early balance & parts count so crash recovery will NEVER double-charge
+        // early quota on a replayed DLQ message (while preserving `uid` and any deferred `late` charge).
+        let replay_charge = rec.charge.map(|mut c| {
+            c.early = Money::ZERO;
+            c.parts = 0;
+            c
+        });
 
         let env = IngressEnvelope {
             parent_msg_id: rec.part.parent_msg_id,
             parts: smallvec![rec.part],
-            charge: rec.charge,
+            charge: replay_charge,
             dlr_origin: rec.dlr_origin,
         };
         self.append_ingress(env).await?;
@@ -868,15 +954,21 @@ enum PendingReply {
     Ingress {
         reply: oneshot::Sender<StoreResult<RecordId>>,
         base_record_id: RecordId,
+        seg: Arc<SegmentState>,
+        seq: u64,
+        encoded_bytes: u64,
+        has_billing: bool,
         parts: Vec<LeasedPart>,
     },
     Settle {
         reply: oneshot::Sender<StoreResult<()>>,
-        retry_schedule: Option<(Box<LeasedPart>, DateTime<Utc>)>,
-    },
-    QuotaOp {
-        reply: oneshot::Sender<StoreResult<u64>>,
+        record_id: u64,
+        seg: Arc<SegmentState>,
         seq: u64,
+        encoded_bytes: u64,
+        is_terminal: bool,
+        has_late_bill: bool,
+        retry_schedule: Option<(Box<LeasedPart>, DateTime<Utc>)>,
     },
     Flush {
         reply: oneshot::Sender<StoreResult<()>>,
@@ -888,12 +980,31 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
     let mut replies: Vec<PendingReply> = Vec::with_capacity(batch.len());
     let mut write_err: Option<StoreError> = None;
     let mut touched_write = false;
-    let mut decremented_segments = false;
+    let mut staged_seg_stats: HashMap<u64, (usize, u64)> = HashMap::new();
+    let mut staged_queued: usize = 0;
+    let max_depth = shared.config.max_queue_depth;
 
     for cmd in batch.drain(..) {
         match cmd {
             WalCommand::Ingress { env, reply } => {
-                let seg = match shared.rotate_if_needed() {
+                if max_depth > 0 {
+                    let current = shared
+                        .total_queued
+                        .load(Ordering::Acquire)
+                        .saturating_add(staged_queued);
+                    if current.saturating_add(env.parts.len()) > max_depth {
+                        let _ = reply.send(Err(StoreError::QueueFull {
+                            current,
+                            max: max_depth,
+                        }));
+                        continue;
+                    }
+                }
+
+                let active_id = shared.active_seg_id.load(Ordering::Acquire);
+                let (staged_e, staged_b) =
+                    staged_seg_stats.get(&active_id).copied().unwrap_or((0, 0));
+                let seg = match shared.rotate_if_needed(staged_e, staged_b) {
                     Ok(s) => s,
                     Err(e) => {
                         let _ = reply.send(Err(e));
@@ -906,10 +1017,10 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                 let base_rid = shared
                     .next_record_id
                     .fetch_add(part_count, Ordering::AcqRel);
-
-                if env.charge.is_some() {
-                    seg.record_billing_seq(seq);
-                }
+                let has_billing = env
+                    .charge
+                    .as_ref()
+                    .is_some_and(|c| c.early > Money::ZERO || c.parts > 0);
 
                 let wal_entry = WalEntry::Ingress {
                     base_record_id: base_rid,
@@ -924,34 +1035,34 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                 };
 
                 let key_bytes = seq.to_be_bytes();
-                seg.entry_count.fetch_add(1, Ordering::Relaxed);
-                seg.byte_count
-                    .fetch_add((key_bytes.len() + encoded.len()) as u64, Ordering::Relaxed);
-                seg.live_entries
-                    .fetch_add(env.parts.len(), Ordering::AcqRel);
+                let entry_bytes = (key_bytes.len() + encoded.len()) as u64;
+                let entry_ref = staged_seg_stats.entry(seg.id).or_insert((0, 0));
+                entry_ref.0 += 1;
+                entry_ref.1 += entry_bytes;
+                staged_queued = staged_queued.saturating_add(env.parts.len());
 
                 write_batch.insert(&seg.keyspace, key_bytes, encoded);
                 touched_write = true;
 
                 let mut leased_parts = Vec::with_capacity(env.parts.len());
-                {
-                    let mut r2s = shared.record_to_segment.lock();
-                    for (idx, part) in env.parts.into_iter().enumerate() {
-                        let rid = base_rid + idx as u64;
-                        r2s.insert(rid, seg.id);
-                        leased_parts.push(LeasedPart {
-                            record_id: RecordId(rid),
-                            part,
-                            charge: env.charge.clone(),
-                            dlr_origin: env.dlr_origin.clone(),
-                            attempts: 0,
-                        });
-                    }
+                for (idx, part) in env.parts.into_iter().enumerate() {
+                    let rid = base_rid + idx as u64;
+                    leased_parts.push(LeasedPart {
+                        record_id: RecordId(rid),
+                        part,
+                        charge: env.charge.clone(),
+                        dlr_origin: env.dlr_origin.clone(),
+                        attempts: 0,
+                    });
                 }
 
                 replies.push(PendingReply::Ingress {
                     reply,
                     base_record_id: RecordId(base_rid),
+                    seg,
+                    seq,
+                    encoded_bytes: entry_bytes,
+                    has_billing,
                     parts: leased_parts,
                 });
             }
@@ -961,7 +1072,10 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                 dlq_part,
                 reply,
             } => {
-                let seg = match shared.rotate_if_needed() {
+                let active_id = shared.active_seg_id.load(Ordering::Acquire);
+                let (staged_e, staged_b) =
+                    staged_seg_stats.get(&active_id).copied().unwrap_or((0, 0));
+                let seg = match shared.rotate_if_needed(staged_e, staged_b) {
                     Ok(s) => s,
                     Err(e) => {
                         let _ = reply.send(Err(e));
@@ -971,45 +1085,25 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
 
                 let seq = shared.next_wal_seq.fetch_add(1, Ordering::AcqRel);
                 let mut retry_schedule = None;
+                let has_late_bill = disp.settle_late_bill.is_some();
+                let record_id = disp.record_id.0;
+                let is_terminal = !matches!(disp.outcome, EgressOutcome::RetryAt { .. });
+
                 let wal_entry = match disp.outcome {
                     EgressOutcome::Ack {
                         smsc_msg_id,
                         status,
-                    } => {
-                        if disp.settle_late_bill.is_some() {
-                            seg.record_billing_seq(seq);
-                        }
-                        if let Some(origin_seg_id) =
-                            shared.record_to_segment.lock().remove(&disp.record_id.0)
-                            && let Some(origin_seg) =
-                                shared.segments.lock().get(&origin_seg_id).cloned()
-                        {
-                            origin_seg.live_entries.fetch_sub(1, Ordering::AcqRel);
-                            decremented_segments = true;
-                        }
-                        WalEntry::Terminal {
-                            record_id: disp.record_id.0,
-                            parent_msg_id: disp.parent_msg_id,
-                            part_no: disp.part_no,
-                            outcome: TerminalOutcome::Ack {
-                                smsc_msg_id,
-                                status,
-                            },
-                            settle_late_bill: disp.settle_late_bill,
-                        }
-                    }
+                    } => WalEntry::Terminal {
+                        record_id,
+                        parent_msg_id: disp.parent_msg_id,
+                        part_no: disp.part_no,
+                        outcome: TerminalOutcome::Ack {
+                            smsc_msg_id,
+                            status,
+                        },
+                        settle_late_bill: disp.settle_late_bill,
+                    },
                     EgressOutcome::DeadLetter { reason } => {
-                        if disp.settle_late_bill.is_some() {
-                            seg.record_billing_seq(seq);
-                        }
-                        if let Some(origin_seg_id) =
-                            shared.record_to_segment.lock().remove(&disp.record_id.0)
-                            && let Some(origin_seg) =
-                                shared.segments.lock().get(&origin_seg_id).cloned()
-                        {
-                            origin_seg.live_entries.fetch_sub(1, Ordering::AcqRel);
-                            decremented_segments = true;
-                        }
                         if let Some(leased) = dlq_part {
                             let dlq_id = Uuid::now_v7().to_string();
                             let uid = leased
@@ -1048,7 +1142,7 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                             }
                         }
                         WalEntry::Terminal {
-                            record_id: disp.record_id.0,
+                            record_id,
                             parent_msg_id: disp.parent_msg_id,
                             part_no: disp.part_no,
                             outcome: TerminalOutcome::DeadLetter { reason },
@@ -1061,7 +1155,7 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                             retry_schedule = Some((p, due));
                         }
                         WalEntry::Retry {
-                            record_id: disp.record_id.0,
+                            record_id,
                             due,
                             reason,
                             attempts,
@@ -1078,46 +1172,24 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                 };
 
                 let key_bytes = seq.to_be_bytes();
-                seg.entry_count.fetch_add(1, Ordering::Relaxed);
-                seg.byte_count
-                    .fetch_add((key_bytes.len() + encoded.len()) as u64, Ordering::Relaxed);
+                let entry_bytes = (key_bytes.len() + encoded.len()) as u64;
+                let entry_ref = staged_seg_stats.entry(seg.id).or_insert((0, 0));
+                entry_ref.0 += 1;
+                entry_ref.1 += entry_bytes;
 
                 write_batch.insert(&seg.keyspace, key_bytes, encoded);
                 touched_write = true;
 
                 replies.push(PendingReply::Settle {
                     reply,
+                    record_id,
+                    seg,
+                    seq,
+                    encoded_bytes: entry_bytes,
+                    is_terminal,
+                    has_late_bill,
                     retry_schedule,
                 });
-            }
-            WalCommand::QuotaOp { uid, op, reply } => {
-                let seg = match shared.rotate_if_needed() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = reply.send(Err(e));
-                        continue;
-                    }
-                };
-
-                let seq = shared.next_wal_seq.fetch_add(1, Ordering::AcqRel);
-                seg.record_billing_seq(seq);
-
-                let encoded = match bincode::serialize(&WalEntry::QuotaOp { uid, op }) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        let _ = reply.send(Err(StoreError::Codec(e.to_string())));
-                        continue;
-                    }
-                };
-                let key_bytes = seq.to_be_bytes();
-                seg.entry_count.fetch_add(1, Ordering::Relaxed);
-                seg.byte_count
-                    .fetch_add((key_bytes.len() + encoded.len()) as u64, Ordering::Relaxed);
-
-                write_batch.insert(&seg.keyspace, key_bytes, encoded);
-                touched_write = true;
-
-                replies.push(PendingReply::QuotaOp { reply, seq });
             }
             WalCommand::Flush { reply } => {
                 replies.push(PendingReply::Flush { reply });
@@ -1125,6 +1197,8 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
         }
     }
 
+    // Commit and persist to disk BEFORE mutating any in-memory tracking (`in_flight`,
+    // `live_entries`, `record_to_segment`, `queues`).
     if touched_write {
         if let Err(e) = write_batch.commit() {
             write_err = Some(StoreError::Fjall(e));
@@ -1144,9 +1218,6 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                 PendingReply::Settle { reply, .. } => {
                     let _ = reply.send(Err(e));
                 }
-                PendingReply::QuotaOp { reply, .. } => {
-                    let _ = reply.send(Err(e));
-                }
                 PendingReply::Flush { reply } => {
                     let _ = reply.send(Err(e));
                 }
@@ -1155,18 +1226,33 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
         return batch;
     }
 
-    if decremented_segments {
-        shared.try_reap_segments();
-    }
-
     let now = Utc::now();
+    let mut decremented_segments = false;
+
     for item in replies {
         match item {
             PendingReply::Ingress {
                 reply,
                 base_record_id,
+                seg,
+                seq,
+                encoded_bytes,
+                has_billing,
                 parts,
             } => {
+                if has_billing {
+                    seg.record_billing_seq(seq);
+                }
+                seg.entry_count.fetch_add(1, Ordering::Relaxed);
+                seg.byte_count.fetch_add(encoded_bytes, Ordering::Relaxed);
+                seg.live_entries.fetch_add(parts.len(), Ordering::AcqRel);
+
+                {
+                    let mut r2s = shared.record_to_segment.lock();
+                    for part in &parts {
+                        r2s.insert(part.record_id.0, seg.id);
+                    }
+                }
                 for part in parts {
                     shared.enqueue_ready(part);
                 }
@@ -1174,23 +1260,45 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
             }
             PendingReply::Settle {
                 reply,
+                record_id,
+                seg,
+                seq,
+                encoded_bytes,
+                is_terminal,
+                has_late_bill,
                 retry_schedule,
             } => {
+                if has_late_bill {
+                    seg.record_billing_seq(seq);
+                }
+                seg.entry_count.fetch_add(1, Ordering::Relaxed);
+                seg.byte_count.fetch_add(encoded_bytes, Ordering::Relaxed);
+
+                // Remove from `in_flight` and cancel the DelayQueue lease timer only after commit.
+                shared.in_flight.lock().remove(&record_id);
+                let _ = shared
+                    .delay_tx
+                    .send(DelayCommand::CancelLease { record_id });
+
+                if is_terminal
+                    && let Some(origin_seg_id) = shared.record_to_segment.lock().remove(&record_id)
+                    && let Some(origin_seg) = shared.segments.lock().get(&origin_seg_id).cloned()
+                {
+                    origin_seg.live_entries.fetch_sub(1, Ordering::AcqRel);
+                    decremented_segments = true;
+                }
+
                 if let Some((part, due)) = retry_schedule {
                     if due <= now {
                         shared.enqueue_ready(*part);
                     } else {
                         let delay = (due - now).to_std().unwrap_or(Duration::ZERO);
-                        let _ = shared.delay_tx.send(DelayScheduleMsg {
-                            delay,
-                            work: DelayedWork::Retry { part },
-                        });
+                        let _ = shared
+                            .delay_tx
+                            .send(DelayCommand::ScheduleRetry { delay, part });
                     }
                 }
                 let _ = reply.send(Ok(()));
-            }
-            PendingReply::QuotaOp { reply, seq } => {
-                let _ = reply.send(Ok(seq));
             }
             PendingReply::Flush { reply } => {
                 let _ = reply.send(Ok(()));
@@ -1198,31 +1306,58 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
         }
     }
 
+    if decremented_segments {
+        shared.try_reap_segments();
+    }
+
     batch
 }
 
 async fn run_delay_promoter(
     shared: Arc<SharedState>,
-    mut delay_rx: mpsc::UnboundedReceiver<DelayScheduleMsg>,
+    mut delay_rx: mpsc::UnboundedReceiver<DelayCommand>,
 ) {
     let mut delay_queue: DelayQueue<DelayedWork> = DelayQueue::new();
+    let mut lease_keys: HashMap<u64, delay_queue::Key> = HashMap::new();
 
     loop {
         tokio::select! {
-            maybe_msg = delay_rx.recv() => {
-                match maybe_msg {
-                    Some(msg) => {
-                        delay_queue.insert(msg.work, msg.delay);
+            maybe_cmd = delay_rx.recv() => {
+                match maybe_cmd {
+                    Some(DelayCommand::ScheduleRetry { delay, part }) => {
+                        delay_queue.insert(DelayedWork::Retry { part }, delay);
+                        shared.active_delay_timers.store(delay_queue.len(), Ordering::Release);
+                    }
+                    Some(DelayCommand::ScheduleLease { record_id, generation, delay }) => {
+                        if let Some(old_key) = lease_keys.remove(&record_id) {
+                            let _ = delay_queue.try_remove(&old_key);
+                        }
+                        let key = delay_queue.insert(
+                            DelayedWork::LeaseExpiry { record_id, generation },
+                            delay,
+                        );
+                        lease_keys.insert(record_id, key);
+                        shared.active_delay_timers.store(delay_queue.len(), Ordering::Release);
+                    }
+                    Some(DelayCommand::CancelLease { record_id }) => {
+                        if let Some(old_key) = lease_keys.remove(&record_id) {
+                            let _ = delay_queue.try_remove(&old_key);
+                        }
+                        shared.active_delay_timers.store(delay_queue.len(), Ordering::Release);
                     }
                     None => break,
                 }
             }
             Some(expired) = poll_fn(|cx| delay_queue.poll_expired(cx)), if !delay_queue.is_empty() => {
+                let expired_key = expired.key();
                 match expired.into_inner() {
                     DelayedWork::Retry { part } => {
                         shared.enqueue_ready(*part);
                     }
                     DelayedWork::LeaseExpiry { record_id, generation } => {
+                        if lease_keys.get(&record_id).copied() == Some(expired_key) {
+                            lease_keys.remove(&record_id);
+                        }
                         let expired_part = {
                             let mut in_flight = shared.in_flight.lock();
                             if in_flight.get(&record_id).is_some_and(|e| e.generation == generation) {
@@ -1236,6 +1371,7 @@ async fn run_delay_promoter(
                         }
                     }
                 }
+                shared.active_delay_timers.store(delay_queue.len(), Ordering::Release);
             }
         }
     }

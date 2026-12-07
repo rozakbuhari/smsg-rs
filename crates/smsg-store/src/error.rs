@@ -27,6 +27,9 @@ pub enum StoreError {
     #[error("storage flusher channel closed")]
     ChannelClosed,
 
+    #[error("queue capacity exceeded (current: {current}, max: {max})")]
+    QueueFull { current: usize, max: usize },
+
     #[error("NATS error: {0}")]
     Nats(String),
 

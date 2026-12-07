@@ -5,19 +5,23 @@ use fjall::config::{BloomConstructionPolicy, FilterPolicy, FilterPolicyEntry};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions};
 use moka::sync::Cache;
 use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 const DLR_KS_PREFIX: &str = "dlr_";
 const TAG_REGISTERED: u8 = 0x00;
 const TAG_EARLY_RECEIPTS: u8 = 0x01;
+const TAG_REGISTERED_WITH_EXPIRY: u8 = 0x02;
 const TAG_DISPATCHED: u8 = 0xFF;
 const SHARD_COUNT: usize = 64;
 const MAX_EARLY_RECEIPTS: usize = 8;
+const DEFAULT_DLR_EXPIRY_SECS: u64 = 72 * 3600;
 
 /// Configuration for the hourly Bloom-filtered `fjall` + `moka` DLR store.
 #[derive(Debug, Clone)]
@@ -43,9 +47,36 @@ impl Default for DlrConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredRegistration {
+    reg: DlrRegistration,
+    expires_at_unix: Option<i64>,
+}
+
+impl StoredRegistration {
+    fn new(reg: DlrRegistration, now_unix: i64, default_ttl_secs: u64) -> Self {
+        let ttl = if reg.expiry_secs > 0 {
+            reg.expiry_secs
+        } else if default_ttl_secs > 0 {
+            default_ttl_secs
+        } else {
+            DEFAULT_DLR_EXPIRY_SECS
+        };
+        let ttl_i64 = i64::try_from(ttl).unwrap_or(i64::MAX / 2);
+        Self {
+            reg,
+            expires_at_unix: Some(now_unix.saturating_add(ttl_i64)),
+        }
+    }
+
+    fn is_expired(&self, now_unix: i64) -> bool {
+        self.expires_at_unix.is_some_and(|exp| now_unix >= exp)
+    }
+}
+
 #[derive(Debug, Clone)]
 enum DlrEntry {
-    Registered(DlrRegistration),
+    Registered(StoredRegistration),
     EarlyReceipts(SmallVec<[DlrReceiptRecord; 1]>),
     Dispatched,
 }
@@ -54,10 +85,10 @@ impl DlrEntry {
     fn encode(&self) -> StoreResult<Vec<u8>> {
         match self {
             Self::Dispatched => Ok(vec![TAG_DISPATCHED]),
-            Self::Registered(reg) => {
-                let mut out = Vec::with_capacity(96);
-                out.push(TAG_REGISTERED);
-                bincode::serialize_into(&mut out, reg)
+            Self::Registered(stored) => {
+                let mut out = Vec::with_capacity(104);
+                out.push(TAG_REGISTERED_WITH_EXPIRY);
+                bincode::serialize_into(&mut out, stored)
                     .map_err(|e| StoreError::Codec(e.to_string()))?;
                 Ok(out)
             }
@@ -78,9 +109,17 @@ impl DlrEntry {
         match tag {
             TAG_DISPATCHED => Ok(Self::Dispatched),
             TAG_REGISTERED => {
-                let reg =
+                let reg: DlrRegistration =
                     bincode::deserialize(rest).map_err(|e| StoreError::Codec(e.to_string()))?;
-                Ok(Self::Registered(reg))
+                Ok(Self::Registered(StoredRegistration {
+                    reg,
+                    expires_at_unix: None,
+                }))
+            }
+            TAG_REGISTERED_WITH_EXPIRY => {
+                let stored: StoredRegistration =
+                    bincode::deserialize(rest).map_err(|e| StoreError::Codec(e.to_string()))?;
+                Ok(Self::Registered(stored))
             }
             TAG_EARLY_RECEIPTS => {
                 let receipts =
@@ -113,6 +152,7 @@ pub struct StandaloneDlrStore {
     cache: Cache<DlrKey, CachedDlrEntry>,
     pending_msgs: Cache<Uuid, PendingOrigin>,
     hour_keyspaces: RwLock<BTreeMap<i64, Keyspace>>,
+    min_valid_hour: AtomicI64,
     shards: [Mutex<()>; SHARD_COUNT],
 }
 
@@ -140,6 +180,7 @@ impl StandaloneDlrStore {
 
         let cache = Cache::builder()
             .max_capacity(config.moka_max_capacity)
+            .support_invalidation_closures()
             .build();
         let pending_msgs = Cache::builder()
             .max_capacity(config.pending_msg_capacity)
@@ -152,12 +193,20 @@ impl StandaloneDlrStore {
             cache,
             pending_msgs,
             hour_keyspaces: RwLock::new(hour_keyspaces),
+            min_valid_hour: AtomicI64::new(i64::MIN),
             shards,
         })
     }
 
-    /// Drops all `dlr_<epoch_hour>` keyspaces with `epoch_hour < cutoff_hour` in O(1) each.
+    /// Drops all `dlr_<epoch_hour>` keyspaces with `epoch_hour < cutoff_hour` in O(1) each
+    /// and invalidates matching `moka` cache entries so dropped buckets cannot be resurrected.
     pub fn evict_hours_before(&self, cutoff_hour: i64) -> StoreResult<usize> {
+        self.min_valid_hour.fetch_max(cutoff_hour, Ordering::AcqRel);
+        let _ = self
+            .cache
+            .invalidate_entries_if(move |_, v| v.hour_bucket < cutoff_hour);
+        self.cache.run_pending_tasks();
+
         let expired: Vec<(i64, Keyspace)> = {
             let mut map = self.hour_keyspaces.write();
             let keys: Vec<i64> = map
@@ -197,11 +246,38 @@ impl StandaloneDlrStore {
         reg: DlrRegistration,
         hour_bucket: i64,
     ) -> StoreResult<SmallVec<[DlrReceiptRecord; 1]>> {
-        self.on_submit_resp_inner(key, reg, hour_bucket)
+        self.on_submit_resp_inner(key, reg, hour_bucket, Utc::now().timestamp())
+    }
+
+    /// Deterministic clock helper for testing per-registration `expiry_secs` without sleeping.
+    pub fn on_submit_resp_at_time(
+        &self,
+        key: DlrKey,
+        reg: DlrRegistration,
+        now_unix: i64,
+    ) -> StoreResult<SmallVec<[DlrReceiptRecord; 1]>> {
+        self.on_submit_resp_inner(key, reg, now_unix.div_euclid(3600), now_unix)
+    }
+
+    /// Deterministic clock helper for testing per-registration `expiry_secs` without sleeping.
+    pub fn on_receipt_at_time(
+        &self,
+        key: DlrKey,
+        receipt: DlrReceiptRecord,
+        now_unix: i64,
+    ) -> StoreResult<Option<DlrRegistration>> {
+        self.on_receipt_inner(key, receipt, now_unix.div_euclid(3600), now_unix)
     }
 
     fn current_hour() -> i64 {
         Utc::now().timestamp().div_euclid(3600)
+    }
+
+    fn default_ttl_secs(&self) -> u64 {
+        self.config
+            .retention_hours
+            .saturating_mul(3600)
+            .max(DEFAULT_DLR_EXPIRY_SECS.min(self.config.retention_hours.saturating_mul(3600)))
     }
 
     fn shard_for(key: &DlrKey) -> usize {
@@ -221,28 +297,38 @@ impl StandaloneDlrStore {
     }
 
     fn get_or_create_hour_ks(&self, hour: i64) -> StoreResult<Keyspace> {
-        if let Some(ks) = self.hour_keyspaces.read().get(&hour) {
+        let min_valid = self.min_valid_hour.load(Ordering::Acquire);
+        let safe_hour = hour.max(min_valid);
+        if let Some(ks) = self.hour_keyspaces.read().get(&safe_hour) {
             return Ok(ks.clone());
         }
         let mut map = self.hour_keyspaces.write();
-        if let Some(ks) = map.get(&hour) {
+        if let Some(ks) = map.get(&safe_hour) {
             return Ok(ks.clone());
         }
-        let name = format!("{DLR_KS_PREFIX}{hour}");
+        let name = format!("{DLR_KS_PREFIX}{safe_hour}");
         let ks = self.db.keyspace(&name, dlr_keyspace_options)?;
-        map.insert(hour, ks.clone());
+        map.insert(safe_hour, ks.clone());
         Ok(ks)
     }
 
     fn load_entry(&self, key: &DlrKey, key_bytes: &[u8]) -> StoreResult<Option<CachedDlrEntry>> {
+        let min_valid = self.min_valid_hour.load(Ordering::Acquire);
         if let Some(cached) = self.cache.get(key) {
-            return Ok(Some(cached));
+            if cached.hour_bucket >= min_valid {
+                return Ok(Some(cached));
+            }
+            self.cache.invalidate(key);
         }
 
         // Search hourly keyspaces newest-first; Bloom filters reject non-present hours in O(1).
         let candidates: SmallVec<[(i64, Keyspace); 16]> = {
             let map = self.hour_keyspaces.read();
-            map.iter().rev().map(|(&h, ks)| (h, ks.clone())).collect()
+            map.iter()
+                .rev()
+                .filter(|&(&h, _)| h >= min_valid)
+                .map(|(&h, ks)| (h, ks.clone()))
+                .collect()
         };
 
         for (hour, ks) in candidates {
@@ -267,11 +353,18 @@ impl StandaloneDlrStore {
         hour_bucket: i64,
         entry: DlrEntry,
     ) -> StoreResult<()> {
-        let ks = self.get_or_create_hour_ks(hour_bucket)?;
+        let min_valid = self.min_valid_hour.load(Ordering::Acquire);
+        let target_hour = hour_bucket.max(min_valid);
+        let ks = self.get_or_create_hour_ks(target_hour)?;
         let encoded = entry.encode()?;
         ks.insert(key_bytes, encoded)?;
-        self.cache
-            .insert(key, CachedDlrEntry { hour_bucket, entry });
+        self.cache.insert(
+            key,
+            CachedDlrEntry {
+                hour_bucket: target_hour,
+                entry,
+            },
+        );
         Ok(())
     }
 
@@ -280,13 +373,15 @@ impl StandaloneDlrStore {
         key: DlrKey,
         reg: DlrRegistration,
         now_hour: i64,
+        now_unix: i64,
     ) -> StoreResult<SmallVec<[DlrReceiptRecord; 1]>> {
         let key_bytes = Self::encode_key(&key);
+        let stored = StoredRegistration::new(reg, now_unix, self.default_ttl_secs());
         let _guard = self.shards[Self::shard_for(&key)].lock();
 
         match self.load_entry(&key, &key_bytes)? {
             None => {
-                self.write_entry(key, &key_bytes, now_hour, DlrEntry::Registered(reg))?;
+                self.write_entry(key, &key_bytes, now_hour, DlrEntry::Registered(stored))?;
                 Ok(SmallVec::new())
             }
             Some(CachedDlrEntry {
@@ -297,20 +392,26 @@ impl StandaloneDlrStore {
                 let next_entry = if has_final {
                     DlrEntry::Dispatched
                 } else {
-                    DlrEntry::Registered(reg)
+                    DlrEntry::Registered(stored)
                 };
-                self.write_entry(key, &key_bytes, hour_bucket, next_entry)?;
+                let target_hour = hour_bucket.max(now_hour);
+                self.write_entry(key, &key_bytes, target_hour, next_entry)?;
                 Ok(receipts)
             }
             Some(CachedDlrEntry {
                 entry: DlrEntry::Dispatched,
                 ..
-            }) => Ok(SmallVec::new()),
-            Some(CachedDlrEntry {
-                hour_bucket,
-                entry: DlrEntry::Registered(_),
             }) => {
-                self.write_entry(key, &key_bytes, hour_bucket, DlrEntry::Registered(reg))?;
+                // Carrier reused an SMSC message ID after a previous message completed:
+                // overwrite `Dispatched` in `now_hour` so new DLRs correlate cleanly.
+                self.write_entry(key, &key_bytes, now_hour, DlrEntry::Registered(stored))?;
+                Ok(SmallVec::new())
+            }
+            Some(CachedDlrEntry {
+                entry: DlrEntry::Registered(_),
+                ..
+            }) => {
+                self.write_entry(key, &key_bytes, now_hour, DlrEntry::Registered(stored))?;
                 Ok(SmallVec::new())
             }
         }
@@ -321,6 +422,7 @@ impl StandaloneDlrStore {
         key: DlrKey,
         receipt: DlrReceiptRecord,
         now_hour: i64,
+        now_unix: i64,
     ) -> StoreResult<Option<DlrRegistration>> {
         let key_bytes = Self::encode_key(&key);
         let _guard = self.shards[Self::shard_for(&key)].lock();
@@ -335,12 +437,18 @@ impl StandaloneDlrStore {
             }
             Some(CachedDlrEntry {
                 hour_bucket,
-                entry: DlrEntry::Registered(reg),
+                entry: DlrEntry::Registered(stored),
             }) => {
-                if receipt.is_final {
-                    self.write_entry(key, &key_bytes, hour_bucket, DlrEntry::Dispatched)?;
+                if stored.is_expired(now_unix) {
+                    let target_hour = hour_bucket.max(now_hour);
+                    self.write_entry(key, &key_bytes, target_hour, DlrEntry::Dispatched)?;
+                    return Ok(None);
                 }
-                Ok(Some(reg))
+                if receipt.is_final {
+                    let target_hour = hour_bucket.max(now_hour);
+                    self.write_entry(key, &key_bytes, target_hour, DlrEntry::Dispatched)?;
+                }
+                Ok(Some(stored.reg))
             }
             Some(CachedDlrEntry {
                 hour_bucket,
@@ -349,10 +457,11 @@ impl StandaloneDlrStore {
                 if receipts.len() < MAX_EARLY_RECEIPTS {
                     receipts.push(receipt);
                 }
+                let target_hour = hour_bucket.max(now_hour);
                 self.write_entry(
                     key,
                     &key_bytes,
-                    hour_bucket,
+                    target_hour,
                     DlrEntry::EarlyReceipts(receipts),
                 )?;
                 Ok(None)
@@ -383,7 +492,8 @@ impl DlrStore for StandaloneDlrStore {
         key: DlrKey,
         reg: DlrRegistration,
     ) -> StoreResult<SmallVec<[DlrReceiptRecord; 1]>> {
-        self.on_submit_resp_inner(key, reg, Self::current_hour())
+        let now = Utc::now().timestamp();
+        self.on_submit_resp_inner(key, reg, now.div_euclid(3600), now)
     }
 
     async fn on_receipt(
@@ -391,7 +501,8 @@ impl DlrStore for StandaloneDlrStore {
         key: DlrKey,
         receipt: DlrReceiptRecord,
     ) -> StoreResult<Option<DlrRegistration>> {
-        self.on_receipt_inner(key, receipt, Self::current_hour())
+        let now = Utc::now().timestamp();
+        self.on_receipt_inner(key, receipt, now.div_euclid(3600), now)
     }
 
     async fn register_pending_msg(

@@ -286,6 +286,21 @@ pub struct BillingEvent {
     pub amount: Money,
 }
 
+/// Idempotent refund and/or late-escrow release event keyed on `(parent_msg_id, part_no)`,
+/// used when a message permanently fails, expires, or is dead-lettered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefundEvent {
+    pub parent_msg_id: Uuid,
+    pub part_no: u8,
+    pub uid: Uid,
+    /// Upfront (early) balance to refund back to the user (`Money::ZERO` if only releasing escrow).
+    pub early_refund: Money,
+    /// Escrowed late-charge balance to release without charging (`Money::ZERO` if none).
+    pub late_escrow_release: Money,
+    /// SMS count quota to refund back to the user (`0` if none).
+    pub sms_count: u64,
+}
+
 /// Generic JSON-serialized filter record stored in SQLite so `smsg-store` has no dependency on `smsg-router`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilterRecord {
@@ -471,6 +486,13 @@ pub trait Ledger: Send + Sync + 'static {
     /// Applies a late-billing settlement idempotently on `(parent_msg_id, part_no)`.
     /// Returns `Ok(true)` if applied, `Ok(false)` if already settled.
     fn settle(&self, event: BillingEvent) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// Idempotently refunds early charges and/or releases late-billing escrow on
+    /// `(parent_msg_id, part_no)` (e.g., on permanent carrier failure or expiry).
+    /// Returns `Ok(true)` if applied, `Ok(false)` if already settled or refunded.
+    fn refund_charge(&self, _event: RefundEvent) -> impl Future<Output = StoreResult<bool>> + Send {
+        async { Ok(false) }
+    }
 
     fn apply_quota_change(
         &self,

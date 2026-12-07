@@ -63,8 +63,16 @@ const SCHEMA_STATEMENTS: &[&str] = &[
         early_percent INTEGER,
         http_throughput REAL,
         smpps_throughput REAL,
-        wal_seq INTEGER NOT NULL DEFAULT 0
+        wal_seq INTEGER NOT NULL DEFAULT 0,
+        lease_seq INTEGER NOT NULL DEFAULT 0
     )"#,
+    r#"CREATE TABLE IF NOT EXISTS settled_bills (
+        parent_msg_id TEXT NOT NULL,
+        part_no INTEGER NOT NULL,
+        settled_at INTEGER NOT NULL,
+        PRIMARY KEY (parent_msg_id, part_no)
+    )"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_settled_bills_settled_at ON settled_bills(settled_at)"#,
 ];
 
 /// Opens a WAL-mode SQLite pool at `path` and ensures the gateway schema exists.
@@ -86,10 +94,22 @@ pub async fn open_sqlite_pool(path: impl AsRef<Path>) -> StoreResult<SqlitePool>
     Ok(pool)
 }
 
-/// Ensures all SQLite tables (config + `user_quotas`) exist.
+/// Ensures all SQLite tables (config + `user_quotas` + `settled_bills`) exist.
 pub async fn init_schema(pool: &SqlitePool) -> StoreResult<()> {
     for stmt in SCHEMA_STATEMENTS {
         sqlx::query(stmt).execute(pool).await?;
+    }
+    // Migrate pre-existing `user_quotas` tables that predate the `lease_seq` column.
+    let cols = sqlx::query("PRAGMA table_info(user_quotas)")
+        .fetch_all(pool)
+        .await?;
+    let has_lease_seq = cols
+        .iter()
+        .any(|row| row.try_get::<String, _>(1).is_ok_and(|c| c == "lease_seq"));
+    if !has_lease_seq {
+        sqlx::query("ALTER TABLE user_quotas ADD COLUMN lease_seq INTEGER NOT NULL DEFAULT 0")
+            .execute(pool)
+            .await?;
     }
     Ok(())
 }
