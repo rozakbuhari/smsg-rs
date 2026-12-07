@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use smsg_core::{
     Cid, Gid, Group, HttpConnector, MoConnectorRef, Money, MtCredential, MtQuotas,
-    SmppClientConfig, Uid, User,
+    RedactedSmppClientConfig, RedactedUser, Uid,
 };
 use smsg_router::{
     FilterDef, MoRoute, MoRouteKind, MtRoute, MtRouteKind, WeightedTarget, weight_share_percent,
@@ -958,7 +958,7 @@ async fn execute_users(client: &AdminClient, cmd: &UsersCommand, json: bool) -> 
             if json {
                 return pretty_json(&val);
             }
-            let users: Vec<User> =
+            let users: Vec<RedactedUser> =
                 serde_json::from_value(val).context("failed to decode users list")?;
             let mut table = AsciiTable::new([
                 "UID",
@@ -989,7 +989,8 @@ async fn execute_users(client: &AdminClient, cmd: &UsersCommand, json: bool) -> 
             if json {
                 return pretty_json(&val);
             }
-            let user: User = serde_json::from_value(val).context("failed to decode user")?;
+            let user: RedactedUser =
+                serde_json::from_value(val).context("failed to decode user")?;
             Ok(format_user_detail(&user))
         }
         UsersCommand::Create {
@@ -1017,7 +1018,8 @@ async fn execute_users(client: &AdminClient, cmd: &UsersCommand, json: bool) -> 
             if json {
                 return pretty_json(&val);
             }
-            let user: User = serde_json::from_value(val).context("failed to decode user")?;
+            let user: RedactedUser =
+                serde_json::from_value(val).context("failed to decode user")?;
             Ok(format!(
                 "User '{}' (username='{}', gid='{}', enabled={}, balance={}, sms_count={}) saved.",
                 user.uid,
@@ -1142,7 +1144,7 @@ async fn execute_connectors(
                 });
                 return pretty_json(&combined);
             }
-            let smpp: Vec<SmppClientConfig> =
+            let smpp: Vec<RedactedSmppClientConfig> =
                 serde_json::from_value(smpp_val).context("failed to decode SMPP connectors")?;
             let http: Vec<HttpConnector> =
                 serde_json::from_value(http_val).context("failed to decode HTTP connectors")?;
@@ -1915,7 +1917,7 @@ fn format_cluster(c: &ClusterResponse) -> String {
     out
 }
 
-fn format_user_detail(u: &User) -> String {
+fn format_user_detail(u: &RedactedUser) -> String {
     let mut table = AsciiTable::new(["FIELD", "VALUE"]);
     table.add_row(["uid", u.uid.as_str()]);
     table.add_row(["gid", u.gid.as_str()]);
@@ -2385,7 +2387,7 @@ mod tests {
     use axum::http::{HeaderMap, StatusCode as AxumStatus};
     use axum::response::{IntoResponse, Json, Response};
     use axum::routing::{delete, get, post};
-    use smsg_core::{Cid, Gid, HttpMethod, PasswordHash, Uid};
+    use smsg_core::{Cid, Gid, HttpMethod, PasswordHash, SmppClientConfig, Uid, User};
     use std::collections::HashMap;
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
@@ -2863,7 +2865,7 @@ mod tests {
                                 PasswordHash::from_legacy_md5_plain("pw"),
                             );
                             u.mt.quotas.balance = Some(Money::from_f64_rounded(25.0));
-                            Json(vec![u]).into_response()
+                            Json(vec![u.redacted()]).into_response()
                         },
                     )
                     .post(
@@ -2886,7 +2888,7 @@ mod tests {
                             {
                                 u.mt = mt;
                             }
-                            Json(u).into_response()
+                            Json(u.redacted()).into_response()
                         },
                     ),
                 )
@@ -2913,7 +2915,7 @@ mod tests {
                                 PasswordHash::from_legacy_md5_plain("pw"),
                             );
                             u.mt.quotas.balance = Some(Money::from_f64_rounded(12.345));
-                            Json(u).into_response()
+                            Json(u.redacted()).into_response()
                         },
                     ),
                 )
@@ -2971,7 +2973,7 @@ mod tests {
                             }
                             let c =
                                 SmppClientConfig::new(Cid::new("smsc1").unwrap(), "10.0.0.2", 2775);
-                            Json(vec![c]).into_response()
+                            Json(vec![c.redacted()]).into_response()
                         },
                     ),
                 )
