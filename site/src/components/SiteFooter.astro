@@ -1,0 +1,174 @@
+---
+---
+
+<footer class="noc-footer">
+  <div class="noc-container">
+    <div class="noc-footer-grid">
+      <div class="noc-footer-brand">
+        <a href="/" class="noc-footer-logo">
+          <img src="/logo.svg" alt="" width="28" height="28" />
+          <span class="noc-mono">smsg-rs</span>
+        </a>
+        <p class="noc-footer-tagline">
+          Carrier-grade SMS infrastructure in one static Rust binary. Standalone embedded WAL or
+          fenced active-active HA on NATS JetStream + PostgreSQL.
+        </p>
+      </div>
+
+      <div class="noc-footer-col">
+        <h3>Documentation</h3>
+        <ul>
+          <li><a href="/getting-started/quickstart/">60-Second Quickstart</a></li>
+          <li><a href="/getting-started/cluster-docker/">Cluster on Docker</a></li>
+          <li><a href="/getting-started/migrating-from-jasmin/">Migrating from Jasmin</a></li>
+          <li><a href="/guides/routing-cookbook/">Routing Cookbook</a></li>
+          <li><a href="/guides/carrier-interop/">Carrier Interop</a></li>
+        </ul>
+      </div>
+
+      <div class="noc-footer-col">
+        <h3>Reference</h3>
+        <ul>
+          <li><a href="/reference/api-http-legacy/">Legacy HTTP API</a></li>
+          <li><a href="/reference/api-rest-v2/">REST &amp; HTTP v2</a></li>
+          <li><a href="/reference/api-grpc-v2/">gRPC v2 API</a></li>
+          <li><a href="/reference/smpp-status-codes/">SMPP Status Codes</a></li>
+          <li><a href="/reference/smpp-tlvs/">SMPP TLV Catalog</a></li>
+        </ul>
+      </div>
+
+      <div class="noc-footer-col">
+        <h3>Project</h3>
+        <ul>
+          <li><a href="/benchmarks/">Benchmarks &amp; Chaos</a></li>
+          <li><a href="/architecture/overview/">Architecture Overview</a></li>
+          <li><a href="/project/roadmap/">Roadmap to v1.0</a></li>
+          <li><a href="/project/changelog/">Changelog</a></li>
+          <li><a href="/project/security/">Security Policy</a></li>
+          <li>
+            <a href="https://github.com/rozakbuhari/smsg-rs" target="_blank" rel="noopener noreferrer">
+              GitHub Repository
+            </a>
+          </li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="noc-footer-legal">
+      <p>
+        <strong>Non-Affiliation &amp; License Notice:</strong> <code>smsg-rs</code> (Copyright ©
+        2026 Rozak Buhari) is an independent clean-room Rust implementation inspired by and
+        client-API compatible with Jasmin SMS Gateway (Copyright 2014–2016 Jookies LTD, licensed
+        under the Apache License, Version 2.0). <code>smsg-rs</code> is <strong>NOT</strong>
+        affiliated with, sponsored by, or endorsed by Jookies LTD. GSM 03.38 character tables are
+        implemented directly from the public 3GPP TS 23.038 specification.
+      </p>
+      <p>
+        Dual-licensed under either the
+        <a href="https://github.com/rozakbuhari/smsg-rs/blob/main/LICENSE-MIT" target="_blank" rel="noopener noreferrer">MIT License</a>
+        or the
+        <a href="https://github.com/rozakbuhari/smsg-rs/blob/main/LICENSE-APACHE" target="_blank" rel="noopener noreferrer">Apache License, Version 2.0</a>,
+        at your option. See
+        <a href="https://github.com/rozakbuhari/smsg-rs/blob/main/NOTICE" target="_blank" rel="noopener noreferrer">NOTICE</a>.
+      </p>
+    </div>
+  </div>
+</footer>
+
+<style>
+  .noc-footer {
+    border-top: 1px solid var(--noc-border);
+    background: var(--noc-bg-elevated);
+    padding-block: 3.5rem 2.5rem;
+  }
+
+  .noc-footer-grid {
+    display: grid;
+    grid-template-columns: 1.5fr repeat(3, 1fr);
+    gap: 2.25rem;
+    padding-bottom: 2.5rem;
+    border-bottom: 1px solid var(--noc-border);
+  }
+
+  .noc-footer-logo {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.55rem;
+    text-decoration: none;
+    font-size: 1.05rem;
+    font-weight: 700;
+    color: var(--noc-text);
+  }
+
+  .noc-footer-tagline {
+    margin: 0.75rem 0 0;
+    font-size: 0.9rem;
+    color: var(--noc-text-muted);
+    max-width: 320px;
+  }
+
+  .noc-footer-col h3 {
+    margin: 0 0 0.85rem;
+    font-family: var(--sl-font-mono);
+    font-size: 0.78rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--noc-text-dim);
+  }
+
+  .noc-footer-col ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .noc-footer-col a {
+    font-size: 0.9rem;
+    color: var(--noc-text-muted);
+    text-decoration: none;
+    transition: color 0.15s ease;
+  }
+
+  .noc-footer-col a:hover {
+    color: var(--noc-amber);
+  }
+
+  .noc-footer-legal {
+    padding-top: 1.75rem;
+    font-size: 0.82rem;
+    line-height: 1.65;
+    color: var(--noc-text-dim);
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+  }
+
+  .noc-footer-legal p {
+    margin: 0;
+  }
+
+  .noc-footer-legal a {
+    color: var(--noc-text-muted);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .noc-footer-legal a:hover {
+    color: var(--noc-amber);
+  }
+
+  @media (max-width: 860px) {
+    .noc-footer-grid {
+      grid-template-columns: 1fr 1fr;
+    }
+  }
+
+  @media (max-width: 540px) {
+    .noc-footer-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

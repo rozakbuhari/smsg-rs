@@ -362,7 +362,7 @@ async fn grpc_ping_balance_rate_submit_batch_and_stream_2000() {
         .await
         .expect("ping")
         .into_inner();
-    assert_eq!(ping.message, "Jasmin/PONG");
+    assert_eq!(ping.message, "smsg-rs/PONG");
 
     // 2. GetBalance (Basic auth)
     let bal = client
@@ -1024,7 +1024,7 @@ async fn grpc_native_rustls_tls_handshake_and_rpc_succeeds() {
         .await
         .expect("TLS ping")
         .into_inner();
-    assert_eq!(ping.message, "Jasmin/PONG");
+    assert_eq!(ping.message, "smsg-rs/PONG");
 
     let sub = client
         .submit(with_basic_auth(
@@ -1266,7 +1266,7 @@ async fn grpc_tls_hot_reload_swaps_cert_without_restart() {
             .unwrap()
             .into_inner()
             .message,
-        "Jasmin/PONG"
+        "smsg-rs/PONG"
     );
 
     // 2. Swap cert1 -> cert2 on disk and hot-reload without restarting the listener.
@@ -1284,7 +1284,7 @@ async fn grpc_tls_hot_reload_swaps_cert_without_restart() {
             .unwrap()
             .into_inner()
             .message,
-        "Jasmin/PONG"
+        "smsg-rs/PONG"
     );
 
     // New TLS connection trusting cert2 succeeds.
@@ -1307,7 +1307,7 @@ async fn grpc_tls_hot_reload_swaps_cert_without_restart() {
             .unwrap()
             .into_inner()
             .message,
-        "Jasmin/PONG"
+        "smsg-rs/PONG"
     );
 
     // New TLS connection trusting only old cert1 must fail verification.
@@ -1349,7 +1349,7 @@ async fn grpc_tls_hot_reload_swaps_cert_without_restart() {
             .unwrap()
             .into_inner()
             .message,
-        "Jasmin/PONG"
+        "smsg-rs/PONG"
     );
 
     harness.shutdown().await;

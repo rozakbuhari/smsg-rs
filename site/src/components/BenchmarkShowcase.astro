@@ -1,0 +1,339 @@
+---
+import benchData from '../data/benchmarks.json';
+
+type ShowcaseKey = 'standalone' | 'cluster' | 'chaos';
+const keys: ShowcaseKey[] = ['standalone', 'cluster', 'chaos'];
+---
+
+<section class="noc-section" id="benchmarks-showcase">
+  <div class="noc-container">
+    <div class="bs-top">
+      <div class="noc-section-header" style="margin-bottom: 0;">
+        <span class="noc-kicker">Verified Release Benchmarks</span>
+        <h2 class="noc-section-title">Honest throughput, real fsync, real Docker chaos.</h2>
+        <p class="noc-section-lead">
+          Every number below is measured in <code>--release</code> on pinned CPUs with full WAL
+          <code>SyncData</code> or JetStream FileStore durability enabled — never in-memory stubs.
+        </p>
+      </div>
+
+      <div class="bs-controls" role="tablist" aria-label="Benchmark workload">
+        {
+          keys.map((key, idx) => (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={idx === 0 ? 'true' : 'false'}
+              class:list={['bs-tab', idx === 0 && 'is-active']}
+              data-bench-tab={key}
+            >
+              {benchData.showcase[key].label}
+            </button>
+          ))
+        }
+      </div>
+    </div>
+
+    <div class="bs-card noc-card">
+      {
+        keys.map((key, idx) => {
+          const group = benchData.showcase[key];
+          return (
+            <div class="bs-panel" data-bench-panel={key} hidden={idx !== 0}>
+              <div class="bs-panel-head">
+                <div>
+                  <h3 class="bs-panel-title">{group.label}</h3>
+                  <p class="bs-panel-sub noc-mono">{group.subtitle}</p>
+                </div>
+                <a href="/benchmarks/" class="noc-btn noc-btn-secondary bs-more-btn">
+                  Full Benchmark Explorer →
+                </a>
+              </div>
+
+              <div class="bs-bars">
+                {group.bars.map((bar) => {
+                  const pct = Math.max(4, Math.min(100, (bar.value / group.maxValue) * 100));
+                  return (
+                    <div class="bs-row">
+                      <div class="bs-row-meta">
+                        <div class="bs-row-name-wrap">
+                          <span class="bs-row-name">{bar.name}</span>
+                          <span class:list={['bs-row-badge', `tone-${bar.tone}`]}>{bar.badge}</span>
+                        </div>
+                        <span class="bs-row-val noc-mono">{bar.display}</span>
+                      </div>
+                      <svg
+                        class="bs-svg-track"
+                        viewBox="0 0 1000 16"
+                        preserveAspectRatio="none"
+                        role="img"
+                        aria-label={`${bar.name}: ${bar.display}`}
+                      >
+                        <rect x="0" y="0" width="1000" height="16" rx="8" class="bs-svg-bg" />
+                        <rect
+                          x="0"
+                          y="0"
+                          width={Math.round(pct * 10)}
+                          height="16"
+                          rx="8"
+                          class:list={['bs-svg-fill', `fill-${bar.tone}`]}
+                        />
+                      </svg>
+                      <div class="bs-row-detail noc-mono">{bar.detail}</div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })
+      }
+
+      <div class="bs-honest-note">
+        <span class="noc-pill noc-pill-amber">*Burst vs. Sustained Parity</span>
+        <p>{benchData.honestNote}</p>
+      </div>
+
+      <div class="bs-meta-bar noc-mono">
+        <span>Host: Intel Core i7-14700K · NVMe · Ubuntu 26.04.1</span>
+        <span>Toolchain: rustc 1.100.1 (Edition 2024)</span>
+        <a href="/benchmarks/#reproduce">Reproduce locally with <code>smsg sim</code> →</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<style>
+  .bs-top {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 1.5rem;
+    margin-bottom: 1.75rem;
+    flex-wrap: wrap;
+  }
+
+  .bs-controls {
+    display: inline-flex;
+    padding: 0.28rem;
+    border-radius: 0.65rem;
+    background: var(--noc-surface);
+    border: 1px solid var(--noc-border);
+    gap: 0.25rem;
+    flex-wrap: wrap;
+  }
+
+  .bs-tab {
+    padding: 0.5rem 0.9rem;
+    border-radius: 0.45rem;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--noc-text-muted);
+    font-size: 0.86rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  }
+
+  .bs-tab:hover {
+    color: var(--noc-text);
+  }
+
+  .bs-tab.is-active {
+    background: var(--noc-amber-soft);
+    border-color: var(--noc-amber-border);
+    color: var(--noc-amber);
+  }
+
+  .bs-card {
+    overflow: hidden;
+  }
+
+  .bs-panel {
+    padding: 1.6rem 1.75rem;
+  }
+
+  .bs-panel[hidden] {
+    display: none;
+  }
+
+  .bs-panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    margin-bottom: 1.5rem;
+    flex-wrap: wrap;
+  }
+
+  .bs-panel-title {
+    margin: 0 0 0.25rem;
+    font-size: 1.15rem;
+    font-weight: 700;
+    color: var(--noc-text);
+  }
+
+  .bs-panel-sub {
+    margin: 0;
+    font-size: 0.8rem;
+    color: var(--noc-text-dim);
+  }
+
+  .bs-more-btn {
+    padding: 0.5rem 0.95rem;
+    font-size: 0.85rem;
+  }
+
+  .bs-bars {
+    display: flex;
+    flex-direction: column;
+    gap: 1.25rem;
+  }
+
+  .bs-row {
+    display: flex;
+    flex-direction: column;
+    gap: 0.42rem;
+  }
+
+  .bs-row-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+  }
+
+  .bs-row-name-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.55rem;
+    flex-wrap: wrap;
+  }
+
+  .bs-row-name {
+    font-weight: 600;
+    font-size: 0.95rem;
+    color: var(--noc-text);
+  }
+
+  .bs-row-badge {
+    font-family: var(--sl-font-mono);
+    font-size: 0.7rem;
+    font-weight: 600;
+    padding: 0.12rem 0.48rem;
+    border-radius: 999px;
+  }
+
+  .bs-row-badge.tone-emerald {
+    background: var(--noc-emerald-soft);
+    color: var(--noc-emerald);
+    border: 1px solid var(--noc-emerald-border);
+  }
+
+  .bs-row-badge.tone-amber {
+    background: var(--noc-amber-soft);
+    color: var(--noc-amber);
+    border: 1px solid var(--noc-amber-border);
+  }
+
+  .bs-row-badge.tone-slate {
+    background: var(--noc-surface-2);
+    color: var(--noc-text-muted);
+    border: 1px solid var(--noc-border-strong);
+  }
+
+  .bs-row-val {
+    font-size: 0.96rem;
+    font-weight: 700;
+    color: var(--noc-text);
+  }
+
+  .bs-svg-track {
+    width: 100%;
+    height: 14px;
+    display: block;
+  }
+
+  .bs-svg-bg {
+    fill: var(--noc-bg);
+    stroke: var(--noc-border);
+    stroke-width: 1;
+  }
+
+  .bs-svg-fill.fill-emerald {
+    fill: var(--noc-emerald);
+  }
+
+  .bs-svg-fill.fill-amber {
+    fill: var(--noc-amber);
+  }
+
+  .bs-svg-fill.fill-slate {
+    fill: #64748b;
+  }
+
+  .bs-row-detail {
+    font-size: 0.77rem;
+    color: var(--noc-text-dim);
+  }
+
+  .bs-honest-note {
+    padding: 1.1rem 1.75rem;
+    background: var(--noc-bg-elevated);
+    border-top: 1px solid var(--noc-border);
+    display: flex;
+    align-items: flex-start;
+    gap: 0.85rem;
+    flex-wrap: wrap;
+  }
+
+  .bs-honest-note p {
+    margin: 0;
+    flex: 1 1 480px;
+    font-size: 0.84rem;
+    line-height: 1.55;
+    color: var(--noc-text-muted);
+  }
+
+  .bs-meta-bar {
+    padding: 0.85rem 1.75rem;
+    background: var(--noc-bg);
+    border-top: 1px solid var(--noc-border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    font-size: 0.76rem;
+    color: var(--noc-text-dim);
+    flex-wrap: wrap;
+  }
+
+  .bs-meta-bar a {
+    color: var(--noc-amber);
+    text-decoration: none;
+    font-weight: 600;
+  }
+
+  .bs-meta-bar a:hover {
+    text-decoration: underline;
+  }
+</style>
+
+<script>
+  const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-bench-tab]'));
+  const panels = Array.from(document.querySelectorAll<HTMLElement>('[data-bench-panel]'));
+  tabs.forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const target = tab.dataset.benchTab;
+      tabs.forEach((t) => {
+        const active = t.dataset.benchTab === target;
+        t.classList.toggle('is-active', active);
+        t.setAttribute('aria-selected', String(active));
+      });
+      panels.forEach((p) => {
+        p.hidden = p.dataset.benchPanel !== target;
+      });
+    });
+  });
+</script>

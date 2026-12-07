@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Ping liveness response:** Updated Legacy HTTP (`:1401/ping`), REST (`:1402/ping`), and gRPC v2 (`Ping`) liveness responses to return `smsg-rs/PONG` instead of the legacy Jasmin pong string.
+
 ---
 
 ## [0.5.3] - 2026-12-07

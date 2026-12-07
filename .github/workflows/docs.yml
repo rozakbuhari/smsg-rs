@@ -1,0 +1,103 @@
+name: Docs & Site (Cloudflare Pages)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - 'docs/**'
+      - 'crates/smsg-smpp/src/status.rs'
+      - 'crates/smsg-smpp/src/tlv.rs'
+      - 'crates/smsg-engine/src/egress.rs'
+      - 'bench/RESULTS.md'
+      - '.github/workflows/docs.yml'
+  pull_request:
+    paths:
+      - 'site/**'
+      - 'docs/**'
+      - 'crates/smsg-smpp/src/status.rs'
+      - 'crates/smsg-smpp/src/tlv.rs'
+      - 'crates/smsg-engine/src/egress.rs'
+      - 'bench/RESULTS.md'
+      - '.github/workflows/docs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build & Validate Docs Site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+
+      - name: Verify generated SMPP reference is up to date
+        run: |
+          node site/scripts/generate-smpp-reference.mjs
+          git diff --exit-code -- site/src/content/docs/reference/smpp-status-codes.md site/src/content/docs/reference/smpp-tlvs.md
+
+      - name: Install dependencies
+        working-directory: site
+        run: npm ci
+
+      - name: Build Astro + Starlight site & validate links
+        working-directory: site
+        env:
+          SITE_URL: ${{ vars.SITE_URL || 'https://smsg-rs.dev' }}
+        run: npm run build
+
+      - name: Upload built site artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: smsg-site-dist
+          path: site/dist
+          retention-days: 7
+
+  deploy:
+    name: Deploy to Cloudflare Pages
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      deployments: write
+    steps:
+      - name: Check Cloudflare secrets
+        id: cf_check
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping Cloudflare Pages deploy because CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID is not configured."
+          fi
+
+      - name: Download built site artifact
+        if: steps.cf_check.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: smsg-site-dist
+          path: site/dist
+
+      - name: Publish to Cloudflare Pages
+        if: steps.cf_check.outputs.enabled == 'true'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy site/dist --project-name=${{ vars.CF_PAGES_PROJECT || 'smsg-rs' }} --branch=main

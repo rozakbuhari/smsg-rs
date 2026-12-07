@@ -1,0 +1,445 @@
+---
+const pipelineSteps = [
+  {
+    num: 1,
+    short: 'Auth & Cache',
+    title: '1. Authenticate & Verify Account State',
+    crate: 'smsg-core · AuthCache',
+    guarantee: '< 1 µs hit · 0 ms revocation lag',
+    body: 'Validates credentials against a lock-free keyed-BLAKE3 AuthCache backed by live user.auth_epoch and GatewaySnapshot checks. Legacy Jasmin MD5 hashes transparently upgrade to Argon2id on first valid login; disabled users are immediately unbound.',
+    href: '/guides/security-hardening/',
+  },
+  {
+    num: 2,
+    short: 'Encode & SSRF',
+    title: '2. Normalize, Encode & Validate Webhook URLs',
+    crate: 'smsg-sms · coding',
+    guarantee: 'Clean-room 3GPP TS 23.038 + SSRF guard',
+    body: 'Encodes payloads into GSM-7 (with National Language Shift tables), Latin-1, UCS-2, or raw hex. Validates dlr-url targets against private, loopback, link-local, CGNAT/Tailscale, and IPv4-mapped IPv6 ranges before admission.',
+    href: '/guides/carrier-interop/',
+  },
+  {
+    num: 3,
+    short: 'Multipart Split',
+    title: '3. Escape- & Surrogate-Safe Segmentation',
+    crate: 'smsg-sms · split',
+    guarantee: 'UDH8 / SAR TLVs / message_payload',
+    body: 'Splits long messages cleanly without breaking GSM-7 0x1B escape pairs or UTF-16 surrogate pairs, bounded by long_content_max_parts with optional 0x0426 more_messages_to_send control per carrier.',
+    href: '/guides/carrier-interop/',
+  },
+  {
+    num: 4,
+    short: 'Credentials',
+    title: '4. Enforce MtCredentials & Value Filters',
+    crate: 'smsg-core · CompiledValueFilters',
+    guarantee: 'Jasmin re.match parity',
+    body: 'Enforces per-user authorizations (long content, dlr-level, priority, validity, hex, source address) and pre-compiled prefix-anchored value filters, applying default source_addr overrides when permitted.',
+    href: '/architecture/overview/',
+  },
+  {
+    num: 5,
+    short: 'GCRA Limit',
+    title: '5. Shared Lock-Free GCRA Rate Limiter',
+    crate: 'smsg-core · governor',
+    guarantee: 'Burst-capable · shared across binds',
+    body: 'Applies lock-free Generic Cell Rate Algorithm (GCRA) throughput limits per user across every concurrent HTTP, REST, gRPC, and SMPP session — replacing single-interval legacy limiters with configurable bursts.',
+    href: '/architecture/overview/',
+  },
+  {
+    num: 6,
+    short: 'Interceptor',
+    title: '6. Optional SSRF-Guarded Webhook Interceptor',
+    crate: 'smsg-engine · mt_interceptors',
+    guarantee: 'Configurable timeout_ms & fail_open',
+    body: 'Executes matching HTTP/JSON interceptors with live user_quotas and parts_count. Interceptors can mutate content/coding (triggering re-split), attach tags, lock PDU params, reject with custom status, or short-circuit with ESME_ROK.',
+    href: '/guides/routing-cookbook/',
+  },
+  {
+    num: 7,
+    short: 'Route Resolve',
+    title: '7. Lock-Free Compiled Route Resolution',
+    crate: 'smsg-router · ArcSwap',
+    guarantee: '45.7 ns across 10,000 rules',
+    body: 'Evaluates mt_routes in descending order against an immutable ArcSwap snapshot combining an E.164 digit radix trie, RoaringBitmap tag/user sets, RegexSet, and live QuotaThreshold bounds. Applies auto_detect_ton_npi and connector defaults.',
+    href: '/architecture/routing-engine/',
+  },
+  {
+    num: 8,
+    short: 'Ledger Escrow',
+    title: '8. Fixed-Point Micro-Unit Billing Reservation',
+    crate: 'smsg-store · AnyLedger',
+    guarantee: 'i64 micros · permanent-failure refunds',
+    body: 'Performs lock-free try_charge_fast with early/late split escrow and submit_sm_count quotas (backed by PostgreSQL credit leases in cluster mode). Automatically refunds upfront charges on permanent carrier rejection or DLQ expiry.',
+    href: '/architecture/dlr-and-billing/',
+  },
+  {
+    num: 9,
+    short: 'Durable WAL',
+    title: '9. Atomic Durable Commit & UUIDv7 Return',
+    crate: 'smsg-store · AnyMessageLog',
+    guarantee: 'fjall SyncData or JetStream SMSG_MT',
+    body: 'Atomically persists all 1..N parts plus DLR registration before returning the UUIDv7 Message ID. Eliminates deliver_sm-before-submit_sm_resp races and automatically aborts the ledger charge if durable persistence fails.',
+    href: '/architecture/dlr-and-billing/',
+  },
+];
+---
+
+<section class="noc-section" id="architecture">
+  <div class="noc-container">
+    <div class="noc-section-header">
+      <span class="noc-kicker">Architecture &amp; Deployment Tracks</span>
+      <h2 class="noc-section-title">Start with one static binary. Scale active-active without rewrites.</h2>
+      <p class="noc-section-lead">
+        Every ingress protocol (Legacy HTTP, REST/v2, gRPC v2, SMPP v3.4/v5.0) flows through one
+        unified 9-step Rust pipeline backed by four polymorphic storage traits.
+      </p>
+    </div>
+
+    <!-- Two Topology Mode Cards -->
+    <div class="arch-modes">
+      <article class="arch-mode noc-card">
+        <div class="arch-mode-head">
+          <span class="noc-pill noc-pill-emerald">mode = "standalone"</span>
+          <span class="noc-mono arch-mode-tag">Zero External Dependencies</span>
+        </div>
+        <h3>Embedded WAL + SQLite</h3>
+        <p>
+          Drop a single static binary on one Linux host or container. Rotating <code>fjall</code> LSM
+          WAL (<code>PersistMode::SyncData</code>), hourly-sharded DLR correlation, and SQLite WAL
+          configuration run in-process with zero brokers to babysit.
+        </p>
+        <div class="arch-flow noc-mono">
+          <span>HTTP / gRPC / SMPP</span>
+          <span class="arch-arrow">→</span>
+          <span class="arch-box">smsg binary</span>
+          <span class="arch-arrow">→</span>
+          <span>fjall WAL + SQLite</span>
+          <span class="arch-arrow">→</span>
+          <span>Upstream SMSCs</span>
+        </div>
+        <ul class="arch-bullets">
+          <li><strong>119.9k msg/s</strong> SMPP steady-state parity (420 MiB RSS, 0 backlog)</li>
+          <li><strong>191.3k RPS</strong> Legacy HTTP <code>/send</code> with fsync ON</li>
+          <li>Embedded <code>/ui</code> Admin Dashboard + built-in <code>smsg sim</code> suite</li>
+        </ul>
+      </article>
+
+      <article class="arch-mode noc-card arch-mode-cluster">
+        <div class="arch-mode-head">
+          <span class="noc-pill noc-pill-amber">mode = "cluster"</span>
+          <span class="noc-mono arch-mode-tag">Active-Active Fenced HA</span>
+        </div>
+        <h3>NATS JetStream + PostgreSQL</h3>
+        <p>
+          Run <em>N</em> stateless <code>smsg</code> nodes behind any L4/L7 load balancer. JetStream
+          KV leases fence upstream SMSC binds with proactive self-fencing and unbind-before-release
+          so strict single-bind carriers never see <code>ESME_RALYBND</code>.
+        </p>
+        <div class="arch-flow noc-mono">
+          <span>N× smsg nodes</span>
+          <span class="arch-arrow">↔</span>
+          <span class="arch-box arch-box-amber">NATS JetStream R3</span>
+          <span class="arch-arrow">+</span>
+          <span>PostgreSQL</span>
+        </div>
+        <ul class="arch-bullets">
+          <li><strong>13 ms</strong> single-bind rolling takeover · <strong>0</strong> <code>ESME_RALYBND</code></li>
+          <li>Dynamic bind rebalancing: <code>8+0 ↔ 4+4</code> automatically on node join/leave</li>
+          <li>Cross-node DLR rendezvous + MO delivery via <code>SMSG_ESME_DELIVER</code></li>
+        </ul>
+      </article>
+    </div>
+
+    <!-- Interactive 9-Step MT Pipeline Explorer -->
+    <div class="pipe-card noc-card" data-pipeline-explorer>
+      <div class="pipe-header">
+        <div>
+          <span class="noc-kicker" style="margin-bottom: 0.25rem;">Interactive Pipeline Explorer</span>
+          <h3 class="pipe-title">The 9-Step MT Submission Pipeline</h3>
+        </div>
+        <span class="noc-mono pipe-hint">Click any stage to inspect guarantees</span>
+      </div>
+
+      <div class="pipe-rail" role="tablist" aria-label="9-Step MT Pipeline">
+        {
+          pipelineSteps.map((step, idx) => (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={idx === 0 ? 'true' : 'false'}
+              class:list={['pipe-node', idx === 0 && 'is-active']}
+              data-pipe-step={step.num}
+            >
+              <span class="pipe-num noc-mono">0{step.num}</span>
+              <span class="pipe-short">{step.short}</span>
+            </button>
+          ))
+        }
+      </div>
+
+      <div class="pipe-details">
+        {
+          pipelineSteps.map((step, idx) => (
+            <div class="pipe-detail" data-pipe-panel={step.num} hidden={idx !== 0}>
+              <div class="pipe-detail-top">
+                <h4 class="pipe-detail-title">{step.title}</h4>
+                <div class="pipe-badges">
+                  <span class="noc-pill">{step.crate}</span>
+                  <span class="noc-pill noc-pill-emerald">{step.guarantee}</span>
+                </div>
+              </div>
+              <p class="pipe-detail-body">{step.body}</p>
+              <a href={step.href} class="pipe-detail-link">
+                Read architecture deep-dive →
+              </a>
+            </div>
+          ))
+        }
+      </div>
+    </div>
+  </div>
+</section>
+
+<style>
+  .arch-modes {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 1.25rem;
+    margin-bottom: 1.5rem;
+  }
+
+  .arch-mode {
+    padding: 1.55rem 1.65rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+  }
+
+  .arch-mode-cluster {
+    border-color: var(--noc-amber-border);
+  }
+
+  .arch-mode-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+
+  .arch-mode-tag {
+    font-size: 0.76rem;
+    color: var(--noc-text-dim);
+  }
+
+  .arch-mode h3 {
+    margin: 0;
+    font-size: 1.25rem;
+    font-weight: 700;
+    color: var(--noc-text);
+  }
+
+  .arch-mode p {
+    margin: 0;
+    font-size: 0.92rem;
+    color: var(--noc-text-muted);
+  }
+
+  .arch-flow {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+    padding: 0.7rem 0.85rem;
+    border-radius: 0.55rem;
+    background: var(--noc-bg);
+    border: 1px solid var(--noc-border);
+    font-size: 0.78rem;
+    color: var(--noc-text-muted);
+  }
+
+  .arch-box {
+    padding: 0.18rem 0.5rem;
+    border-radius: 0.35rem;
+    background: var(--noc-emerald-soft);
+    border: 1px solid var(--noc-emerald-border);
+    color: var(--noc-emerald);
+    font-weight: 700;
+  }
+
+  .arch-box-amber {
+    background: var(--noc-amber-soft);
+    border-color: var(--noc-amber-border);
+    color: var(--noc-amber);
+  }
+
+  .arch-arrow {
+    color: var(--noc-text-dim);
+  }
+
+  .arch-bullets {
+    margin: 0;
+    padding-left: 1.15rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    font-size: 0.88rem;
+    color: var(--noc-text-muted);
+  }
+
+  .arch-bullets strong {
+    color: var(--noc-text);
+  }
+
+  .pipe-card {
+    padding: 1.6rem 1.75rem;
+  }
+
+  .pipe-header {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 1rem;
+    margin-bottom: 1.25rem;
+    flex-wrap: wrap;
+  }
+
+  .pipe-title {
+    margin: 0;
+    font-size: 1.22rem;
+    font-weight: 700;
+    color: var(--noc-text);
+  }
+
+  .pipe-hint {
+    font-size: 0.76rem;
+    color: var(--noc-text-dim);
+  }
+
+  .pipe-rail {
+    display: grid;
+    grid-template-columns: repeat(9, minmax(0, 1fr));
+    gap: 0.45rem;
+    margin-bottom: 1.25rem;
+  }
+
+  .pipe-node {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.25rem;
+    padding: 0.65rem 0.6rem;
+    border-radius: 0.55rem;
+    background: var(--noc-bg);
+    border: 1px solid var(--noc-border);
+    color: var(--noc-text-muted);
+    cursor: pointer;
+    text-align: left;
+    transition: border-color 0.15s ease, background-color 0.15s ease, transform 0.12s ease;
+  }
+
+  .pipe-node:hover {
+    border-color: var(--noc-border-strong);
+    color: var(--noc-text);
+    transform: translateY(-1px);
+  }
+
+  .pipe-node.is-active {
+    background: var(--noc-amber-soft);
+    border-color: var(--noc-amber);
+    color: var(--noc-text);
+  }
+
+  .pipe-num {
+    font-size: 0.72rem;
+    font-weight: 700;
+    color: var(--noc-amber);
+  }
+
+  .pipe-short {
+    font-size: 0.76rem;
+    font-weight: 600;
+    line-height: 1.25;
+  }
+
+  .pipe-details {
+    padding: 1.15rem 1.25rem;
+    border-radius: 0.65rem;
+    background: var(--noc-bg-elevated);
+    border: 1px solid var(--noc-border);
+  }
+
+  .pipe-detail[hidden] {
+    display: none;
+  }
+
+  .pipe-detail-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    margin-bottom: 0.6rem;
+    flex-wrap: wrap;
+  }
+
+  .pipe-detail-title {
+    margin: 0;
+    font-size: 1.04rem;
+    font-weight: 700;
+    color: var(--noc-text);
+  }
+
+  .pipe-badges {
+    display: flex;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+  }
+
+  .pipe-detail-body {
+    margin: 0 0 0.75rem;
+    font-size: 0.92rem;
+    color: var(--noc-text-muted);
+  }
+
+  .pipe-detail-link {
+    font-size: 0.86rem;
+    font-weight: 600;
+    color: var(--noc-amber);
+    text-decoration: none;
+  }
+
+  .pipe-detail-link:hover {
+    text-decoration: underline;
+  }
+
+  @media (max-width: 960px) {
+    .arch-modes {
+      grid-template-columns: 1fr;
+    }
+
+    .pipe-rail {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+</style>
+
+<script>
+  const container = document.querySelector('[data-pipeline-explorer]');
+  if (container) {
+    const btns = Array.from(container.querySelectorAll<HTMLButtonElement>('[data-pipe-step]'));
+    const panels = Array.from(container.querySelectorAll<HTMLElement>('[data-pipe-panel]'));
+    btns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const step = btn.dataset.pipeStep;
+        btns.forEach((b) => {
+          const active = b.dataset.pipeStep === step;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-selected', String(active));
+        });
+        panels.forEach((p) => {
+          p.hidden = p.dataset.pipePanel !== step;
+        });
+      });
+    });
+  }
+</script>

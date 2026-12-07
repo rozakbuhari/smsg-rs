@@ -1,0 +1,523 @@
+---
+import Default from '@astrojs/starlight/components/Footer.astro';
+---
+
+<Default {...Astro.props}><slot /></Default>
+
+<div class="smsg-docs-notice">
+  <strong>smsg-rs v0.5.3</strong> · Dual-licensed under
+  <a href="https://github.com/rozakbuhari/smsg-rs/blob/main/LICENSE-MIT">MIT</a> or
+  <a href="https://github.com/rozakbuhari/smsg-rs/blob/main/LICENSE-APACHE">Apache-2.0</a>.
+  Independent clean-room Rust implementation inspired by Jasmin SMS Gateway (Apache-2.0); not
+  affiliated with, sponsored by, or endorsed by Jookies LTD. See
+  <a href="https://github.com/rozakbuhari/smsg-rs/blob/main/NOTICE">NOTICE</a>.
+</div>
+
+<script>
+  const EXPAND_ICON = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`;
+  const MIN_INLINE_SCALE = 0.85;
+  const MIN_ZOOM = 0.5;
+  const MAX_ZOOM = 3.0;
+  const ZOOM_STEP = 0.25;
+
+  let activeLightboxWrap: HTMLElement | null = null;
+  let activeZoom = 1;
+  let activeNatural = { w: 800, h: 400 };
+  let lastTriggerEl: HTMLElement | null = null;
+
+  function getDiagramTitle(wrap: Element): string {
+    let el: Element | null = wrap.previousElementSibling;
+    while (el) {
+      const heading = /^H[1-4]$/.test(el.tagName)
+        ? el
+        : el.matches?.('.sl-heading-wrapper')
+          ? el.querySelector('h1, h2, h3, h4')
+          : null;
+      if (heading?.textContent) {
+        return heading.textContent.trim();
+      }
+      el = el.previousElementSibling;
+    }
+    return 'Architecture Diagram';
+  }
+
+  function parseSvgDimensions(svg: SVGSVGElement): { w: number; h: number } {
+    const vb = svg.getAttribute('viewBox');
+    if (vb) {
+      const parts = vb
+        .trim()
+        .split(/[\s,]+/)
+        .map(Number);
+      if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) {
+        return { w: parts[2], h: parts[3] };
+      }
+    }
+    const w = parseFloat(svg.getAttribute('width') || '') || 800;
+    const h = parseFloat(svg.getAttribute('height') || '') || 400;
+    return { w, h };
+  }
+
+  function applyInlineSizing(wrap: HTMLElement) {
+    const viewport = wrap.querySelector<HTMLElement>('.smsg-mermaid-viewport');
+    const svg = wrap.querySelector<SVGSVGElement>('.smsg-mermaid-stage > svg');
+    const scrollHint = wrap.querySelector<HTMLElement>('.smsg-mermaid-scroll-hint');
+    if (!viewport || !svg) return;
+
+    const natW = Number(svg.dataset.natW || 0);
+    const natH = Number(svg.dataset.natH || 0);
+    if (!natW || !natH) return;
+
+    const style = getComputedStyle(viewport);
+    const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+    const availW = Math.max(240, viewport.clientWidth - padX);
+
+    let targetW = natW;
+    let targetH = natH;
+
+    if (natW > availW) {
+      const fitScale = availW / natW;
+      if (fitScale >= MIN_INLINE_SCALE) {
+        targetW = Math.floor(availW);
+        targetH = Math.round(natH * fitScale);
+      } else {
+        // Keep full natural 1:1 scale so labels stay readable, and scroll horizontally
+        targetW = Math.round(natW);
+        targetH = Math.round(natH);
+      }
+    }
+
+    svg.setAttribute('width', String(targetW));
+    svg.setAttribute('height', String(targetH));
+    svg.style.width = `${targetW}px`;
+    svg.style.height = `${targetH}px`;
+    svg.style.maxWidth = 'none';
+
+    const needsScroll = targetW > availW + 6;
+    viewport.classList.toggle('is-scrollable', needsScroll);
+    if (scrollHint) {
+      scrollHint.hidden = !needsScroll;
+    }
+  }
+
+  function ensureLightbox(): HTMLElement {
+    let modal = document.getElementById('smsg-mermaid-lightbox');
+    if (modal) return modal;
+
+    modal = document.createElement('div');
+    modal.id = 'smsg-mermaid-lightbox';
+    modal.className = 'smsg-mlb-backdrop';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-labelledby', 'smsg-mlb-title');
+    modal.hidden = true;
+    modal.innerHTML = `
+      <div class="smsg-mlb-dialog">
+        <div class="smsg-mlb-header">
+          <div class="smsg-mlb-title" id="smsg-mlb-title">Diagram</div>
+          <div class="smsg-mlb-controls">
+            <button type="button" class="smsg-mlb-btn" data-action="zoom-out" aria-label="Zoom out" title="Zoom out (-)">−</button>
+            <span class="smsg-mlb-zoom" id="smsg-mlb-zoom">100%</span>
+            <button type="button" class="smsg-mlb-btn" data-action="zoom-in" aria-label="Zoom in" title="Zoom in (+)">+</button>
+            <button type="button" class="smsg-mlb-btn smsg-mlb-btn-text" data-action="fit" title="Fit to window">Fit</button>
+            <button type="button" class="smsg-mlb-btn smsg-mlb-btn-text" data-action="reset" title="Actual size (0)">1:1</button>
+            <button type="button" class="smsg-mlb-btn smsg-mlb-close" data-action="close" aria-label="Close diagram" title="Close (Esc)">✕</button>
+          </div>
+        </div>
+        <div class="smsg-mlb-canvas" id="smsg-mlb-canvas">
+          <div class="smsg-mlb-stage" id="smsg-mlb-stage"></div>
+        </div>
+        <div class="smsg-mlb-footer">
+          <span>Drag to pan · Ctrl/⌘ + scroll or + / − to zoom · Esc to close</span>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(modal);
+
+    const canvas = modal.querySelector<HTMLElement>('#smsg-mlb-canvas')!;
+
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) {
+        closeLightbox();
+        return;
+      }
+      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-action]');
+      if (!btn) return;
+      const action = btn.dataset.action;
+      if (action === 'close') closeLightbox();
+      else if (action === 'zoom-in') setLightboxZoom(activeZoom + ZOOM_STEP);
+      else if (action === 'zoom-out') setLightboxZoom(activeZoom - ZOOM_STEP);
+      else if (action === 'reset') setLightboxZoom(1);
+      else if (action === 'fit') setLightboxZoom(computeFitZoom(canvas));
+    });
+
+    // Drag to pan inside modal canvas
+    let dragging = false;
+    let startX = 0;
+    let startY = 0;
+    let startScrollLeft = 0;
+    let startScrollTop = 0;
+
+    canvas.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      dragging = true;
+      startX = e.clientX;
+      startY = e.clientY;
+      startScrollLeft = canvas.scrollLeft;
+      startScrollTop = canvas.scrollTop;
+      canvas.classList.add('is-dragging');
+      canvas.setPointerCapture(e.pointerId);
+    });
+
+    canvas.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      canvas.scrollLeft = startScrollLeft - (e.clientX - startX);
+      canvas.scrollTop = startScrollTop - (e.clientY - startY);
+    });
+
+    const endDrag = (e: PointerEvent) => {
+      if (!dragging) return;
+      dragging = false;
+      canvas.classList.remove('is-dragging');
+      try {
+        canvas.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+    };
+    canvas.addEventListener('pointerup', endDrag);
+    canvas.addEventListener('pointercancel', endDrag);
+
+    // Ctrl/Cmd + wheel zoom
+    canvas.addEventListener(
+      'wheel',
+      (e) => {
+        if (!e.ctrlKey && !e.metaKey) return;
+        e.preventDefault();
+        const delta = e.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP;
+        setLightboxZoom(activeZoom + delta);
+      },
+      { passive: false }
+    );
+
+    // Keyboard shortcuts when lightbox is open
+    document.addEventListener('keydown', (e) => {
+      const m = document.getElementById('smsg-mermaid-lightbox');
+      if (!m || m.hidden) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeLightbox();
+      } else if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        setLightboxZoom(activeZoom + ZOOM_STEP);
+      } else if (e.key === '-') {
+        e.preventDefault();
+        setLightboxZoom(activeZoom - ZOOM_STEP);
+      } else if (e.key === '0') {
+        e.preventDefault();
+        setLightboxZoom(1);
+      }
+    });
+
+    return modal;
+  }
+
+  function computeFitZoom(canvas: HTMLElement): number {
+    const pad = 48;
+    const availW = Math.max(200, canvas.clientWidth - pad);
+    const availH = Math.max(200, canvas.clientHeight - pad);
+    const fitW = availW / activeNatural.w;
+    const fitH = availH / activeNatural.h;
+    const fit = Math.min(fitW, fitH, 1.5);
+    return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(fit * 20) / 20));
+  }
+
+  function setLightboxZoom(nextZoom: number) {
+    const clamped = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(nextZoom * 100) / 100));
+    activeZoom = clamped;
+    const stage = document.getElementById('smsg-mlb-stage');
+    const zoomLabel = document.getElementById('smsg-mlb-zoom');
+    const svg = stage?.querySelector<SVGSVGElement>('svg');
+    if (svg) {
+      const w = Math.round(activeNatural.w * clamped);
+      const h = Math.round(activeNatural.h * clamped);
+      svg.setAttribute('width', String(w));
+      svg.setAttribute('height', String(h));
+      svg.style.width = `${w}px`;
+      svg.style.height = `${h}px`;
+      svg.style.maxWidth = 'none';
+    }
+    if (zoomLabel) {
+      zoomLabel.textContent = `${Math.round(clamped * 100)}%`;
+    }
+  }
+
+  function syncLightboxSvg(wrap: HTMLElement, resetZoom: boolean) {
+    const modal = ensureLightbox();
+    const srcSvg = wrap.querySelector<SVGSVGElement>('.smsg-mermaid-stage > svg');
+    const stage = modal.querySelector<HTMLElement>('#smsg-mlb-stage')!;
+    const canvas = modal.querySelector<HTMLElement>('#smsg-mlb-canvas')!;
+    const titleEl = modal.querySelector<HTMLElement>('#smsg-mlb-title')!;
+    if (!srcSvg) return;
+
+    const cloned = srcSvg.cloneNode(true) as SVGSVGElement;
+    activeNatural = {
+      w: Number(srcSvg.dataset.natW) || parseSvgDimensions(srcSvg).w,
+      h: Number(srcSvg.dataset.natH) || parseSvgDimensions(srcSvg).h,
+    };
+
+    stage.innerHTML = '';
+    stage.appendChild(cloned);
+    titleEl.textContent = getDiagramTitle(wrap);
+
+    if (resetZoom) {
+      // Open fitted cleanly to the lightbox viewport, scaled up slightly for smaller diagrams
+      const fit = computeFitZoom(canvas);
+      const initial = Math.max(0.75, Math.min(fit, 1.35));
+      setLightboxZoom(initial);
+      canvas.scrollLeft = 0;
+      canvas.scrollTop = 0;
+    } else {
+      setLightboxZoom(activeZoom);
+    }
+  }
+
+  function openLightbox(wrap: HTMLElement, trigger?: HTMLElement | null) {
+    const modal = ensureLightbox();
+    activeLightboxWrap = wrap;
+    lastTriggerEl = trigger || null;
+    modal.hidden = false;
+    document.body.classList.add('smsg-mlb-open');
+    syncLightboxSvg(wrap, true);
+    modal.querySelector<HTMLButtonElement>('[data-action="close"]')?.focus();
+  }
+
+  function closeLightbox() {
+    const modal = document.getElementById('smsg-mermaid-lightbox');
+    if (!modal || modal.hidden) return;
+    modal.hidden = true;
+    document.body.classList.remove('smsg-mlb-open');
+    activeLightboxWrap = null;
+    lastTriggerEl?.focus();
+    lastTriggerEl = null;
+  }
+
+  function getMermaidConfig(isLight: boolean) {
+    const fontFamily = "'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif";
+    return {
+      startOnLoad: false,
+      securityLevel: 'strict' as const,
+      theme: 'base' as const,
+      fontFamily,
+      flowchart: {
+        useMaxWidth: false,
+        htmlLabels: true,
+        padding: 14,
+        nodeSpacing: 32,
+        rankSpacing: 44,
+        curve: 'basis' as const,
+      },
+      sequence: {
+        useMaxWidth: false,
+        actorMargin: 24,
+        width: 132,
+        height: 52,
+        boxMargin: 10,
+        messageMargin: 36,
+        noteMargin: 10,
+        mirrorActors: true,
+        actorFontFamily: fontFamily,
+        messageFontFamily: fontFamily,
+        noteFontFamily: fontFamily,
+        actorFontSize: 13,
+        messageFontSize: 13,
+        noteFontSize: 13,
+      },
+      state: {
+        useMaxWidth: false,
+      },
+      themeVariables: isLight
+        ? {
+            darkMode: false,
+            background: '#FFFFFF',
+            fontFamily,
+            fontSize: '14px',
+            primaryColor: '#FFF7ED',
+            primaryBorderColor: '#EA580C',
+            primaryTextColor: '#0F172A',
+            secondaryColor: '#ECFDF5',
+            secondaryBorderColor: '#059669',
+            secondaryTextColor: '#0F172A',
+            tertiaryColor: '#F8FAFC',
+            tertiaryBorderColor: '#CBD5E1',
+            tertiaryTextColor: '#1E293B',
+            lineColor: '#475569',
+            textColor: '#0F172A',
+            mainBkg: '#FFF7ED',
+            nodeBorder: '#EA580C',
+            clusterBkg: '#F8FAFC',
+            clusterBorder: '#CBD5E1',
+            titleColor: '#0F172A',
+            edgeLabelBackground: '#FFFFFF',
+            actorBkg: '#FFF7ED',
+            actorBorder: '#EA580C',
+            actorTextColor: '#0F172A',
+            actorLineColor: '#94A3B8',
+            signalColor: '#334155',
+            signalTextColor: '#0F172A',
+            labelBoxBkgColor: '#F8FAFC',
+            labelBoxBorderColor: '#CBD5E1',
+            labelTextColor: '#0F172A',
+            loopTextColor: '#1E293B',
+            noteBkgColor: '#FFEDD5',
+            noteBorderColor: '#EA580C',
+            noteTextColor: '#7C2D12',
+            activationBkgColor: '#F1F5F9',
+            activationBorderColor: '#EA580C',
+            labelColor: '#0F172A',
+            transitionColor: '#475569',
+            transitionLabelColor: '#1E293B',
+            stateLabelColor: '#0F172A',
+            stateBkg: '#FFF7ED',
+          }
+        : {
+            darkMode: true,
+            background: '#11161F',
+            fontFamily,
+            fontSize: '14px',
+            primaryColor: '#161D29',
+            primaryBorderColor: '#F97316',
+            primaryTextColor: '#F8FAFC',
+            secondaryColor: '#0F2520',
+            secondaryBorderColor: '#10B981',
+            secondaryTextColor: '#F8FAFC',
+            tertiaryColor: '#0E131B',
+            tertiaryBorderColor: '#334155',
+            tertiaryTextColor: '#E2E8F0',
+            lineColor: '#94A3B8',
+            textColor: '#F8FAFC',
+            mainBkg: '#161D29',
+            nodeBorder: '#F97316',
+            clusterBkg: '#0C111A',
+            clusterBorder: '#2D3B50',
+            titleColor: '#F8FAFC',
+            edgeLabelBackground: '#11161F',
+            actorBkg: '#161D29',
+            actorBorder: '#F97316',
+            actorTextColor: '#F8FAFC',
+            actorLineColor: '#475569',
+            signalColor: '#CBD5E1',
+            signalTextColor: '#F8FAFC',
+            labelBoxBkgColor: '#161D29',
+            labelBoxBorderColor: '#334155',
+            labelTextColor: '#F8FAFC',
+            loopTextColor: '#E2E8F0',
+            noteBkgColor: '#291709',
+            noteBorderColor: '#F97316',
+            noteTextColor: '#FED7AA',
+            activationBkgColor: '#1E293B',
+            activationBorderColor: '#F97316',
+            labelColor: '#F8FAFC',
+            transitionColor: '#94A3B8',
+            transitionLabelColor: '#E2E8F0',
+            stateLabelColor: '#F8FAFC',
+            stateBkg: '#161D29',
+          },
+    };
+  }
+
+  let renderSeq = 0;
+
+  const renderMermaidBlocks = async () => {
+    const wraps = Array.from(document.querySelectorAll<HTMLElement>('.smsg-mermaid-wrap'));
+    if (wraps.length === 0) return;
+
+    const mySeq = ++renderSeq;
+    const { default: mermaid } = await import('mermaid');
+    if (mySeq !== renderSeq) return;
+
+    const isLight = document.documentElement.dataset.theme === 'light';
+    mermaid.initialize(getMermaidConfig(isLight));
+
+    for (let i = 0; i < wraps.length; i += 1) {
+      const wrap = wraps[i];
+      const source = wrap.getAttribute('data-mermaid-source');
+      if (!source) continue;
+      try {
+        const { svg } = await mermaid.render(`smsg-mermaid-${i}-${mySeq}-${Date.now()}`, source);
+        if (mySeq !== renderSeq) return;
+
+        wrap.innerHTML = `
+          <div class="smsg-mermaid-toolbar">
+            <span class="smsg-mermaid-meta">
+              <span class="smsg-mermaid-badge">Diagram</span>
+              <span class="smsg-mermaid-scroll-hint" hidden>Scroll ↔</span>
+            </span>
+            <button type="button" class="smsg-mermaid-expand-btn" aria-label="Expand diagram" title="Expand & zoom diagram">
+              ${EXPAND_ICON}
+              <span>Expand</span>
+            </button>
+          </div>
+          <div class="smsg-mermaid-viewport" role="button" tabindex="0" aria-label="Click to expand diagram" title="Click to expand & zoom">
+            <div class="smsg-mermaid-stage">${svg}</div>
+          </div>
+        `;
+
+        const svgEl = wrap.querySelector<SVGSVGElement>('.smsg-mermaid-stage > svg');
+        if (svgEl) {
+          const { w, h } = parseSvgDimensions(svgEl);
+          svgEl.dataset.natW = String(Math.ceil(w));
+          svgEl.dataset.natH = String(Math.ceil(h));
+          applyInlineSizing(wrap);
+        }
+
+        const expandBtn = wrap.querySelector<HTMLButtonElement>('.smsg-mermaid-expand-btn');
+        const viewport = wrap.querySelector<HTMLElement>('.smsg-mermaid-viewport');
+
+        expandBtn?.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openLightbox(wrap, expandBtn);
+        });
+
+        viewport?.addEventListener('click', () => {
+          openLightbox(wrap, viewport);
+        });
+
+        viewport?.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openLightbox(wrap, viewport);
+          }
+        });
+
+        if (activeLightboxWrap === wrap) {
+          syncLightboxSvg(wrap, false);
+        }
+      } catch {
+        // Keep raw <pre class="mermaid"> fallback visible if syntax fails
+      }
+    }
+  };
+
+  renderMermaidBlocks();
+
+  let resizeTimer: number | undefined;
+  window.addEventListener('resize', () => {
+    window.clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(() => {
+      document.querySelectorAll<HTMLElement>('.smsg-mermaid-wrap').forEach(applyInlineSizing);
+    }, 100);
+  });
+
+  const observer = new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      if (m.attributeName === 'data-theme') {
+        renderMermaidBlocks();
+        break;
+      }
+    }
+  });
+  observer.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['data-theme'],
+  });
+</script>

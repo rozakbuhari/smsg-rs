@@ -135,7 +135,7 @@ If a node loses connectivity to NATS for `self_fence_secs`, it immediately unbin
    - `ConnectorLeaseController::release_all_leases()` **unbinds** each owned SMSC slot first (awaiting `unbind_resp`), then CAS-deletes its `SMSG_LEASES` key.
    - A standby peer immediately detects the delete watch event and acquires the slot in **~13–120 ms** (verified `ESME_RALYBND = 0` on strict `binds = 1` carriers).
    - Releases unused PostgreSQL credit leases cleanly back to `user_quotas`.
-4. Wait for the replaced node to pass `GET :1401/readyz` (PG + NATS readiness) and `GET :1401/ping` (`200 Jasmin/PONG`), then verify slot rebalancing before rolling the next node.
+4. Wait for the replaced node to pass `GET :1401/readyz` (PG + NATS readiness) and `GET :1401/ping` (`200 smsg-rs/PONG`), then verify slot rebalancing before rolling the next node.
 
 ---
 
