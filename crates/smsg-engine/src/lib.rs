@@ -537,10 +537,11 @@ impl GatewayEngine {
             }
         });
 
-        // Spawn lightweight MO reassembly TTL & optional CDR retention housekeeping.
+        // Spawn lightweight MO reassembly TTL, CDR retention, & settled_bills pruning housekeeping.
         let bg_cancel = engine.cancel.clone();
         let bg_reassembler = engine.mo_reassembler.clone();
         let bg_cdr = engine.cdr.clone();
+        let bg_ledger_prune = stores.ledger.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -551,6 +552,11 @@ impl GatewayEngine {
                     _ = interval.tick() => {
                         ticks = ticks.wrapping_add(1);
                         let _ = bg_reassembler.evict_expired();
+                        if (ticks == 1 || ticks.is_multiple_of(120))
+                            && let Err(err) = bg_ledger_prune.prune_settled_bills().await
+                        {
+                            warn!(error = %err, "cluster settled_bills retention prune failed");
+                        }
                         if ticks.is_multiple_of(120)
                             && bg_cdr.retention_days() > 0
                             && let Some(store) = bg_cdr.store()

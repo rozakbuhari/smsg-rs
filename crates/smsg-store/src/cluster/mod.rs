@@ -133,13 +133,20 @@ pub async fn build_nats_connect_options(
                 creds_path.display()
             )));
         }
-        return Err(StoreError::Cluster(
-            "NATS .creds NKey/JWT auth requires enabling the `nkeys` feature on `async-nats` in workspace Cargo.toml (use `token` or `username`/`password`, or enable `async-nats` feature `nkeys`)"
-                .into(),
-        ));
-    }
-
-    if let Some(ref token) = nats_cfg.token {
+        // `async_nats`'s decorated `.creds` parser requires a trailing newline after the closing
+        // marker; normalize here so files saved without a final '\n' still load cleanly.
+        let normalized = if contents.ends_with('\n') {
+            contents
+        } else {
+            format!("{contents}\n")
+        };
+        opts = opts.credentials(&normalized).map_err(|e| {
+            StoreError::Cluster(format!(
+                "invalid NATS credentials file '{}': {e}",
+                creds_path.display()
+            ))
+        })?;
+    } else if let Some(ref token) = nats_cfg.token {
         if token.is_empty() {
             return Err(StoreError::Cluster(
                 "NATS auth token must not be empty".into(),

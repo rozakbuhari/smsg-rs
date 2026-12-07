@@ -935,37 +935,42 @@ async fn finish_legacy_send(state: &LegacyState, req: MtSubmitRequest) -> Respon
     }
 }
 
-/// `GET /metrics` — Renders all 40 Jasmin Prometheus counters (`httpapi_*`, `smppc_*`, `smppsapi_*`)
-/// plus `smsg_*` operational gauges/counters.
+/// `GET /metrics` — Renders all 40 Jasmin Prometheus metrics (`httpapi_*`, `smppc_*`, `smppsapi_*`)
+/// plus `smsg_*` operational gauges/counters in Prometheus text exposition format 0.0.4.
 async fn handle_metrics(State(state): State<LegacyState>) -> Response {
     let engine = &state.engine;
-    let mut out = String::with_capacity(8192);
+    let mut out = String::with_capacity(12288);
 
     // ── 10 Jasmin httpapi_* counters ─────────────────────────────────────────
     let hs = &engine.http_stats;
     write_counter(
         &mut out,
         "httpapi_request_count",
+        "Total HTTP API requests received.",
         hs.request_count.load(Ordering::Relaxed),
     );
     write_counter(
         &mut out,
         "httpapi_throughput_error_count",
+        "Total HTTP API requests rejected due to user throughput limits.",
         hs.throughput_error_count.load(Ordering::Relaxed),
     );
     write_counter(
         &mut out,
         "httpapi_auth_error_count",
+        "Total HTTP API authentication failures.",
         hs.auth_error_count.load(Ordering::Relaxed),
     );
     write_counter(
         &mut out,
         "httpapi_server_error_count",
+        "Total HTTP API internal server errors.",
         hs.server_error_count.load(Ordering::Relaxed),
     );
     write_counter(
         &mut out,
         "httpapi_charging_error_count",
+        "Total HTTP API submissions rejected due to insufficient balance or SMS quota.",
         state
             .extra_stats
             .charging_error_count
@@ -974,6 +979,7 @@ async fn handle_metrics(State(state): State<LegacyState>) -> Response {
     write_counter(
         &mut out,
         "httpapi_interceptor_error_count",
+        "Total HTTP API submissions rejected or failed by MT webhook interceptors.",
         state
             .extra_stats
             .interceptor_error_count
@@ -982,115 +988,207 @@ async fn handle_metrics(State(state): State<LegacyState>) -> Response {
     write_counter(
         &mut out,
         "httpapi_route_error_count",
+        "Total HTTP API submissions that failed MT route resolution.",
         hs.route_error_count.load(Ordering::Relaxed),
     );
     write_counter(
         &mut out,
         "httpapi_send_count",
+        "Total HTTP API send requests processed.",
         hs.send_count.load(Ordering::Relaxed),
     );
     write_counter(
         &mut out,
         "httpapi_rate_count",
+        "Total HTTP API rate check requests processed.",
         hs.rate_count.load(Ordering::Relaxed),
     );
     write_counter(
         &mut out,
         "httpapi_balance_count",
+        "Total HTTP API balance check requests processed.",
         hs.balance_count.load(Ordering::Relaxed),
     );
 
-    // ── 14 Jasmin smppsapi_* counters ────────────────────────────────────────
+    // ── 14 Jasmin smppsapi_* metrics ─────────────────────────────────────────
     let ss = &engine.smpp_stats;
-    write_counter(&mut out, "smppsapi_created_at", ss.created_at_unix);
-    write_counter(
+    write_gauge(
+        &mut out,
+        "smppsapi_created_at",
+        "Unix timestamp in seconds when the SMPP server stats collector started.",
+        ss.created_at_unix,
+    );
+    write_gauge(
         &mut out,
         "smppsapi_last_received_pdu_at",
+        "Unix timestamp in seconds of the most recent PDU received by the SMPP server.",
         ss.last_received_pdu_at_unix.load(Ordering::Relaxed),
     );
-    write_counter(
+    write_gauge(
         &mut out,
         "smppsapi_last_sent_pdu_at",
+        "Unix timestamp in seconds of the most recent PDU sent by the SMPP server.",
         ss.last_sent_pdu_at_unix.load(Ordering::Relaxed),
     );
-    write_counter(
+    write_gauge(
         &mut out,
         "smppsapi_last_received_elink_at",
+        "Unix timestamp in seconds of the most recent enquire_link received by the SMPP server.",
         ss.last_received_elink_at_unix.load(Ordering::Relaxed),
     );
-    write_counter(
+    write_gauge(
         &mut out,
         "smppsapi_last_sent_elink_at",
+        "Unix timestamp in seconds of the most recent enquire_link sent by the SMPP server.",
         ss.last_sent_elink_at_unix.load(Ordering::Relaxed),
     );
-    write_counter(
+    write_gauge(
         &mut out,
         "smppsapi_connected_count",
+        "Current number of active TCP/TLS connections to the SMPP server.",
         ss.connected_count.load(Ordering::Relaxed),
     );
     write_counter(
         &mut out,
         "smppsapi_bind_count",
+        "Total successful ESME bind handshakes accepted by the SMPP server.",
         ss.bind_count.load(Ordering::Relaxed),
     );
     write_counter(
         &mut out,
         "smppsapi_unbind_count",
+        "Total ESME unbind events recorded by the SMPP server.",
         ss.unbind_count.load(Ordering::Relaxed),
     );
-    write_counter(
+    write_gauge(
         &mut out,
         "smppsapi_bound_connections_count",
+        "Current number of bound ESME sessions on the SMPP server.",
         ss.bound_connections_count.load(Ordering::Relaxed),
     );
     write_counter(
         &mut out,
         "smppsapi_submit_sm_request_count",
+        "Total submit_sm PDUs received by the SMPP server.",
         ss.submit_sm_request_count.load(Ordering::Relaxed),
     );
     write_counter(
         &mut out,
         "smppsapi_submit_sm_count",
+        "Total submit_sm PDUs accepted with ESME_ROK by the SMPP server.",
         ss.submit_sm_count.load(Ordering::Relaxed),
     );
     write_counter(
         &mut out,
         "smppsapi_deliver_sm_count",
+        "Total deliver_sm PDUs delivered to ESMEs by the SMPP server.",
         ss.deliver_sm_count.load(Ordering::Relaxed),
     );
     write_counter(
         &mut out,
         "smppsapi_data_sm_count",
+        "Total data_sm PDUs accepted with ESME_ROK by the SMPP server.",
         ss.data_sm_count.load(Ordering::Relaxed),
     );
     write_counter(
         &mut out,
         "smppsapi_elink_count",
+        "Total enquire_link PDUs exchanged on the SMPP server.",
         ss.elink_count.load(Ordering::Relaxed),
     );
 
-    // ── 16 Jasmin smppc_* counters (per cid) ─────────────────────────────────
+    // ── 16 Jasmin smppc_* metrics (per cid) ──────────────────────────────────
     let snapshot = engine.snapshots.load_full();
     let mut cids: Vec<_> = snapshot.smpp_connectors.keys().cloned().collect();
     cids.sort();
 
-    let smppc_names = [
-        "smppc_created_at",
-        "smppc_last_received_pdu_at",
-        "smppc_last_sent_pdu_at",
-        "smppc_last_received_elink_at",
-        "smppc_last_sent_elink_at",
-        "smppc_last_seqNum",
-        "smppc_connected_count",
-        "smppc_bound_count",
-        "smppc_disconnected_count",
-        "smppc_submit_sm_request_count",
-        "smppc_submit_sm_count",
-        "smppc_deliver_sm_count",
-        "smppc_data_sm_count",
-        "smppc_elink_count",
-        "smppc_throttled_error_count",
-        "smppc_interceptor_error_count",
+    struct MetricDesc {
+        name: &'static str,
+        kind: &'static str,
+        help: &'static str,
+    }
+
+    const SMPPC_METRICS: [MetricDesc; 16] = [
+        MetricDesc {
+            name: "smppc_created_at",
+            kind: "gauge",
+            help: "Unix timestamp in seconds when the upstream SMPP connector stats were created.",
+        },
+        MetricDesc {
+            name: "smppc_last_received_pdu_at",
+            kind: "gauge",
+            help: "Unix timestamp in seconds of the most recent PDU received from the upstream SMSC.",
+        },
+        MetricDesc {
+            name: "smppc_last_sent_pdu_at",
+            kind: "gauge",
+            help: "Unix timestamp in seconds of the most recent PDU sent to the upstream SMSC.",
+        },
+        MetricDesc {
+            name: "smppc_last_received_elink_at",
+            kind: "gauge",
+            help: "Unix timestamp in seconds of the most recent enquire_link received from the upstream SMSC.",
+        },
+        MetricDesc {
+            name: "smppc_last_sent_elink_at",
+            kind: "gauge",
+            help: "Unix timestamp in seconds of the most recent enquire_link sent to the upstream SMSC.",
+        },
+        MetricDesc {
+            name: "smppc_last_seqNum",
+            kind: "counter",
+            help: "Cumulative outbound SMPP PDU sequence count across binds for the upstream connector.",
+        },
+        MetricDesc {
+            name: "smppc_connected_count",
+            kind: "counter",
+            help: "Total transport connections established by the upstream SMPP connector.",
+        },
+        MetricDesc {
+            name: "smppc_bound_count",
+            kind: "counter",
+            help: "Total successful SMPP bind handshakes completed by the upstream connector.",
+        },
+        MetricDesc {
+            name: "smppc_disconnected_count",
+            kind: "counter",
+            help: "Total transport disconnections experienced by the upstream SMPP connector.",
+        },
+        MetricDesc {
+            name: "smppc_submit_sm_request_count",
+            kind: "counter",
+            help: "Total submit_sm PDUs sent by the upstream SMPP connector.",
+        },
+        MetricDesc {
+            name: "smppc_submit_sm_count",
+            kind: "counter",
+            help: "Total submit_sm PDUs acknowledged with ESME_ROK by the upstream SMSC.",
+        },
+        MetricDesc {
+            name: "smppc_deliver_sm_count",
+            kind: "counter",
+            help: "Total deliver_sm PDUs received from the upstream SMSC.",
+        },
+        MetricDesc {
+            name: "smppc_data_sm_count",
+            kind: "counter",
+            help: "Total data_sm PDUs exchanged successfully on the upstream SMPP connector.",
+        },
+        MetricDesc {
+            name: "smppc_elink_count",
+            kind: "counter",
+            help: "Total enquire_link PDUs exchanged on the upstream SMPP connector.",
+        },
+        MetricDesc {
+            name: "smppc_throttled_error_count",
+            kind: "counter",
+            help: "Total throttling or congestion responses received from the upstream SMSC.",
+        },
+        MetricDesc {
+            name: "smppc_interceptor_error_count",
+            kind: "counter",
+            help: "Total MO webhook interceptor failures or rejections for inbound traffic from the upstream SMSC.",
+        },
     ];
 
     struct AggSmppc {
@@ -1103,7 +1201,11 @@ async fn handle_metrics(State(state): State<LegacyState>) -> Response {
     for cid in &cids {
         let stats_list = engine.connectors.connector_stats(cid);
         let mut created_at = 0u64;
-        let mut last_activity = 0u64;
+        let mut last_recv_pdu = 0u64;
+        let mut last_sent_pdu = 0u64;
+        let mut last_recv_elink = 0u64;
+        let mut last_sent_elink = 0u64;
+        let mut connected = 0u64;
         let mut bound = 0u64;
         let mut disconnected = 0u64;
         let mut submit_req = 0u64;
@@ -1118,7 +1220,13 @@ async fn handle_metrics(State(state): State<LegacyState>) -> Response {
             if created_at == 0 || st.created_at_unix < created_at {
                 created_at = st.created_at_unix;
             }
-            last_activity = last_activity.max(st.last_activity_unix.load(Ordering::Relaxed));
+            last_recv_pdu = last_recv_pdu.max(st.last_received_pdu_at_unix.load(Ordering::Relaxed));
+            last_sent_pdu = last_sent_pdu.max(st.last_sent_pdu_at_unix.load(Ordering::Relaxed));
+            last_recv_elink =
+                last_recv_elink.max(st.last_received_elink_at_unix.load(Ordering::Relaxed));
+            last_sent_elink =
+                last_sent_elink.max(st.last_sent_elink_at_unix.load(Ordering::Relaxed));
+            connected += st.connected_count.load(Ordering::Relaxed);
             bound += st.bound_count.load(Ordering::Relaxed);
             disconnected += st.disconnected_count.load(Ordering::Relaxed);
             submit_req += st.submit_sm_request_count.load(Ordering::Relaxed);
@@ -1135,17 +1243,18 @@ async fn handle_metrics(State(state): State<LegacyState>) -> Response {
             .saturating_add(submit_req)
             .saturating_add(data_sm_req)
             .saturating_add(elink);
+        let mo_interceptor_errors = engine.interceptor_client.mo_error_count(cid);
 
         per_cid.push(AggSmppc {
             cid: cid.to_string(),
             vals: [
                 created_at,
-                last_activity,
-                last_activity,
-                last_activity,
-                last_activity,
+                last_recv_pdu,
+                last_sent_pdu,
+                last_recv_elink,
+                last_sent_elink,
                 last_seq_num,
-                bound,
+                connected,
                 bound,
                 disconnected,
                 submit_req,
@@ -1154,17 +1263,20 @@ async fn handle_metrics(State(state): State<LegacyState>) -> Response {
                 data_sm,
                 elink,
                 throttled,
-                // Per-connector MO interceptor errors require an upstream SmppClientStats field;
-                // SMPP server MT interceptor errors are exported via `smsg_smpps_interceptor_error_count`.
-                0,
+                mo_interceptor_errors,
             ],
         });
     }
 
-    for (idx, name) in smppc_names.iter().enumerate() {
-        let _ = writeln!(out, "# TYPE {name} counter");
+    for (idx, desc) in SMPPC_METRICS.iter().enumerate() {
+        let _ = writeln!(out, "# HELP {} {}", desc.name, desc.help);
+        let _ = writeln!(out, "# TYPE {} {}", desc.name, desc.kind);
         for entry in &per_cid {
-            let _ = writeln!(out, "{name}{{cid=\"{}\"}} {}", entry.cid, entry.vals[idx]);
+            let _ = writeln!(
+                out,
+                "{}{{cid=\"{}\"}} {}",
+                desc.name, entry.cid, entry.vals[idx]
+            );
         }
     }
 
@@ -1172,42 +1284,55 @@ async fn handle_metrics(State(state): State<LegacyState>) -> Response {
     write_counter(
         &mut out,
         "smsg_http_send_success_count",
+        "Total HTTP API message submissions accepted for delivery.",
         hs.send_success_count.load(Ordering::Relaxed),
     );
     write_counter(
         &mut out,
         "smsg_http_send_error_count",
+        "Total HTTP API message submissions that returned an error.",
         hs.send_error_count.load(Ordering::Relaxed),
     );
     write_counter(
         &mut out,
         "smsg_smpps_interceptor_error_count",
+        "Total SMPP server MT submissions rejected or failed by webhook interceptors.",
         ss.interceptor_error_count.load(Ordering::Relaxed),
     );
     write_gauge(
         &mut out,
         "smsg_wal_pending_messages",
+        "Current number of pending message parts in the durable message log backlog.",
         engine.message_log.total_pending_backlog(),
     );
     write_gauge(
         &mut out,
         "smsg_wal_active_segments",
+        "Current number of active rotating WAL segments on disk.",
         engine.message_log.active_segment_count() as u64,
     );
     write_counter(
         &mut out,
         "smsg_wal_last_seq",
+        "Highest WAL sequence number persisted by the message log.",
         engine.message_log.last_wal_seq(),
     );
     write_gauge(
         &mut out,
         "smsg_dlr_active_hour_keyspaces",
+        "Current number of active hourly DLR storage keyspaces.",
         engine.dlr_store.active_hour_keyspace_count() as u64,
     );
-    write_gauge(&mut out, "smsg_snapshot_version", snapshot.version);
+    write_gauge(
+        &mut out,
+        "smsg_snapshot_version",
+        "Current monotonically increasing gateway configuration snapshot version.",
+        snapshot.version,
+    );
     write_gauge(
         &mut out,
         "smsg_process_resident_memory_bytes",
+        "Resident set size (RSS) of the smsg process in bytes.",
         read_rss_bytes(),
     );
 
@@ -1220,28 +1345,96 @@ async fn handle_metrics(State(state): State<LegacyState>) -> Response {
 }
 
 #[inline]
-fn write_counter(out: &mut String, name: &str, value: u64) {
-    let _ = writeln!(out, "# TYPE {name} counter\n{name} {value}");
+fn write_counter(out: &mut String, name: &str, help: &str, value: u64) {
+    let _ = writeln!(
+        out,
+        "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}"
+    );
 }
 
 #[inline]
-fn write_gauge(out: &mut String, name: &str, value: u64) {
-    let _ = writeln!(out, "# TYPE {name} gauge\n{name} {value}");
+fn write_gauge(out: &mut String, name: &str, help: &str, value: u64) {
+    let _ = writeln!(
+        out,
+        "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}"
+    );
+}
+
+/// Parses the `VmRSS:` line from Linux `/proc/self/status` and converts it to bytes.
+/// Because the kernel computes `VmRSS` in KiB using its true `PAGE_SIZE`, this is accurate on
+/// 4 KiB, 16 KiB, and 64 KiB page kernels (x86_64 and ARM64) without requiring `libc` or `unsafe`.
+fn parse_proc_status_vm_rss_bytes(status: &str) -> Option<u64> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let mut parts = rest.split_whitespace();
+            let val: u64 = parts.next()?.parse().ok()?;
+            let multiplier = match parts.next() {
+                Some("kB") | Some("KB") | None => 1024u64,
+                Some("mB") | Some("MB") => 1024 * 1024,
+                Some("gB") | Some("GB") => 1024 * 1024 * 1024,
+                Some("B") => 1,
+                Some(_) => 1024,
+            };
+            return Some(val.saturating_mul(multiplier));
+        }
+    }
+    None
 }
 
 fn read_rss_bytes() -> u64 {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm")
-            && let Some(pages_str) = statm.split_whitespace().nth(1)
-            && let Ok(pages) = pages_str.parse::<u64>()
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+            && let Some(bytes) = parse_proc_status_vm_rss_bytes(&status)
         {
-            return pages.saturating_mul(4096);
+            return bytes;
         }
         0
     }
     #[cfg(not(target_os = "linux"))]
     {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_proc_status_vm_rss_handles_units_and_missing_lines() {
+        let sample = "\
+Name:\tsmsg
+VmPeak:\t  204800 kB
+VmSize:\t  196608 kB
+VmRSS:\t   42128 kB
+Threads:\t12
+";
+        assert_eq!(parse_proc_status_vm_rss_bytes(sample), Some(42128 * 1024));
+        assert_eq!(
+            parse_proc_status_vm_rss_bytes("VmRSS: 16 mB\n"),
+            Some(16 * 1024 * 1024)
+        );
+        assert_eq!(parse_proc_status_vm_rss_bytes("VmRSS: 512 B\n"), Some(512));
+        assert_eq!(parse_proc_status_vm_rss_bytes("Name:\tsmsg\n"), None);
+        assert_eq!(
+            parse_proc_status_vm_rss_bytes("VmRSS: notanumber kB\n"),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_rss_bytes_matches_proc_self_status_on_linux() {
+        let rss = read_rss_bytes();
+        assert!(rss > 0, "expected positive RSS on Linux");
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let expected = parse_proc_status_vm_rss_bytes(&status).unwrap();
+        // Allow small allocation jitter between consecutive reads (< 32 MiB).
+        let diff = rss.abs_diff(expected);
+        assert!(
+            diff < 32 * 1024 * 1024,
+            "read_rss_bytes ({rss}) diverged unexpectedly from /proc/self/status ({expected})"
+        );
     }
 }
