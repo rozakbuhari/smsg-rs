@@ -16,7 +16,7 @@ Open `http://localhost:4321` in your browser.
 
 ### Regenerate SMPP Status & TLV Reference
 
-Whenever `crates/smsg-smpp/src/status.rs` or `crates/smsg-smpp/src/tlv.rs` changes, refresh the auto-generated Starlight reference pages:
+Whenever `crates/smsg-smpp/src/status.rs`, `crates/smsg-smpp/src/tlv.rs`, or `crates/smsg-engine/src/egress.rs` changes, refresh the auto-generated Starlight reference pages:
 
 ```bash
 cd site
