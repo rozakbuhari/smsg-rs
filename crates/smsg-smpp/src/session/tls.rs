@@ -3,6 +3,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
+use rustls_pki_types::pem::{self, PemObject};
 use smsg_core::SmppTlsConfig;
 use std::fs::File;
 use std::io::{self, BufReader, Cursor};
@@ -10,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio_rustls::TlsAcceptor;
+use tracing::warn;
 
 #[derive(Debug, Error)]
 pub enum TlsError {
@@ -34,12 +36,19 @@ fn ring_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+fn pem_error_to_io(err: pem::Error) -> io::Error {
+    match err {
+        pem::Error::Io(io_err) => io_err,
+        other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
+    }
+}
+
 fn load_certs_from_reader(
     reader: &mut dyn io::BufRead,
 ) -> Result<Vec<CertificateDer<'static>>, TlsError> {
-    let certs = rustls_pemfile::certs(reader)
+    let certs = CertificateDer::pem_reader_iter(reader)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(TlsError::InvalidCertPem)?;
+        .map_err(|e| TlsError::InvalidCertPem(pem_error_to_io(e)))?;
     if certs.is_empty() {
         return Err(TlsError::EmptyCertChain);
     }
@@ -47,9 +56,11 @@ fn load_certs_from_reader(
 }
 
 fn load_key_from_reader(reader: &mut dyn io::BufRead) -> Result<PrivateKeyDer<'static>, TlsError> {
-    rustls_pemfile::private_key(reader)
-        .map_err(TlsError::InvalidKeyPem)?
-        .ok_or(TlsError::MissingPrivateKey)
+    match PrivateKeyDer::from_pem_reader(reader) {
+        Ok(key) => Ok(key),
+        Err(pem::Error::NoItemsFound) => Err(TlsError::MissingPrivateKey),
+        Err(err) => Err(TlsError::InvalidKeyPem(pem_error_to_io(err))),
+    }
 }
 
 fn load_certs_from_file(path: &Path) -> Result<Vec<CertificateDer<'static>>, TlsError> {
@@ -101,16 +112,18 @@ pub fn build_client_tls_config(cfg: &SmppTlsConfig) -> Result<Arc<ClientConfig>,
             let ca_certs = load_certs_from_file(Path::new(ca_path))?;
             roots.add_parsable_certificates(ca_certs);
         } else {
-            // Load standard system CA bundle if available on Linux/Unix hosts.
-            for candidate in [
-                "/etc/ssl/certs/ca-certificates.crt",
-                "/etc/pki/tls/certs/ca-bundle.crt",
-                "/etc/ssl/cert.pem",
-            ] {
-                if let Ok(ca_certs) = load_certs_from_file(Path::new(candidate)) {
-                    roots.add_parsable_certificates(ca_certs);
-                    break;
-                }
+            // Load native platform root CA certificates (Linux, macOS, Windows, containers).
+            let native = rustls_native_certs::load_native_certs();
+            for err in &native.errors {
+                warn!(error = %err, "error loading native system root CA certificate");
+            }
+            let (added, ignored) = roots.add_parsable_certificates(native.certs);
+            if added == 0 {
+                warn!(
+                    ignored,
+                    errors = native.errors.len(),
+                    "no native system root CA certificates were loaded for SMPP client TLS"
+                );
             }
         }
         let root_builder = builder.with_root_certificates(roots);

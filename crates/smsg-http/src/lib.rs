@@ -18,7 +18,10 @@ pub mod v2;
 
 pub use proxy::{TrustedProxies, extract_client_ip};
 pub use tls::{
-    HttpTlsConfig, TlsListener, load_tls_server_config, serve_http, serve_http_with_tls,
+    DEFAULT_TLS_WATCH_INTERVAL, HttpTlsConfig, ReloadableHttpTls, TlsListener,
+    TlsListenerReloadResult, TlsReloadRegistry, TlsReloadSummary, load_tls_server_config,
+    load_tls_server_config_from_files, serve_http, serve_http_reloadable,
+    serve_http_with_reloadable_tls, serve_http_with_tls,
 };
 
 use axum::Router;
@@ -78,6 +81,8 @@ pub struct HttpServerOptions {
     pub cors_allowed_origins: Vec<String>,
     /// Maximum failed Admin auth attempts per IP per minute before `429 Too Many Requests`.
     pub admin_auth_max_failures_per_min: u32,
+    /// Optional shared TLS reload registry wired to `POST /admin/tls/reload`.
+    pub tls_reload_registry: Option<Arc<TlsReloadRegistry>>,
 }
 
 impl Default for HttpServerOptions {
@@ -93,6 +98,7 @@ impl Default for HttpServerOptions {
             max_schedule_horizon: DEFAULT_MAX_SCHEDULE_HORIZON,
             cors_allowed_origins: Vec::new(),
             admin_auth_max_failures_per_min: DEFAULT_ADMIN_AUTH_MAX_FAILURES_PER_MIN,
+            tls_reload_registry: None,
         }
     }
 }

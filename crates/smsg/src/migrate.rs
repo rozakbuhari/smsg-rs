@@ -345,6 +345,7 @@ impl ConfigSnapshot {
                     auto_detect_ton_npi: c.auto_detect_ton_npi,
                     send_more_messages_to_send: c.send_more_messages_to_send,
                     apply_ton_npi_on_unknown: c.apply_ton_npi_on_unknown,
+                    interface_version: c.interface_version,
                     enabled: c.enabled,
                 }
             })

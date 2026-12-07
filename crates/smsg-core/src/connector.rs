@@ -12,6 +12,99 @@ pub const MAX_SMPP_ADDR_OCTETS: usize = 20;
 /// per 3GPP TS 23.040 §9.1.2.5 (10 octets packed = 11 septets).
 pub const MAX_ALPHANUMERIC_SENDER_SEPTETS: usize = 11;
 
+/// Default SMPP client `interface_version` (`0x34` = 52 = SMPP v3.4).
+pub const SMPP_INTERFACE_VERSION_3_4: u8 = 0x34;
+
+/// SMPP v5.0 `interface_version` (`0x50` = 80 = SMPP v5.0).
+pub const SMPP_INTERFACE_VERSION_5_0: u8 = 0x50;
+
+/// Validates an SMPP `interface_version` byte (accepts `0x34`/52 for v3.4 or `0x50`/80 for v5.0).
+pub fn validate_smpp_interface_version(version: u8) -> Result<u8, String> {
+    match version {
+        SMPP_INTERFACE_VERSION_3_4 | SMPP_INTERFACE_VERSION_5_0 => Ok(version),
+        other => Err(format!(
+            "invalid SMPP interface_version {other:#04x} ({other}); supported values are 0x34 (52, SMPP v3.4) and 0x50 (80, SMPP v5.0)"
+        )),
+    }
+}
+
+/// Parses an SMPP `interface_version` from a string representation (`"3.4"`, `"0x34"`, `"52"`,
+/// `"5.0"`, `"0x50"`, `"80"`).
+pub fn parse_smpp_interface_version_str(raw: &str) -> Result<u8, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "3.4" | "34" | "0x34" | "52" => Ok(SMPP_INTERFACE_VERSION_3_4),
+        "5.0" | "5" | "50" | "0x50" | "80" => Ok(SMPP_INTERFACE_VERSION_5_0),
+        other => Err(format!(
+            "invalid SMPP interface_version '{other}'; supported values are 0x34 (52 / \"3.4\") and 0x50 (80 / \"5.0\")"
+        )),
+    }
+}
+
+/// Serde deserializer for `Option<u8>` SMPP `interface_version`, accepting `null`, integer
+/// `0x34` (`52`) / `0x50` (`80`), or string `"3.4"`/`"0x34"`/`"5.0"`/`"0x50"`, and rejecting
+/// any invalid version.
+pub fn deserialize_opt_smpp_interface_version<'de, D>(
+    deserializer: D,
+) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = Option<u8>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("null, 0x34 (52, SMPP v3.4), or 0x50 (80, SMPP v5.0)")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            let byte = u8::try_from(v).map_err(|_| {
+                E::custom(format!(
+                    "invalid SMPP interface_version {v}; supported values are 0x34 (52) and 0x50 (80)"
+                ))
+            })?;
+            validate_smpp_interface_version(byte)
+                .map(Some)
+                .map_err(E::custom)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            let byte = u8::try_from(v).map_err(|_| {
+                E::custom(format!(
+                    "invalid SMPP interface_version {v}; supported values are 0x34 (52) and 0x50 (80)"
+                ))
+            })?;
+            validate_smpp_interface_version(byte)
+                .map(Some)
+                .map_err(E::custom)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            parse_smpp_interface_version_str(v)
+                .map(Some)
+                .map_err(E::custom)
+        }
+    }
+
+    deserializer.deserialize_option(Visitor)
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -135,6 +228,14 @@ pub struct SmppClientConfig {
     /// (`jookies/jasmin#497`, `#717`). Defaults to `true`.
     #[serde(default = "default_true")]
     pub apply_ton_npi_on_unknown: bool,
+    /// Optional SMPP protocol `interface_version` negotiated in upstream `bind_*` PDUs.
+    /// Accepts `0x34` (`52`, SMPP v3.4) or `0x50` (`80`, SMPP v5.0). Defaults to `None` (`0x34`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_smpp_interface_version"
+    )]
+    pub interface_version: Option<u8>,
     pub enabled: bool,
 }
 
@@ -185,8 +286,15 @@ impl SmppClientConfig {
             auto_detect_ton_npi: false,
             send_more_messages_to_send: true,
             apply_ton_npi_on_unknown: true,
+            interface_version: None,
             enabled: true,
         }
+    }
+
+    /// Returns the effective SMPP `interface_version` byte (`0x34` when `interface_version` is `None`).
+    #[inline]
+    pub fn effective_interface_version(&self) -> u8 {
+        self.interface_version.unwrap_or(SMPP_INTERFACE_VERSION_3_4)
     }
 
     /// Returns a redacted Admin/API view of this connector config without the plaintext password.
@@ -247,6 +355,12 @@ pub struct RedactedSmppClientConfig {
     pub send_more_messages_to_send: bool,
     #[serde(default = "default_true")]
     pub apply_ton_npi_on_unknown: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_smpp_interface_version"
+    )]
+    pub interface_version: Option<u8>,
     pub enabled: bool,
 }
 
@@ -297,6 +411,7 @@ impl From<&SmppClientConfig> for RedactedSmppClientConfig {
             auto_detect_ton_npi: cfg.auto_detect_ton_npi,
             send_more_messages_to_send: cfg.send_more_messages_to_send,
             apply_ton_npi_on_unknown: cfg.apply_ton_npi_on_unknown,
+            interface_version: cfg.interface_version,
             enabled: cfg.enabled,
         }
     }
@@ -349,6 +464,7 @@ impl From<SmppClientConfig> for RedactedSmppClientConfig {
             auto_detect_ton_npi: cfg.auto_detect_ton_npi,
             send_more_messages_to_send: cfg.send_more_messages_to_send,
             apply_ton_npi_on_unknown: cfg.apply_ton_npi_on_unknown,
+            interface_version: cfg.interface_version,
             enabled: cfg.enabled,
         }
     }

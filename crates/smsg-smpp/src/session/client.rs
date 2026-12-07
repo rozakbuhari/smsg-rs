@@ -393,6 +393,7 @@ impl SmppClientSession {
             unbind_notify: unbind_notify.clone(),
         };
 
+        let interface_version = config.effective_interface_version();
         let session = Self {
             config,
             cmd_rx,
@@ -403,7 +404,7 @@ impl SmppClientSession {
             unbind_requested,
             unbind_notify,
             limiter,
-            interface_version: 0x34,
+            interface_version,
             connect_timeout,
         };
 

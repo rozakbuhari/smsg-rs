@@ -4,7 +4,8 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use smsg_core::{
     BindMode, Cid, DlrMsgIdBase, Fid, Gid, Group, HttpConnector, HttpMethod, MoConnectorRef, Money,
-    PasswordHash, SmppClientConfig, Uid, User, validate_username,
+    PasswordHash, SmppClientConfig, Uid, User, deserialize_opt_smpp_interface_version,
+    validate_username,
 };
 use smsg_engine::{CdrConfig, EngineConfig, GatewayEngine};
 use smsg_grpc::GrpcTlsConfig;
@@ -735,6 +736,12 @@ pub struct BootstrapSmppConnector {
     pub send_more_messages_to_send: bool,
     #[serde(default = "default_true")]
     pub apply_ton_npi_on_unknown: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_smpp_interface_version"
+    )]
+    pub interface_version: Option<u8>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -1134,6 +1141,7 @@ impl AppConfig {
                 cfg.auto_detect_ton_npi = c.auto_detect_ton_npi;
                 cfg.send_more_messages_to_send = c.send_more_messages_to_send;
                 cfg.apply_ton_npi_on_unknown = c.apply_ton_npi_on_unknown;
+                cfg.interface_version = c.interface_version;
                 cfg.enabled = c.enabled;
                 engine.config_store.upsert_smpp_connector(&cfg).await?;
                 seeded += 1;
