@@ -147,6 +147,86 @@ async fn rotating_wal_drops_completed_segments_without_tombstones() {
 }
 
 #[tokio::test]
+async fn rotating_wal_concurrent_batch_does_not_reap_uncommitted_segments() {
+    let dir = tempdir().unwrap();
+    let cfg = WalConfig {
+        segment_max_entries: 4,
+        ..WalConfig::default()
+    };
+    let key = PartitionKey::new(Cid::new("smpp_01").unwrap(), 0);
+
+    {
+        let (log, _) = StandaloneMessageLog::open(dir.path(), cfg.clone(), 0).unwrap();
+        let log = std::sync::Arc::new(log);
+
+        // Submit 20 concurrent ingresses so multiple commands share a single group-commit batch
+        // and trigger segment rotation mid-batch while `live_entries` is still deferred.
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..20 {
+            let log = log.clone();
+            set.spawn(async move {
+                log.append_ingress(sample_envelope("smpp_01", 0))
+                    .await
+                    .unwrap()
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            res.unwrap();
+        }
+
+        assert_eq!(log.pending_count(&key), 20);
+        assert!(
+            log.active_segment_count() >= 5,
+            "expected >= 5 segments after 20 concurrent ingresses with segment_max_entries=4, got {}",
+            log.active_segment_count()
+        );
+        log.shutdown().await.unwrap();
+    }
+
+    // Reopen from disk and verify none of the rotated-out segments were prematurely dropped.
+    let (log2, report) = StandaloneMessageLog::open(dir.path(), cfg, 0).unwrap();
+    assert_eq!(
+        report.recovered_pending, 20,
+        "all 20 messages across mid-batch rotated segments must survive recovery"
+    );
+
+    // Concurrently settle all 20 messages and verify all drained segments are reaped before
+    // `settle_egress` returns.
+    let leased = log2.lease(&key, 20, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(leased.len(), 20);
+    let log2 = std::sync::Arc::new(log2);
+    let mut set = tokio::task::JoinSet::new();
+    for item in leased {
+        let log2 = log2.clone();
+        set.spawn(async move {
+            log2.settle_egress(EgressDisposition {
+                record_id: item.record_id,
+                parent_msg_id: item.part.parent_msg_id,
+                part_no: item.part.part_no,
+                outcome: EgressOutcome::Ack {
+                    smsc_msg_id: Some(CompactString::new("ack")),
+                    status: 0,
+                },
+                settle_late_bill: None,
+            })
+            .await
+            .unwrap();
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        res.unwrap();
+    }
+
+    assert_eq!(log2.pending_count(&key), 0);
+    assert_eq!(
+        log2.active_segment_count(),
+        1,
+        "only the active segment should remain after concurrent settles complete"
+    );
+    log2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn wal_crash_recovery_restores_pending_retries_and_uncheckpointed_billing() {
     let dir = tempdir().unwrap();
     let cfg = WalConfig {

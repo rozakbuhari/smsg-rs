@@ -264,11 +264,20 @@ impl SharedState {
         dropped
     }
 
+    /// Rotates to a fresh WAL segment if the current active segment (including any entries
+    /// staged in the in-progress group-commit batch) has reached `segment_max_entries` or
+    /// `segment_max_bytes`.
+    ///
+    /// Returns `(active_seg, rotated_out_seg)`. The rotated-out segment is intentionally NOT
+    /// marked `sealed` yet — the caller MUST seal it and invoke `try_reap_segments()` only
+    /// AFTER `write_batch.commit()` / `db.persist()` and all post-commit `live_entries` /
+    /// `max_billing_seq` updates complete, so neither `flush_batch` nor a concurrent
+    /// `advance_checkpoint()` can reap a segment that still has uncommitted staged writes.
     fn rotate_if_needed(
         &self,
         staged_entries: usize,
         staged_bytes: u64,
-    ) -> StoreResult<Arc<SegmentState>> {
+    ) -> StoreResult<(Arc<SegmentState>, Option<Arc<SegmentState>>)> {
         let active_id = self.active_seg_id.load(Ordering::Acquire);
         let current = {
             let segs = self.segments.lock();
@@ -286,7 +295,7 @@ impl SharedState {
             .load(Ordering::Relaxed)
             .saturating_add(staged_bytes);
         if entries < self.config.segment_max_entries && bytes < self.config.segment_max_bytes {
-            return Ok(current);
+            return Ok((current, None));
         }
 
         let new_id = active_id + 1;
@@ -294,17 +303,13 @@ impl SharedState {
         let new_ks = self.db.keyspace(&ks_name, KeyspaceCreateOptions::default)?;
         let new_seg = Arc::new(SegmentState::new(new_id, new_ks));
 
-        current.sealed.store(true, Ordering::Release);
         {
             let mut segs = self.segments.lock();
             segs.insert(new_id, new_seg.clone());
         }
         self.active_seg_id.store(new_id, Ordering::Release);
 
-        // Immediately drop the newly sealed segment if it has zero live entries.
-        self.try_reap_segments();
-
-        Ok(new_seg)
+        Ok((new_seg, Some(current)))
     }
 }
 
@@ -975,9 +980,20 @@ enum PendingReply {
     },
 }
 
+enum CompletedReply {
+    Ingress {
+        reply: oneshot::Sender<StoreResult<RecordId>>,
+        base_record_id: RecordId,
+    },
+    Unit {
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
+}
+
 fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalCommand> {
     let mut write_batch = shared.db.batch().durability(None);
     let mut replies: Vec<PendingReply> = Vec::with_capacity(batch.len());
+    let mut rotated_segments: Vec<Arc<SegmentState>> = Vec::new();
     let mut write_err: Option<StoreError> = None;
     let mut touched_write = false;
     let mut staged_seg_stats: HashMap<u64, (usize, u64)> = HashMap::new();
@@ -1005,7 +1021,12 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                 let (staged_e, staged_b) =
                     staged_seg_stats.get(&active_id).copied().unwrap_or((0, 0));
                 let seg = match shared.rotate_if_needed(staged_e, staged_b) {
-                    Ok(s) => s,
+                    Ok((s, rotated)) => {
+                        if let Some(old_seg) = rotated {
+                            rotated_segments.push(old_seg);
+                        }
+                        s
+                    }
                     Err(e) => {
                         let _ = reply.send(Err(e));
                         continue;
@@ -1076,7 +1097,12 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                 let (staged_e, staged_b) =
                     staged_seg_stats.get(&active_id).copied().unwrap_or((0, 0));
                 let seg = match shared.rotate_if_needed(staged_e, staged_b) {
-                    Ok(s) => s,
+                    Ok((s, rotated)) => {
+                        if let Some(old_seg) = rotated {
+                            rotated_segments.push(old_seg);
+                        }
+                        s
+                    }
                     Err(e) => {
                         let _ = reply.send(Err(e));
                         continue;
@@ -1208,6 +1234,12 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
     }
 
     if let Some(err) = write_err {
+        if !rotated_segments.is_empty() {
+            for seg in &rotated_segments {
+                seg.sealed.store(true, Ordering::Release);
+            }
+            shared.try_reap_segments();
+        }
         let msg = err.to_string();
         for item in replies {
             let e = StoreError::Internal(msg.clone());
@@ -1228,6 +1260,7 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
 
     let now = Utc::now();
     let mut decremented_segments = false;
+    let mut completed_replies: Vec<CompletedReply> = Vec::with_capacity(replies.len());
 
     for item in replies {
         match item {
@@ -1256,7 +1289,10 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                 for part in parts {
                     shared.enqueue_ready(part);
                 }
-                let _ = reply.send(Ok(base_record_id));
+                completed_replies.push(CompletedReply::Ingress {
+                    reply,
+                    base_record_id,
+                });
             }
             PendingReply::Settle {
                 reply,
@@ -1298,16 +1334,36 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                             .send(DelayCommand::ScheduleRetry { delay, part });
                     }
                 }
-                let _ = reply.send(Ok(()));
+                completed_replies.push(CompletedReply::Unit { reply });
             }
             PendingReply::Flush { reply } => {
-                let _ = reply.send(Ok(()));
+                completed_replies.push(CompletedReply::Unit { reply });
             }
         }
     }
 
-    if decremented_segments {
+    // Seal rotated-out segments only after post-commit `live_entries` / `max_billing_seq` updates
+    // are visible, and reap completed segments BEFORE waking any awaiting callers so callers
+    // immediately observe the post-reap segment count without racing the flusher task.
+    for seg in &rotated_segments {
+        seg.sealed.store(true, Ordering::Release);
+    }
+    if decremented_segments || !rotated_segments.is_empty() {
         shared.try_reap_segments();
+    }
+
+    for item in completed_replies {
+        match item {
+            CompletedReply::Ingress {
+                reply,
+                base_record_id,
+            } => {
+                let _ = reply.send(Ok(base_record_id));
+            }
+            CompletedReply::Unit { reply } => {
+                let _ = reply.send(Ok(()));
+            }
+        }
     }
 
     batch
