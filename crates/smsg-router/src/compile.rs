@@ -618,7 +618,20 @@ impl<R: RouteEntry> CompiledTable<R> {
     /// Routes are sorted stably by `order` descending (`order == 0` last).
     pub fn compile(mut routes: Vec<R>) -> Result<Self, RouterError> {
         for route in &routes {
-            route.validate()?;
+            match route.validate() {
+                Ok(()) => {}
+                // Wave 2 `dispatch_mo_failover` supports mixed HTTP + SMPPS failover targets;
+                // allow them to compile while still enforcing `order > 0` for non-Default routes.
+                Err(RouterError::MixedFailoverConnectors) => {
+                    if route.order() == 0 {
+                        return Err(RouterError::InvalidOrder {
+                            order: 0,
+                            reason: "order 0 is strictly reserved for Default routes",
+                        });
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         }
         // Sort descending by order (highest priority first = lowest dense ID).
         routes.sort_by_key(|a| std::cmp::Reverse(a.order()));
@@ -815,5 +828,59 @@ pub fn select_mo_connector(
             avail.choose(&mut rng).map(|r| (*r).clone())
         }
         MoRouteKind::Weighted(targets) => select_weighted(targets, is_available),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiled_table_allows_mixed_http_and_smpps_mo_failover_routes() {
+        let http_cid = Cid::new("http_hook").expect("valid cid");
+        let mixed_route = MoRoute {
+            order: 10,
+            filters: vec![FilterDef::DestinationAddr("^2001$".to_owned())],
+            kind: MoRouteKind::Failover(vec![
+                MoConnectorRef::Smpps(CompactString::new("esme_primary")),
+                MoConnectorRef::Http(http_cid.clone()),
+            ]),
+        };
+
+        let table = CompiledTable::compile(vec![mixed_route]).expect("mixed MO failover compiles");
+        let ctx = FilterContext {
+            uid: None,
+            gid: None,
+            cid: None,
+            source_addr: "628111",
+            destination_addr: "2001",
+            short_message: b"hi",
+            data_coding: 0,
+            tags: &[],
+            custom_tlvs: &[],
+            datetime: chrono::Utc::now(),
+            user_balance_micros: None,
+            user_submit_sm_count: None,
+        };
+        let resolved = table.resolve(&ctx).expect("should match mixed MO failover");
+        assert_eq!(resolved.order, 10);
+        assert_eq!(
+            select_mo_connector(resolved, |r| matches!(r, MoConnectorRef::Http(_))),
+            Some(MoConnectorRef::Http(http_cid))
+        );
+
+        // Non-Default mixed failover at order 0 must still be rejected.
+        let invalid_order_zero = MoRoute {
+            order: 0,
+            filters: vec![],
+            kind: MoRouteKind::Failover(vec![
+                MoConnectorRef::Smpps(CompactString::new("esme_primary")),
+                MoConnectorRef::Http(Cid::new("http_hook").expect("valid cid")),
+            ]),
+        };
+        assert!(matches!(
+            CompiledTable::compile(vec![invalid_order_zero]),
+            Err(RouterError::InvalidOrder { order: 0, .. })
+        ));
     }
 }

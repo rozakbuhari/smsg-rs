@@ -10,7 +10,8 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use smsg_core::{
     BindMode, Cid, DlrMsgIdBase, Fid, Gid, Group, HttpConnector, HttpMethod, MoConnectorRef, Money,
-    MtCredential, PasswordHash, SmppClientConfig, SmppsCredential, Uid, User, validate_username,
+    MtAuthorizations, MtCredential, MtDefaults, MtValueFilters, PasswordHash, SmppClientConfig,
+    SmppTlsConfig, SmppsCredential, TlvRule, Uid, User, validate_username,
 };
 use smsg_router::{
     CompiledTable, FilterDef, InterceptorRule, MoRoute, MoRouteKind, MtRoute, MtRouteKind,
@@ -18,7 +19,8 @@ use smsg_router::{
 };
 use smsg_store::{
     AnyConfigStore, ConfigStore, FilterRecord, InterceptorDirection, InterceptorRecord,
-    MoRouteRecord, MtRouteRecord, StandaloneConfigStore, connect_cluster_stores, open_sqlite_pool,
+    MoRouteRecord, MtRouteRecord, StandaloneConfigStore, connect_cluster_stores_with_nats,
+    open_sqlite_pool,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -31,7 +33,7 @@ Export your Jasmin configuration safely as plain text or JSON from jcli instead:
   jcli -s                     # or connect to jcli (port 8990) and capture:
     group -l
     user -l
-    user -s <uid>             # exports MD5 password hashes + quotas/authorizations
+    user -s <uid>             # exports quotas/authorizations (NOTE: jcli hides passwords; reset users or use a trusted-host JSON export with password_md5)
     smppccm -l
     smppccm -s <cid>
     httpccm -l
@@ -40,7 +42,7 @@ Export your Jasmin configuration safely as plain text or JSON from jcli instead:
     mtrouter -l
     morouter -l
 Then run:
-  smsg migrate jasmin --input jasmin-dump.txt --output smsg-migrated.toml";
+  smsg migrate jasmin --input jasmin-dump.txt --output smsg-migrated.json --format json";
 
 /// Output format for `smsg migrate jasmin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,8 +204,16 @@ impl ConfigSnapshot {
         Ok(())
     }
 
-    /// Converts this snapshot into a `[bootstrap]` TOML section suitable for `smsg.toml`.
-    pub fn to_bootstrap_config(&self) -> BootstrapConfig {
+    /// Converts this snapshot into a `[bootstrap]` TOML section and returns explicit warnings
+    /// for any fine-grained user, SMPP connector, or interceptor fields that `[bootstrap]` TOML
+    /// cannot represent (directing operators to `--format json` + `smsg config apply`).
+    pub fn to_bootstrap_config(&self) -> (BootstrapConfig, Vec<String>) {
+        let mut warnings = Vec::new();
+        let default_authz = MtAuthorizations::default();
+        let default_vf = MtValueFilters::default();
+        let default_mt_defaults = MtDefaults::default();
+        let default_smpps = SmppsCredential::default();
+
         let groups = self
             .groups
             .iter()
@@ -217,6 +227,30 @@ impl ConfigSnapshot {
             .users
             .iter()
             .map(|u| {
+                let mut omitted = Vec::new();
+                if u.mt.authorizations != default_authz {
+                    omitted.push("mt.authorizations");
+                }
+                if u.mt.value_filters != default_vf {
+                    omitted.push("mt.value_filters");
+                }
+                if u.mt.defaults != default_mt_defaults {
+                    omitted.push("mt.defaults");
+                }
+                if u.smpps.bind != default_smpps.bind {
+                    omitted.push("smpps.bind");
+                }
+                if u.smpps.ip_allowlist != default_smpps.ip_allowlist {
+                    omitted.push("smpps.ip_allowlist");
+                }
+                if !omitted.is_empty() {
+                    warnings.push(format!(
+                        "TOML [bootstrap] omits {} for user '{}'; use `--format json` + `smsg config apply` to preserve all user credentials and restrictions.",
+                        omitted.join(", "),
+                        u.uid
+                    ));
+                }
+
                 let password = match &u.password {
                     PasswordHash::Argon2id(phc) => phc.clone(),
                     PasswordHash::LegacyMd5(bytes) => format!("md5:{}", hex::encode(bytes)),
@@ -240,21 +274,88 @@ impl ConfigSnapshot {
         let smpp_connectors = self
             .smpp_connectors
             .iter()
-            .map(|c| BootstrapSmppConnector {
-                cid: c.cid.to_string(),
-                host: c.host.clone(),
-                port: c.port,
-                binds: c.binds,
-                max_window: c.max_window,
-                username: c.username.to_string(),
-                password: c.password.to_string(),
-                bind_mode: c.bind_mode,
-                submit_throughput: c.submit_throughput,
-                dlr_msgid_base: c.dlr_msgid_base as u8,
-                auto_detect_ton_npi: c.auto_detect_ton_npi,
-                enabled: c.enabled,
+            .map(|c| {
+                let def = SmppClientConfig::new(c.cid.clone(), c.host.clone(), c.port);
+                let mut omitted = Vec::new();
+                if c.bind_ton != def.bind_ton
+                    || c.bind_npi != def.bind_npi
+                    || c.source_addr_ton != def.source_addr_ton
+                    || c.source_addr_npi != def.source_addr_npi
+                    || c.dest_addr_ton != def.dest_addr_ton
+                    || c.dest_addr_npi != def.dest_addr_npi
+                {
+                    omitted.push("TON/NPI");
+                }
+                if c.source_addr != def.source_addr
+                    || c.system_type != def.system_type
+                    || c.addr_range != def.addr_range
+                    || c.service_type != def.service_type
+                    || c.esm_class != def.esm_class
+                    || c.protocol_id != def.protocol_id
+                    || c.priority_flag != def.priority_flag
+                    || c.validity_period != def.validity_period
+                    || c.replace_if_present_flag != def.replace_if_present_flag
+                    || c.sm_default_msg_id != def.sm_default_msg_id
+                    || c.data_coding != def.data_coding
+                {
+                    omitted.push("SMPP PDU/addressing fields");
+                }
+                if c.bind_timeout_secs != def.bind_timeout_secs
+                    || c.enquire_link_interval_secs != def.enquire_link_interval_secs
+                    || c.inactivity_timeout_secs != def.inactivity_timeout_secs
+                    || c.response_timeout_secs != def.response_timeout_secs
+                    || c.pdu_read_timeout_secs != def.pdu_read_timeout_secs
+                    || c.reconnect_on_loss != def.reconnect_on_loss
+                    || c.reconnect_on_loss_delay_secs != def.reconnect_on_loss_delay_secs
+                    || c.reconnect_on_failure != def.reconnect_on_failure
+                    || c.reconnect_on_failure_delay_secs != def.reconnect_on_failure_delay_secs
+                    || c.requeue_delay_secs != def.requeue_delay_secs
+                    || c.dlr_expiry_secs != def.dlr_expiry_secs
+                {
+                    omitted.push("timers/reconnect");
+                }
+                if c.tls != def.tls {
+                    omitted.push("tls");
+                }
+                if c.log_privacy != def.log_privacy {
+                    omitted.push("log_privacy");
+                }
+                if !c.custom_tlvs.is_empty() {
+                    omitted.push("custom_tlvs");
+                }
+                if !omitted.is_empty() {
+                    warnings.push(format!(
+                        "TOML [bootstrap] omits non-default SMPP connector {} for '{}'; use `--format json` + `smsg config apply` to preserve all connector settings.",
+                        omitted.join(", "),
+                        c.cid
+                    ));
+                }
+
+                BootstrapSmppConnector {
+                    cid: c.cid.to_string(),
+                    host: c.host.clone(),
+                    port: c.port,
+                    binds: c.binds,
+                    max_window: c.max_window,
+                    username: c.username.to_string(),
+                    password: c.password.to_string(),
+                    bind_mode: c.bind_mode,
+                    submit_throughput: c.submit_throughput,
+                    dlr_msgid_base: c.dlr_msgid_base as u8,
+                    auto_detect_ton_npi: c.auto_detect_ton_npi,
+                    send_more_messages_to_send: c.send_more_messages_to_send,
+                    apply_ton_npi_on_unknown: c.apply_ton_npi_on_unknown,
+                    enabled: c.enabled,
+                }
             })
             .collect();
+
+        if !self.mt_interceptors.is_empty() || !self.mo_interceptors.is_empty() {
+            warnings.push(
+                "TOML [bootstrap] omits MT/MO interceptors; use `--format json` + `smsg config apply` to preserve interceptors."
+                    .to_owned(),
+            );
+        }
 
         let http_connectors = self
             .http_connectors
@@ -397,15 +498,18 @@ impl ConfigSnapshot {
             })
             .collect();
 
-        BootstrapConfig {
-            groups,
-            users,
-            smpp_connectors,
-            http_connectors,
-            filters,
-            mt_routes,
-            mo_routes,
-        }
+        (
+            BootstrapConfig {
+                groups,
+                users,
+                smpp_connectors,
+                http_connectors,
+                filters,
+                mt_routes,
+                mo_routes,
+            },
+            warnings,
+        )
     }
 }
 
@@ -789,17 +893,41 @@ struct PartialSmpp {
     submit_throughput: Option<f64>,
     system_type: Option<String>,
     addr_range: Option<String>,
+    bind_ton: Option<u8>,
+    bind_npi: Option<u8>,
+    source_addr: Option<String>,
     source_addr_ton: Option<u8>,
     source_addr_npi: Option<u8>,
     dest_addr_ton: Option<u8>,
     dest_addr_npi: Option<u8>,
-    dlr_msgid_base: Option<DlrMsgIdBase>,
+    service_type: Option<String>,
+    esm_class: Option<u8>,
+    protocol_id: Option<u8>,
+    priority_flag: Option<u8>,
+    validity_period: Option<String>,
+    replace_if_present_flag: Option<u8>,
+    sm_default_msg_id: Option<u8>,
+    data_coding: Option<u8>,
+    bind_timeout_secs: Option<u64>,
+    enquire_link_interval_secs: Option<u64>,
+    inactivity_timeout_secs: Option<u64>,
+    response_timeout_secs: Option<u64>,
+    pdu_read_timeout_secs: Option<u64>,
+    reconnect_on_loss: Option<bool>,
+    reconnect_on_loss_delay_secs: Option<u64>,
+    reconnect_on_failure: Option<bool>,
+    reconnect_on_failure_delay_secs: Option<u64>,
     requeue_delay_secs: Option<u64>,
     dlr_expiry_secs: Option<u64>,
-    enquire_link_interval_secs: Option<u64>,
-    bind_timeout_secs: Option<u64>,
-    response_timeout_secs: Option<u64>,
+    dlr_msgid_base: Option<DlrMsgIdBase>,
+    log_privacy: Option<bool>,
+    tls_enabled: Option<bool>,
+    auto_detect_ton_npi: Option<bool>,
+    send_more_messages_to_send: Option<bool>,
+    apply_ton_npi_on_unknown: Option<bool>,
+    custom_tlvs: Option<Vec<TlvRule>>,
     enabled: Option<bool>,
+    unmapped_fields: Vec<(String, String)>,
 }
 
 #[derive(Debug, Default)]
@@ -1393,7 +1521,7 @@ fn parse_jcli_text(text: &str) -> Result<JasminMigrationReport> {
             Some(p) if !p.trim().is_empty() => parse_jasmin_password(p, uid.as_str())?,
             _ => {
                 warnings.push(format!(
-                    "User '{uid}' had no password in dump (use `user -s {uid}` to export MD5 hashes); generated a random locked Argon2id placeholder — reset password before enabling."
+                    "User '{uid}' had no password in dump (note: Jasmin `jcli user -s` intentionally hides passwords); generated a random locked Argon2id placeholder — reset password via `smsgctl`/Admin API or supply `password_md5` in a trusted-host JSON export before enabling."
                 ));
                 let placeholder = format!("reset-required-{uid}-{}", uuid::Uuid::now_v7());
                 PasswordHash::hash_argon2(&placeholder)
@@ -1415,7 +1543,7 @@ fn parse_jcli_text(text: &str) -> Result<JasminMigrationReport> {
             "127.0.0.1".to_owned()
         });
         let port = ps.port.unwrap_or(2775);
-        let mut cfg = SmppClientConfig::new(cid, host, port);
+        let mut cfg = SmppClientConfig::new(cid.clone(), host, port);
         if let Some(u) = ps.username {
             cfg.username = CompactString::new(u);
         }
@@ -1435,10 +1563,23 @@ fn parse_jcli_text(text: &str) -> Result<JasminMigrationReport> {
             cfg.submit_throughput = t;
         }
         if let Some(st) = ps.system_type {
-            cfg.system_type = CompactString::new(st);
+            cfg.system_type = if is_nd_or_none(&st) {
+                CompactString::default()
+            } else {
+                CompactString::new(st)
+            };
         }
         if let Some(ar) = ps.addr_range {
             cfg.addr_range = (!is_nd_or_none(&ar)).then(|| CompactString::new(ar));
+        }
+        if let Some(v) = ps.bind_ton {
+            cfg.bind_ton = v;
+        }
+        if let Some(v) = ps.bind_npi {
+            cfg.bind_npi = v;
+        }
+        if let Some(sa) = ps.source_addr {
+            cfg.source_addr = (!is_nd_or_none(&sa)).then(|| CompactString::new(sa));
         }
         if let Some(v) = ps.source_addr_ton {
             cfg.source_addr_ton = v;
@@ -1451,6 +1592,34 @@ fn parse_jcli_text(text: &str) -> Result<JasminMigrationReport> {
         }
         if let Some(v) = ps.dest_addr_npi {
             cfg.dest_addr_npi = v;
+        }
+        if let Some(st) = ps.service_type {
+            cfg.service_type = if is_nd_or_none(&st) {
+                CompactString::default()
+            } else {
+                CompactString::new(st)
+            };
+        }
+        if let Some(v) = ps.esm_class {
+            cfg.esm_class = v;
+        }
+        if let Some(v) = ps.protocol_id {
+            cfg.protocol_id = v;
+        }
+        if let Some(v) = ps.priority_flag {
+            cfg.priority_flag = v;
+        }
+        if let Some(vp) = ps.validity_period {
+            cfg.validity_period = (!is_nd_or_none(&vp)).then(|| CompactString::new(vp));
+        }
+        if let Some(v) = ps.replace_if_present_flag {
+            cfg.replace_if_present_flag = v;
+        }
+        if let Some(v) = ps.sm_default_msg_id {
+            cfg.sm_default_msg_id = v;
+        }
+        if let Some(v) = ps.data_coding {
+            cfg.data_coding = v;
         }
         if let Some(v) = ps.dlr_msgid_base {
             cfg.dlr_msgid_base = v;
@@ -1467,11 +1636,52 @@ fn parse_jcli_text(text: &str) -> Result<JasminMigrationReport> {
         if let Some(v) = ps.bind_timeout_secs {
             cfg.bind_timeout_secs = v;
         }
+        if let Some(v) = ps.inactivity_timeout_secs {
+            cfg.inactivity_timeout_secs = v;
+        }
         if let Some(v) = ps.response_timeout_secs {
             cfg.response_timeout_secs = v;
         }
+        if let Some(v) = ps.pdu_read_timeout_secs {
+            cfg.pdu_read_timeout_secs = v;
+        }
+        if let Some(v) = ps.reconnect_on_loss {
+            cfg.reconnect_on_loss = v;
+        }
+        if let Some(v) = ps.reconnect_on_loss_delay_secs {
+            cfg.reconnect_on_loss_delay_secs = v;
+        }
+        if let Some(v) = ps.reconnect_on_failure {
+            cfg.reconnect_on_failure = v;
+        }
+        if let Some(v) = ps.reconnect_on_failure_delay_secs {
+            cfg.reconnect_on_failure_delay_secs = v;
+        }
+        if let Some(v) = ps.log_privacy {
+            cfg.log_privacy = v;
+        }
+        if let Some(v) = ps.tls_enabled {
+            cfg.tls.enabled = v;
+        }
+        if let Some(v) = ps.auto_detect_ton_npi {
+            cfg.auto_detect_ton_npi = v;
+        }
+        if let Some(v) = ps.send_more_messages_to_send {
+            cfg.send_more_messages_to_send = v;
+        }
+        if let Some(v) = ps.apply_ton_npi_on_unknown {
+            cfg.apply_ton_npi_on_unknown = v;
+        }
+        if let Some(tlvs) = ps.custom_tlvs {
+            cfg.custom_tlvs = tlvs;
+        }
         if let Some(en) = ps.enabled {
             cfg.enabled = en;
+        }
+        for (k, v) in ps.unmapped_fields {
+            warnings.push(format!(
+                "SMPP connector '{cid}': Jasmin-only or unrecognized setting '{k} = {v}' has no direct smsg-rs equivalent and was skipped."
+            ));
         }
         snapshot.smpp_connectors.push(cfg);
     }
@@ -1577,17 +1787,41 @@ fn merge_partial_smpp(dst: &mut PartialSmpp, src: PartialSmpp) {
     take_opt!(submit_throughput);
     take_opt!(system_type);
     take_opt!(addr_range);
+    take_opt!(bind_ton);
+    take_opt!(bind_npi);
+    take_opt!(source_addr);
     take_opt!(source_addr_ton);
     take_opt!(source_addr_npi);
     take_opt!(dest_addr_ton);
     take_opt!(dest_addr_npi);
+    take_opt!(service_type);
+    take_opt!(esm_class);
+    take_opt!(protocol_id);
+    take_opt!(priority_flag);
+    take_opt!(validity_period);
+    take_opt!(replace_if_present_flag);
+    take_opt!(sm_default_msg_id);
+    take_opt!(data_coding);
     take_opt!(dlr_msgid_base);
     take_opt!(requeue_delay_secs);
     take_opt!(dlr_expiry_secs);
     take_opt!(enquire_link_interval_secs);
     take_opt!(bind_timeout_secs);
+    take_opt!(inactivity_timeout_secs);
     take_opt!(response_timeout_secs);
+    take_opt!(pdu_read_timeout_secs);
+    take_opt!(reconnect_on_loss);
+    take_opt!(reconnect_on_loss_delay_secs);
+    take_opt!(reconnect_on_failure);
+    take_opt!(reconnect_on_failure_delay_secs);
+    take_opt!(log_privacy);
+    take_opt!(tls_enabled);
+    take_opt!(auto_detect_ton_npi);
+    take_opt!(send_more_messages_to_send);
+    take_opt!(apply_ton_npi_on_unknown);
+    take_opt!(custom_tlvs);
     take_opt!(enabled);
+    dst.unmapped_fields.extend(src.unmapped_fields);
 }
 
 fn apply_user_kv(pu: &mut PartialUser, key: &str, val: &str) -> Result<()> {
@@ -1717,11 +1951,101 @@ fn apply_user_kv(pu: &mut PartialUser, key: &str, val: &str) -> Result<()> {
                         pu.smpps.ip_allowlist = list;
                     }
                 }
+            } else if parts.len() == 2 {
+                let name = parts[0].trim().to_ascii_lowercase();
+                let v = parts[1].trim();
+                if name == "ip_allowlist" && !is_nd_or_none(v) {
+                    let nets: Result<Vec<IpNet>, _> = v
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::parse)
+                        .collect();
+                    if let Ok(list) = nets
+                        && !list.is_empty()
+                    {
+                        pu.smpps.ip_allowlist = list;
+                    }
+                }
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+fn parse_smpp_ton(raw: &str) -> Option<u8> {
+    let t = raw.trim();
+    if let Ok(v) = t.parse::<u8>() {
+        return Some(v);
+    }
+    match t.to_ascii_uppercase().as_str() {
+        "UNKNOWN" => Some(0),
+        "INTERNATIONAL" => Some(1),
+        "NATIONAL" => Some(2),
+        "NETWORK_SPECIFIC" => Some(3),
+        "SUBSCRIBER_NUMBER" => Some(4),
+        "ALPHANUMERIC" => Some(5),
+        "ABBREVIATED" => Some(6),
+        _ => None,
+    }
+}
+
+fn parse_smpp_npi(raw: &str) -> Option<u8> {
+    let t = raw.trim();
+    if let Ok(v) = t.parse::<u8>() {
+        return Some(v);
+    }
+    match t.to_ascii_uppercase().as_str() {
+        "UNKNOWN" => Some(0),
+        "ISDN" | "ISDN_E164" => Some(1),
+        "DATA" | "DATA_X121" => Some(3),
+        "TELEX" | "TELEX_F69" => Some(4),
+        "LAND_MOBILE" | "LAND_MOBILE_E212" => Some(6),
+        "NATIONAL" => Some(8),
+        "PRIVATE" => Some(9),
+        "ERMES" => Some(10),
+        "INTERNET" | "INTERNET_IP" => Some(14),
+        "WAP_CLIENT_ID" => Some(18),
+        _ => None,
+    }
+}
+
+fn parse_smpp_esm_class(raw: &str) -> Option<u8> {
+    let t = raw.trim();
+    if let Some(hex_str) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return u8::from_str_radix(hex_str, 16).ok();
+    }
+    if let Ok(v) = t.parse::<u8>() {
+        return Some(v);
+    }
+    match t.to_ascii_uppercase().as_str() {
+        "DEFAULT" => Some(0x00),
+        "DATAGRAM" => Some(0x01),
+        "TRANSACTION" => Some(0x02),
+        "STORE_AND_FORWARD" => Some(0x03),
+        _ => None,
+    }
+}
+
+fn parse_smpp_coding(raw: &str) -> Option<u8> {
+    let t = raw.trim();
+    if let Ok(v) = t.parse::<u8>() {
+        return Some(v);
+    }
+    match t.to_ascii_uppercase().as_str() {
+        "DEFAULT" | "GSM0338" | "GSM_0338" => Some(0),
+        "IA5" | "ASCII" => Some(1),
+        "OCTET_UNSPECIFIED" => Some(2),
+        "LATIN1" | "ISO_8859_1" => Some(3),
+        "BINARY" | "OCTET_UNSPECIFIED_COMMON" => Some(4),
+        "JIS" => Some(5),
+        "CYRILLIC" | "ISO_8859_5" => Some(6),
+        "HEBREW" | "ISO_8859_8" => Some(7),
+        "UCS2" | "ISO_10646" => Some(8),
+        "PICTOGRAM" => Some(9),
+        _ => None,
+    }
 }
 
 fn apply_smpp_kv(ps: &mut PartialSmpp, key: &str, val: &str) {
@@ -1736,10 +2060,21 @@ fn apply_smpp_kv(ps: &mut PartialSmpp, key: &str, val: &str) {
         "submit_throughput" => ps.submit_throughput = val.parse().ok(),
         "systype" | "system_type" => ps.system_type = Some(val.to_owned()),
         "addr_range" => ps.addr_range = Some(val.to_owned()),
-        "src_ton" | "source_addr_ton" => ps.source_addr_ton = val.parse().ok(),
-        "src_npi" | "source_addr_npi" => ps.source_addr_npi = val.parse().ok(),
-        "dst_ton" | "dest_addr_ton" => ps.dest_addr_ton = val.parse().ok(),
-        "dst_npi" | "dest_addr_npi" => ps.dest_addr_npi = val.parse().ok(),
+        "bind_ton" => ps.bind_ton = parse_smpp_ton(val),
+        "bind_npi" => ps.bind_npi = parse_smpp_npi(val),
+        "src_addr" | "source_addr" => ps.source_addr = Some(val.to_owned()),
+        "src_ton" | "source_addr_ton" => ps.source_addr_ton = parse_smpp_ton(val),
+        "src_npi" | "source_addr_npi" => ps.source_addr_npi = parse_smpp_npi(val),
+        "dst_ton" | "dest_addr_ton" => ps.dest_addr_ton = parse_smpp_ton(val),
+        "dst_npi" | "dest_addr_npi" => ps.dest_addr_npi = parse_smpp_npi(val),
+        "service_type" => ps.service_type = Some(val.to_owned()),
+        "esm_class" => ps.esm_class = parse_smpp_esm_class(val),
+        "proto_id" | "protocol_id" => ps.protocol_id = val.parse().ok(),
+        "priority" | "priority_flag" => ps.priority_flag = val.parse().ok(),
+        "validity" | "validity_period" => ps.validity_period = Some(val.to_owned()),
+        "ripf" | "replace_if_present_flag" => ps.replace_if_present_flag = val.parse().ok(),
+        "def_msg_id" | "sm_default_msg_id" => ps.sm_default_msg_id = val.parse().ok(),
+        "coding" | "data_coding" => ps.data_coding = parse_smpp_coding(val),
         "dlr_msgid" | "dlr_msgid_base" => {
             if let Ok(v) = val.parse::<u8>() {
                 ps.dlr_msgid_base = DlrMsgIdBase::from_u8(v);
@@ -1747,13 +2082,50 @@ fn apply_smpp_kv(ps: &mut PartialSmpp, key: &str, val: &str) {
         }
         "requeue_delay" | "requeue_delay_secs" => ps.requeue_delay_secs = val.parse().ok(),
         "dlr_expiry" | "dlr_expiry_secs" => ps.dlr_expiry_secs = val.parse().ok(),
-        "elink_interval" | "enquire_link_interval_secs" => {
-            ps.enquire_link_interval_secs = val.parse().ok()
+        "elink_interval" | "enquire_link_interval" | "enquire_link_interval_secs" => {
+            ps.enquire_link_interval_secs = val.parse().ok();
         }
-        "bind_to" | "bind_timeout_secs" => ps.bind_timeout_secs = val.parse().ok(),
-        "res_to" | "response_timeout_secs" => ps.response_timeout_secs = val.parse().ok(),
+        "bind_to" | "bind_timeout" | "bind_timeout_secs" => {
+            ps.bind_timeout_secs = val.parse().ok();
+        }
+        "trx_to" | "inactivity_to" | "inactivity_timeout" | "inactivity_timeout_secs" => {
+            ps.inactivity_timeout_secs = val.parse().ok();
+        }
+        "res_to" | "response_timeout" | "response_timeout_secs" => {
+            ps.response_timeout_secs = val.parse().ok();
+        }
+        "pdu_red_to" | "pdu_read_to" | "pdu_read_timeout" | "pdu_read_timeout_secs" => {
+            ps.pdu_read_timeout_secs = val.parse().ok();
+        }
+        "con_loss_retry" | "reconn_l" | "reconnect_on_loss" => {
+            ps.reconnect_on_loss = parse_bool(val);
+        }
+        "con_loss_delay" | "reconn_l_delay" | "reconnect_on_loss_delay_secs" => {
+            ps.reconnect_on_loss_delay_secs = val.parse().ok();
+        }
+        "con_fail_retry" | "reconn_f" | "reconnect_on_failure" => {
+            ps.reconnect_on_failure = parse_bool(val);
+        }
+        "con_fail_delay" | "reconn_f_delay" | "reconnect_on_failure_delay_secs" => {
+            ps.reconnect_on_failure_delay_secs = val.parse().ok();
+        }
+        "logprivacy" | "log_privacy" => ps.log_privacy = parse_bool(val),
+        "ssl" => ps.tls_enabled = parse_bool(val),
+        "auto_detect_ton_npi" => ps.auto_detect_ton_npi = parse_bool(val),
+        "send_more_messages_to_send" => ps.send_more_messages_to_send = parse_bool(val),
+        "apply_ton_npi_on_unknown" => ps.apply_ton_npi_on_unknown = parse_bool(val),
+        "custom_tlvs" => {
+            if let Ok(tlvs) = serde_json::from_str::<Vec<TlvRule>>(val) {
+                ps.custom_tlvs = Some(tlvs);
+            } else {
+                ps.unmapped_fields.push((key.to_owned(), val.to_owned()));
+            }
+        }
         "enabled" => ps.enabled = parse_bool(val),
-        _ => {}
+        "type" if val.eq_ignore_ascii_case("smppclientconnector") => {}
+        _ => {
+            ps.unmapped_fields.push((key.to_owned(), val.to_owned()));
+        }
     }
 }
 
@@ -2267,6 +2639,38 @@ struct JsonUserInput {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum JsonU8OrStr {
+    Num(u8),
+    Str(String),
+}
+
+impl JsonU8OrStr {
+    fn parse_with(&self, f: impl FnOnce(&str) -> Option<u8>) -> Option<u8> {
+        match self {
+            Self::Num(n) => Some(*n),
+            Self::Str(s) => f(s),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum JsonBoolOrStr {
+    Bool(bool),
+    Str(String),
+}
+
+impl JsonBoolOrStr {
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            Self::Str(s) => parse_bool(s),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct JsonSmppInput {
     cid: String,
     host: String,
@@ -2277,6 +2681,10 @@ struct JsonSmppInput {
     #[serde(default = "default_256_u16")]
     max_window: u16,
     #[serde(default)]
+    tls: Option<SmppTlsConfig>,
+    #[serde(default)]
+    ssl: Option<JsonBoolOrStr>,
+    #[serde(default)]
     username: Option<String>,
     #[serde(default)]
     password: Option<String>,
@@ -2284,10 +2692,88 @@ struct JsonSmppInput {
     bind_mode: Option<String>,
     #[serde(default)]
     submit_throughput: Option<f64>,
+    #[serde(default, alias = "systype")]
+    system_type: Option<String>,
+    #[serde(default)]
+    addr_range: Option<String>,
+    #[serde(default)]
+    bind_ton: Option<JsonU8OrStr>,
+    #[serde(default)]
+    bind_npi: Option<JsonU8OrStr>,
+    #[serde(default, alias = "src_addr")]
+    source_addr: Option<String>,
+    #[serde(default, alias = "src_ton")]
+    source_addr_ton: Option<JsonU8OrStr>,
+    #[serde(default, alias = "src_npi")]
+    source_addr_npi: Option<JsonU8OrStr>,
+    #[serde(default, alias = "dst_ton")]
+    dest_addr_ton: Option<JsonU8OrStr>,
+    #[serde(default, alias = "dst_npi")]
+    dest_addr_npi: Option<JsonU8OrStr>,
+    #[serde(default)]
+    service_type: Option<String>,
+    #[serde(default)]
+    esm_class: Option<JsonU8OrStr>,
+    #[serde(default, alias = "proto_id")]
+    protocol_id: Option<u8>,
+    #[serde(default, alias = "priority")]
+    priority_flag: Option<u8>,
+    #[serde(default, alias = "validity")]
+    validity_period: Option<String>,
+    #[serde(default, alias = "ripf")]
+    replace_if_present_flag: Option<u8>,
+    #[serde(default, alias = "def_msg_id")]
+    sm_default_msg_id: Option<u8>,
+    #[serde(default, alias = "coding")]
+    data_coding: Option<JsonU8OrStr>,
+    #[serde(default, alias = "bind_to", alias = "bind_timeout")]
+    bind_timeout_secs: Option<u64>,
+    #[serde(default, alias = "elink_interval", alias = "enquire_link_interval")]
+    enquire_link_interval_secs: Option<u64>,
+    #[serde(
+        default,
+        alias = "trx_to",
+        alias = "inactivity_to",
+        alias = "inactivity_timeout"
+    )]
+    inactivity_timeout_secs: Option<u64>,
+    #[serde(default, alias = "res_to", alias = "response_timeout")]
+    response_timeout_secs: Option<u64>,
+    #[serde(
+        default,
+        alias = "pdu_red_to",
+        alias = "pdu_read_to",
+        alias = "pdu_read_timeout"
+    )]
+    pdu_read_timeout_secs: Option<u64>,
+    #[serde(default, alias = "con_loss_retry", alias = "reconn_l")]
+    reconnect_on_loss: Option<JsonBoolOrStr>,
+    #[serde(default, alias = "con_loss_delay", alias = "reconn_l_delay")]
+    reconnect_on_loss_delay_secs: Option<u64>,
+    #[serde(default, alias = "con_fail_retry", alias = "reconn_f")]
+    reconnect_on_failure: Option<JsonBoolOrStr>,
+    #[serde(default, alias = "con_fail_delay", alias = "reconn_f_delay")]
+    reconnect_on_failure_delay_secs: Option<u64>,
+    #[serde(default, alias = "requeue_delay")]
+    requeue_delay_secs: Option<u64>,
+    #[serde(default, alias = "dlr_expiry")]
+    dlr_expiry_secs: Option<u64>,
     #[serde(default, alias = "dlr_msgid")]
     dlr_msgid_base: Option<u8>,
+    #[serde(default, alias = "logprivacy")]
+    log_privacy: Option<JsonBoolOrStr>,
+    #[serde(default)]
+    auto_detect_ton_npi: Option<bool>,
+    #[serde(default)]
+    send_more_messages_to_send: Option<bool>,
+    #[serde(default)]
+    apply_ton_npi_on_unknown: Option<bool>,
+    #[serde(default)]
+    custom_tlvs: Option<Vec<TlvRule>>,
     #[serde(default = "default_true")]
     enabled: bool,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 fn default_smpp_port() -> u16 {
@@ -2532,9 +3018,15 @@ fn parse_jasmin_json(text: &str) -> Result<JasminMigrationReport> {
 
     for c in parsed.smpp_connectors {
         let cid = Cid::new(&c.cid)?;
-        let mut cfg = SmppClientConfig::new(cid, c.host, c.port);
+        let mut cfg = SmppClientConfig::new(cid.clone(), c.host, c.port);
         cfg.binds = c.binds.max(1);
         cfg.max_window = c.max_window.max(1);
+        if let Some(tls) = c.tls {
+            cfg.tls = tls;
+        }
+        if let Some(ssl) = c.ssl.and_then(|v| v.as_bool()) {
+            cfg.tls.enabled = ssl;
+        }
         if let Some(u) = c.username {
             cfg.username = CompactString::new(u);
         }
@@ -2547,10 +3039,128 @@ fn parse_jasmin_json(text: &str) -> Result<JasminMigrationReport> {
         if let Some(t) = c.submit_throughput {
             cfg.submit_throughput = t;
         }
+        if let Some(st) = c.system_type {
+            cfg.system_type = if is_nd_or_none(&st) {
+                CompactString::default()
+            } else {
+                CompactString::new(st)
+            };
+        }
+        if let Some(ar) = c.addr_range {
+            cfg.addr_range = (!is_nd_or_none(&ar)).then(|| CompactString::new(ar));
+        }
+        if let Some(v) = c.bind_ton.and_then(|v| v.parse_with(parse_smpp_ton)) {
+            cfg.bind_ton = v;
+        }
+        if let Some(v) = c.bind_npi.and_then(|v| v.parse_with(parse_smpp_npi)) {
+            cfg.bind_npi = v;
+        }
+        if let Some(sa) = c.source_addr {
+            cfg.source_addr = (!is_nd_or_none(&sa)).then(|| CompactString::new(sa));
+        }
+        if let Some(v) = c.source_addr_ton.and_then(|v| v.parse_with(parse_smpp_ton)) {
+            cfg.source_addr_ton = v;
+        }
+        if let Some(v) = c.source_addr_npi.and_then(|v| v.parse_with(parse_smpp_npi)) {
+            cfg.source_addr_npi = v;
+        }
+        if let Some(v) = c.dest_addr_ton.and_then(|v| v.parse_with(parse_smpp_ton)) {
+            cfg.dest_addr_ton = v;
+        }
+        if let Some(v) = c.dest_addr_npi.and_then(|v| v.parse_with(parse_smpp_npi)) {
+            cfg.dest_addr_npi = v;
+        }
+        if let Some(st) = c.service_type {
+            cfg.service_type = if is_nd_or_none(&st) {
+                CompactString::default()
+            } else {
+                CompactString::new(st)
+            };
+        }
+        if let Some(v) = c.esm_class.and_then(|v| v.parse_with(parse_smpp_esm_class)) {
+            cfg.esm_class = v;
+        }
+        if let Some(v) = c.protocol_id {
+            cfg.protocol_id = v;
+        }
+        if let Some(v) = c.priority_flag {
+            cfg.priority_flag = v;
+        }
+        if let Some(vp) = c.validity_period {
+            cfg.validity_period = (!is_nd_or_none(&vp)).then(|| CompactString::new(vp));
+        }
+        if let Some(v) = c.replace_if_present_flag {
+            cfg.replace_if_present_flag = v;
+        }
+        if let Some(v) = c.sm_default_msg_id {
+            cfg.sm_default_msg_id = v;
+        }
+        if let Some(v) = c.data_coding.and_then(|v| v.parse_with(parse_smpp_coding)) {
+            cfg.data_coding = v;
+        }
+        if let Some(v) = c.bind_timeout_secs {
+            cfg.bind_timeout_secs = v;
+        }
+        if let Some(v) = c.enquire_link_interval_secs {
+            cfg.enquire_link_interval_secs = v;
+        }
+        if let Some(v) = c.inactivity_timeout_secs {
+            cfg.inactivity_timeout_secs = v;
+        }
+        if let Some(v) = c.response_timeout_secs {
+            cfg.response_timeout_secs = v;
+        }
+        if let Some(v) = c.pdu_read_timeout_secs {
+            cfg.pdu_read_timeout_secs = v;
+        }
+        if let Some(v) = c.reconnect_on_loss.and_then(|v| v.as_bool()) {
+            cfg.reconnect_on_loss = v;
+        }
+        if let Some(v) = c.reconnect_on_loss_delay_secs {
+            cfg.reconnect_on_loss_delay_secs = v;
+        }
+        if let Some(v) = c.reconnect_on_failure.and_then(|v| v.as_bool()) {
+            cfg.reconnect_on_failure = v;
+        }
+        if let Some(v) = c.reconnect_on_failure_delay_secs {
+            cfg.reconnect_on_failure_delay_secs = v;
+        }
+        if let Some(v) = c.requeue_delay_secs {
+            cfg.requeue_delay_secs = v;
+        }
+        if let Some(v) = c.dlr_expiry_secs {
+            cfg.dlr_expiry_secs = v;
+        }
         if let Some(base) = c.dlr_msgid_base {
             cfg.dlr_msgid_base = DlrMsgIdBase::from_u8(base).unwrap_or(DlrMsgIdBase::Same);
         }
+        if let Some(v) = c.log_privacy.and_then(|v| v.as_bool()) {
+            cfg.log_privacy = v;
+        }
+        if let Some(v) = c.auto_detect_ton_npi {
+            cfg.auto_detect_ton_npi = v;
+        }
+        if let Some(v) = c.send_more_messages_to_send {
+            cfg.send_more_messages_to_send = v;
+        }
+        if let Some(v) = c.apply_ton_npi_on_unknown {
+            cfg.apply_ton_npi_on_unknown = v;
+        }
+        if let Some(tlvs) = c.custom_tlvs {
+            cfg.custom_tlvs = tlvs;
+        }
         cfg.enabled = c.enabled;
+        for (k, v) in c.extra {
+            if k.eq_ignore_ascii_case("type")
+                && v.as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("smppclientconnector"))
+            {
+                continue;
+            }
+            warnings.push(format!(
+                "SMPP connector '{cid}': Jasmin-only or unrecognized field '{k}' ({v}) has no direct smsg-rs equivalent and was skipped."
+            ));
+        }
         snapshot.smpp_connectors.push(cfg);
     }
 
@@ -2691,6 +3301,32 @@ fn parse_jasmin_json(text: &str) -> Result<JasminMigrationReport> {
 
 // ── Rendering & CLI entrypoints ──────────────────────────────────────────────
 
+/// Writes a sensitive config or snapshot file with owner-only `0o600` permissions on Unix.
+fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true).mode(0o600);
+        let mut file = opts
+            .open(path)
+            .with_context(|| format!("failed to open '{}' for writing", path.display()))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to set 0600 permissions on '{}'", path.display()))?;
+        file.write_all(contents)
+            .with_context(|| format!("failed to write '{}'", path.display()))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, contents)
+            .with_context(|| format!("failed to write '{}'", path.display()))?;
+        Ok(())
+    }
+}
+
 /// Renders a migrated [`ConfigSnapshot`] as either TOML (`AppConfig` with `[bootstrap]`) or JSON.
 pub fn render_migrated_output(
     report: &JasminMigrationReport,
@@ -2703,6 +3339,7 @@ pub fn render_migrated_output(
             Ok(out)
         }
         OutputFormat::Toml => {
+            let (bootstrap, toml_warnings) = report.snapshot.to_bootstrap_config();
             let app_cfg = AppConfig {
                 mode: "standalone".to_owned(),
                 data_dir: std::path::PathBuf::from("/var/lib/smsg"),
@@ -2715,11 +3352,12 @@ pub fn render_migrated_output(
                 },
                 cluster: None,
                 security: Default::default(),
+                trusted_proxies: Vec::new(),
                 compat: Default::default(),
                 logging: Default::default(),
                 cdr: Default::default(),
                 telemetry: Default::default(),
-                bootstrap: report.snapshot.to_bootstrap_config(),
+                bootstrap,
             };
             let body = toml::to_string_pretty(&app_cfg)
                 .context("failed to serialize migrated config to TOML")?;
@@ -2727,10 +3365,13 @@ pub fn render_migrated_output(
                 "# Generated by `smsg migrate jasmin` — review secrets/admin token before production use.\n\
                  # Legacy MD5 passwords (`md5:...`) are preserved as PasswordHash::LegacyMd5 and auto-upgraded to Argon2id on first login.\n",
             );
-            for w in &report.warnings {
-                header.push_str("# WARNING: ");
-                header.push_str(&w.replace('\n', " "));
-                header.push('\n');
+            let mut seen_warnings = HashSet::new();
+            for w in report.warnings.iter().chain(toml_warnings.iter()) {
+                if seen_warnings.insert(w.as_str()) {
+                    header.push_str("# WARNING: ");
+                    header.push_str(&w.replace('\n', " "));
+                    header.push('\n');
+                }
             }
             header.push('\n');
             header.push_str(&body);
@@ -2748,7 +3389,11 @@ pub fn cmd_migrate_jasmin(
     let raw = std::fs::read(input)
         .with_context(|| format!("failed to read Jasmin export '{}'", input.display()))?;
     let out_fmt = OutputFormat::resolve(format, output)?;
-    let report = parse_jasmin_export(&raw, Some(input))?;
+    let mut report = parse_jasmin_export(&raw, Some(input))?;
+    if out_fmt == OutputFormat::Toml {
+        let (_, toml_warnings) = report.snapshot.to_bootstrap_config();
+        report.warnings.extend(toml_warnings);
+    }
     let rendered = render_migrated_output(&report, out_fmt)?;
 
     if let Some(parent) = output.parent()
@@ -2756,7 +3401,7 @@ pub fn cmd_migrate_jasmin(
     {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(output, rendered)
+    write_secret_file(output, rendered.as_bytes())
         .with_context(|| format!("failed to write migrated output '{}'", output.display()))?;
 
     let s = &report.snapshot;
@@ -2784,12 +3429,13 @@ pub fn cmd_migrate_jasmin(
 /// Opens the configured `AnyConfigStore` directly (SQLite for standalone, PostgreSQL+NATS for cluster).
 pub async fn open_config_store(app_cfg: &AppConfig) -> Result<Arc<AnyConfigStore>> {
     if app_cfg.mode == "cluster" {
-        let cluster_cfg = app_cfg
+        let cluster_section = app_cfg
             .cluster
             .as_ref()
-            .context("mode = \"cluster\" requires [cluster] configuration")?
-            .to_store_config();
-        let stores = connect_cluster_stores(&cluster_cfg)
+            .context("mode = \"cluster\" requires [cluster] configuration")?;
+        let cluster_cfg = cluster_section.to_store_config();
+        let nats_cfg = cluster_section.to_nats_client_config();
+        let stores = connect_cluster_stores_with_nats(&cluster_cfg, &nats_cfg)
             .await
             .context("failed to connect to cluster PostgreSQL/NATS config store")?;
         Ok(AnyConfigStore::cluster(stores.config_store))
@@ -3104,7 +3750,7 @@ pub async fn cmd_config_export(config_path: &Path, output_path: &Path) -> Result
         {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(output_path, &json)
+        write_secret_file(output_path, json.as_bytes())
             .with_context(|| format!("failed to write snapshot '{}'", output_path.display()))?;
         println!(
             "Exported {} groups, {} users, {} smpp_connectors, {} http_connectors, {} filters, {} mt_routes, {} mo_routes, {} mt_interceptors, {} mo_interceptors -> {}",
@@ -3731,6 +4377,281 @@ weights 70;30
                 WeightedTarget::new(MoConnectorRef::Http(Cid::new("hook_v1").unwrap()), 90),
                 WeightedTarget::new(MoConnectorRef::Smpps("esme1".into()), 10),
             ])
+        );
+    }
+
+    #[test]
+    fn migrate_jasmin_preserves_all_smpp_fields_and_warns_on_jasmin_only_keys() {
+        let jcli_dump = r#"
+jcli : smppccm -s full_carrier
+cid full_carrier
+host 10.20.30.40
+port 2779
+username carrier_u
+password carrier_p
+bind transceiver
+systype VMA
+addr_range ^628
+bind_ton 1
+bind_npi 1
+src_addr ACME
+src_ton ALPHANUMERIC
+src_npi UNKNOWN
+dst_ton INTERNATIONAL
+dst_npi ISDN
+service_type CMT
+esm_class STORE_AND_FORWARD
+proto_id 12
+priority 2
+validity 000001000000000R
+ripf 1
+def_msg_id 3
+coding UCS2
+bind_to 45
+elink_interval 25
+trx_to 600
+res_to 90
+pdu_red_to 15
+con_loss_retry yes
+con_loss_delay 12
+con_fail_retry no
+con_fail_delay 30
+requeue_delay 45
+dlr_expiry 43200
+dlr_msgid 2
+logprivacy no
+ssl yes
+logfile /var/log/jasmin/full_carrier.log
+logrotate midnight
+"#;
+        let report = parse_jasmin_export(jcli_dump.as_bytes(), None).expect("parse jcli smppccm");
+        assert_eq!(report.snapshot.smpp_connectors.len(), 1);
+        let c = &report.snapshot.smpp_connectors[0];
+        assert_eq!(c.cid.as_str(), "full_carrier");
+        assert_eq!(c.host, "10.20.30.40");
+        assert_eq!(c.port, 2779);
+        assert_eq!(c.system_type.as_str(), "VMA");
+        assert_eq!(c.addr_range.as_deref(), Some("^628"));
+        assert_eq!(c.bind_ton, 1);
+        assert_eq!(c.bind_npi, 1);
+        assert_eq!(c.source_addr.as_deref(), Some("ACME"));
+        assert_eq!(c.source_addr_ton, 5);
+        assert_eq!(c.source_addr_npi, 0);
+        assert_eq!(c.dest_addr_ton, 1);
+        assert_eq!(c.dest_addr_npi, 1);
+        assert_eq!(c.service_type.as_str(), "CMT");
+        assert_eq!(c.esm_class, 0x03);
+        assert_eq!(c.protocol_id, 12);
+        assert_eq!(c.priority_flag, 2);
+        assert_eq!(c.validity_period.as_deref(), Some("000001000000000R"));
+        assert_eq!(c.replace_if_present_flag, 1);
+        assert_eq!(c.sm_default_msg_id, 3);
+        assert_eq!(c.data_coding, 8);
+        assert_eq!(c.bind_timeout_secs, 45);
+        assert_eq!(c.enquire_link_interval_secs, 25);
+        assert_eq!(c.inactivity_timeout_secs, 600);
+        assert_eq!(c.response_timeout_secs, 90);
+        assert_eq!(c.pdu_read_timeout_secs, 15);
+        assert!(c.reconnect_on_loss);
+        assert_eq!(c.reconnect_on_loss_delay_secs, 12);
+        assert!(!c.reconnect_on_failure);
+        assert_eq!(c.reconnect_on_failure_delay_secs, 30);
+        assert_eq!(c.requeue_delay_secs, 45);
+        assert_eq!(c.dlr_expiry_secs, 43_200);
+        assert_eq!(c.dlr_msgid_base, DlrMsgIdBase::RespDecDlrHex);
+        assert!(!c.log_privacy);
+        assert!(c.tls.enabled);
+        assert!(
+            report.warnings.iter().any(|w| w.contains("logfile")),
+            "expected warning for Jasmin-only logfile, got: {:?}",
+            report.warnings
+        );
+        assert!(
+            report.warnings.iter().any(|w| w.contains("logrotate")),
+            "expected warning for Jasmin-only logrotate, got: {:?}",
+            report.warnings
+        );
+
+        // Same fields via structured JSON export (including custom_tlvs and Jasmin-only key warning).
+        let json_export = serde_json::json!({
+            "smpp_connectors": [{
+                "cid": "json_carrier",
+                "host": "smsc.example.net",
+                "port": 2776,
+                "systype": "SMPP",
+                "addr_range": "^1",
+                "bind_ton": "INTERNATIONAL",
+                "bind_npi": "ISDN",
+                "src_addr": "BANK",
+                "src_ton": 5,
+                "src_npi": 0,
+                "dst_ton": 1,
+                "dst_npi": 1,
+                "service_type": "OTP",
+                "esm_class": 2,
+                "proto_id": 7,
+                "priority": 3,
+                "validity": "000000020000000R",
+                "ripf": 1,
+                "def_msg_id": 4,
+                "coding": 8,
+                "bind_to": 40,
+                "elink_interval": 20,
+                "trx_to": 400,
+                "res_to": 80,
+                "pdu_red_to": 12,
+                "con_loss_retry": "no",
+                "con_loss_delay": 15,
+                "con_fail_retry": true,
+                "con_fail_delay": 25,
+                "requeue_delay": 60,
+                "dlr_expiry": 3600,
+                "logprivacy": false,
+                "custom_tlvs": [{
+                    "tag": 5121,
+                    "value_type": "OctetString",
+                    "max_length": 32,
+                    "required": false
+                }],
+                "loglevel": 20
+            }]
+        });
+        let jreport = parse_jasmin_export(
+            serde_json::to_vec(&json_export).unwrap().as_slice(),
+            Some(Path::new("export.json")),
+        )
+        .expect("parse json smpp");
+        let jc = &jreport.snapshot.smpp_connectors[0];
+        assert_eq!(jc.system_type.as_str(), "SMPP");
+        assert_eq!(jc.bind_ton, 1);
+        assert_eq!(jc.bind_npi, 1);
+        assert_eq!(jc.source_addr.as_deref(), Some("BANK"));
+        assert_eq!(jc.source_addr_ton, 5);
+        assert_eq!(jc.esm_class, 2);
+        assert_eq!(jc.protocol_id, 7);
+        assert_eq!(jc.priority_flag, 3);
+        assert_eq!(jc.validity_period.as_deref(), Some("000000020000000R"));
+        assert_eq!(jc.replace_if_present_flag, 1);
+        assert_eq!(jc.sm_default_msg_id, 4);
+        assert_eq!(jc.data_coding, 8);
+        assert_eq!(jc.inactivity_timeout_secs, 400);
+        assert_eq!(jc.pdu_read_timeout_secs, 12);
+        assert!(!jc.reconnect_on_loss);
+        assert_eq!(jc.reconnect_on_loss_delay_secs, 15);
+        assert!(jc.reconnect_on_failure);
+        assert_eq!(jc.reconnect_on_failure_delay_secs, 25);
+        assert!(!jc.log_privacy);
+        assert_eq!(jc.custom_tlvs.len(), 1);
+        assert_eq!(jc.custom_tlvs[0].tag, 0x1401);
+        assert!(
+            jreport.warnings.iter().any(|w| w.contains("loglevel")),
+            "expected Jasmin-only warning for loglevel, got: {:?}",
+            jreport.warnings
+        );
+    }
+
+    #[test]
+    fn to_bootstrap_config_warns_about_omitted_fields_and_missing_password_notes_jcli_hides_passwords()
+     {
+        let dump = r#"
+jcli : group -l
+#Group id
+#default
+Total Groups: 1
+
+jcli : user -s u_restricted
+uid u_restricted
+gid default
+username restricted
+mt_messaging_cred authorization http_bulk True
+mt_messaging_cred valuefilter dst_addr ^628
+mt_messaging_cred defaultvalue src_addr BRAND
+smpps_cred authorization bind False
+smpps_cred ip_allowlist 10.0.0.0/8
+
+jcli : smppccm -s c_custom
+cid c_custom
+host 10.0.0.5
+port 2775
+src_ton 5
+bind_to 45
+"#;
+        let report = parse_jasmin_export(dump.as_bytes(), None).expect("parse dump");
+
+        // Missing password warning must accurately note that jcli hides passwords.
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("hides passwords") && !w.contains("use `user -s")),
+            "expected accurate jcli password warning, got: {:?}",
+            report.warnings
+        );
+
+        let (_, toml_warnings) = report.snapshot.to_bootstrap_config();
+        assert!(
+            toml_warnings.iter().any(|w| w.contains("u_restricted")
+                && w.contains("mt.authorizations")
+                && w.contains("mt.value_filters")
+                && w.contains("mt.defaults")
+                && w.contains("smpps.bind")
+                && w.contains("smpps.ip_allowlist")
+                && w.contains("--format json")),
+            "expected user omission warning pointing to --format json, got: {:?}",
+            toml_warnings
+        );
+        assert!(
+            toml_warnings.iter().any(|w| w.contains("c_custom")
+                && w.contains("TON/NPI")
+                && w.contains("timers/reconnect")
+                && w.contains("--format json")),
+            "expected connector omission warning pointing to --format json, got: {:?}",
+            toml_warnings
+        );
+
+        let rendered_toml = render_migrated_output(&report, OutputFormat::Toml).unwrap();
+        assert!(rendered_toml.contains("# WARNING:"));
+        assert!(rendered_toml.contains("--format json"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exported_config_and_migrated_files_have_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. `cmd_migrate_jasmin` writes output with mode 0o600.
+        let dump_in = dir.path().join("jasmin.txt");
+        std::fs::write(&dump_in, "#Group id\n#default\nTotal Groups: 1\n").unwrap();
+        let migrated_out = dir.path().join("migrated.json");
+        cmd_migrate_jasmin(&dump_in, &migrated_out, Some("json")).expect("migrate jasmin");
+        let mode = std::fs::metadata(&migrated_out)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "migrated output must have 0600 permissions");
+
+        // 2. `cmd_config_export` writes output with mode 0o600.
+        let data_dir = dir.path().join("data");
+        let cfg_path = dir.path().join("smsg.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "mode = \"standalone\"\ndata_dir = {:?}\n[admin]\ninsecure_dev_admin = true\n",
+                data_dir
+            ),
+        )
+        .unwrap();
+        let export_out = dir.path().join("snapshot.json");
+        cmd_config_export(&cfg_path, &export_out)
+            .await
+            .expect("config export");
+        let export_mode = std::fs::metadata(&export_out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            export_mode, 0o600,
+            "exported snapshot must have 0600 permissions"
         );
     }
 }

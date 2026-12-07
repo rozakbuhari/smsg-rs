@@ -23,10 +23,9 @@ bind = "0.0.0.0:50051"
 # Bind Admin API/UI to loopback by default; only bind to a private interface
 # inside an isolated VPC/mesh behind mTLS/NetworkPolicy if remote access is needed.
 bind = "127.0.0.1:8991"
-# MUST override in production via SMSG_ADMIN_TOKEN environment variable (never
-# ship a static secret in version-controlled config). Placeholder kept non-empty
-# only so offline `smsg config check` validation succeeds without env vars.
-token = "REPLACE_VIA_SMSG_ADMIN_TOKEN_ENV"
+# MUST be injected in production via SMSG_ADMIN_TOKEN environment variable (never
+# ship a static or placeholder secret in version-controlled config).
+# token = ""
 insecure_dev_admin = false
 
 [cluster]

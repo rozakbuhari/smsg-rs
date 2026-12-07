@@ -107,7 +107,7 @@ jobs:
         uses: azure/setup-helm@v5
       - name: Lint and render Helm chart
         run: |
-          helm lint deploy/helm/smsg-rs
-          helm template smsg deploy/helm/smsg-rs > /dev/null
+          helm lint deploy/helm/smsg-rs --set secrets.allowInsecureDefaults=true
+          helm template smsg deploy/helm/smsg-rs --set secrets.allowInsecureDefaults=true > /dev/null
       - name: Validate Grafana dashboard JSON
         run: python3 -m json.tool deploy/grafana/smsg-overview.json > /dev/null
