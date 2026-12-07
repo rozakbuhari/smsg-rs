@@ -23,13 +23,21 @@ description: Public roadmap for smsg-rs from v0.5.3 through v1.0.0 LTS, includin
 ## Milestone Overview
 
 ```mermaid
-flowchart LR
-    V053["v0.5.3\nTruth-in-Docs & Repo Polish"] --> V060["v0.6.0\nFoundations Freeze & API v2"]
-    V060 --> V070["v0.7.0\nHTTP MT Egress & QBR"]
-    V070 --> V080["v0.8.0\nAnti-AIT & Compliance"]
-    V080 --> V090["v0.9.0\nRBAC, Live Tap & SDKs"]
-    V090 --> V100["v1.0.0\nLTS Freeze & Soak Cert"]
-    V100 --> V110["v1.1+\nLCR, Multi-Tenant & Extensions"]
+flowchart TB
+    subgraph P1["Phase 1 — Foundations & Hybrid Reach"]
+        direction LR
+        V053["v0.5.3 (Current)<br/>Truth-in-Docs & Polish"] --> V060["v0.6.0<br/>Foundations Freeze & API v2"]
+        V060 --> V070["v0.7.0<br/>HTTP MT Egress & QBR"]
+    end
+
+    subgraph P2["Phase 2 — Compliance, Ops & LTS"]
+        direction LR
+        V080["v0.8.0<br/>Anti-AIT & Compliance"] --> V090["v0.9.0<br/>RBAC, Live Tap & SDKs"]
+        V090 --> V100["v1.0.0 LTS<br/>Stability Freeze & Soak Cert"]
+    end
+
+    V070 --> V080
+    V100 --> V110["v1.1+<br/>LCR, Multi-Tenant & Extensions"]
 ```
 
 ---

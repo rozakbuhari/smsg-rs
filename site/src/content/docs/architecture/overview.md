@@ -8,34 +8,36 @@ description: High-level architecture of smsg-rs v0.5.3 covering system topology,
 ## System Topology
 
 ```mermaid
-flowchart LR
-    subgraph Clients["Client Ingress"]
-        HTTP["Legacy HTTP :1401\n/send /rate /balance /ping /metrics"]
-        REST["REST & v2 HTTP :1402\n/secure/* & /v2/messages"]
-        GRPC["gRPC v2 :50051\nUnary / Batch / StreamSubmit"]
-        SMPP["SMPP v3.4/v5.0 :2775\n(Optional TLS :2776)"]
+flowchart TB
+    subgraph Ingress["1. Client Ingress"]
+        HTTP["HTTP :1401 · REST & v2 :1402<br/>/send · /secure/* · /v2/messages"]
+        PROTO["gRPC v2 :50051 · SMPP :2775/2776<br/>StreamSubmit · v3.4/v5.0 + TLS"]
     end
 
-    subgraph Engine["smsg Node (Stateless Ingress + Fenced Egress)"]
-        PIPE["9-Step MT Pipeline\nAuthCache -> Encode/Split -> GCRA -> Webhook -> Compiled Router -> Ledger"]
-        HA["ConnectorLeaseController\nFenced KV Slot Leases & Auto-Rebalance"]
-        DLR["DLR & MO Engine\nRace-Free Rendezvous + Any-Order MO Reassembly"]
+    PIPE["2. 9-Step MT Pipeline<br/>AuthCache → Encode/Split → GCRA → Webhook → Router → Ledger"]
+
+    subgraph Storage["3. Pluggable Storage Backbone"]
+        SA["Standalone Mode<br/>fjall Rotating WAL + SQLite"]
+        CL["Cluster Mode<br/>NATS JetStream + PostgreSQL"]
     end
 
-    subgraph Storage["Pluggable Storage Backbone"]
-        SA["Standalone Mode\nfjall Rotating WAL + SQLite"]
-        CL["Cluster Mode\nNATS JetStream + PostgreSQL"]
+    subgraph Egress["4. Fenced Egress & Upstream Carriers"]
+        HA["ConnectorLeaseController<br/>Fenced KV Slot Leases & Auto-Rebalance"]
+        SMSC["Multi-Bind SMPP SMSCs<br/>(v3.4 / v5.0 + TLS)"]
+        HA --> SMSC
     end
 
-    subgraph Upstream["Upstream & Callbacks"]
-        SMSC["Multi-Bind SMPP SMSCs"]
-        WH["HTTP DLR / MO Webhooks\n(SSRF-Guarded, HMAC-SHA256)"]
+    subgraph Return["5. DLR & MO Return Path"]
+        DLR["DLR & MO Engine<br/>Race-Free Rendezvous & MO Reassembly"]
+        WH["HTTP Webhooks<br/>SSRF-Guarded · HMAC-SHA256"]
+        ESME["Downstream ESMEs<br/>SMPP deliver_sm / MO"]
+        DLR --> WH & ESME
     end
 
-    HTTP & REST & GRPC & SMPP --> PIPE
+    HTTP & PROTO --> PIPE
     PIPE --> SA & CL
-    SA & CL --> HA --> SMSC --> DLR
-    DLR --> WH & SMPP
+    SA & CL --> HA
+    SMSC --> DLR
 ```
 
 ---

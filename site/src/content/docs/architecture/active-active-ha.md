@@ -15,20 +15,20 @@ Every configured upstream SMPP connector with `binds = N` exposes `N` discrete s
 
 ```mermaid
 sequenceDiagram
-    participant N1 as smsg-1 (Owner)
-    participant KV as NATS KV (SMSG_LEASES)
-    participant N2 as smsg-2 (Standby)
-    participant SMSC as Upstream SMSC (max_binds=1)
+    participant N1 as smsg-1<br/>(Owner)
+    participant KV as NATS KV<br/>(SMSG_LEASES)
+    participant N2 as smsg-2<br/>(Standby)
+    participant SMSC as Upstream SMSC<br/>(max_binds=1)
 
     Note over N1,SMSC: Graceful rolling deploy (SIGTERM on smsg-1)
-    N1->>SMSC: unbind (wait for unbind_resp)
+    N1->>SMSC: unbind (await unbind_resp)
     SMSC-->>N1: unbind_resp (ESME_ROK)
-    N1->>KV: CAS delete lease(cid, slot=0)
-    KV-->>N2: KV watch delete event
-    N2->>KV: CAS create lease(cid, slot=0)
+    N1->>KV: CAS delete<br/>lease(cid, 0)
+    KV-->>N2: KV watch<br/>delete event
+    N2->>KV: CAS create<br/>lease(cid, 0)
     N2->>SMSC: bind_transceiver
-    SMSC-->>N2: bind_transceiver_resp (ESME_ROK)
-    Note over N2,SMSC: Total takeover ~13 ms · ESME_RALYBND = 0
+    SMSC-->>N2: bind_transceiver_resp<br/>(ESME_ROK)
+    Note over N2,SMSC: Takeover ~13 ms<br/>ESME_RALYBND = 0
 ```
 
 ### Strict Unbind-Before-Release

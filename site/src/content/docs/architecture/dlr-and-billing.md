@@ -24,10 +24,10 @@ Both `StandaloneDlrStore` (hourly-sharded `fjall` keyspaces) and `ClusterDlrStor
 
 ```mermaid
 stateDiagram-v2
-    [*] --> EarlyReceipts: deliver_sm arrives FIRST\n(buffers up to 8 receipts)
-    [*] --> Registered: submit_sm_resp arrives FIRST\n(stores DlrOrigin)
-    EarlyReceipts --> Dispatched: submit_sm_resp registers DlrOrigin\n(replays buffered receipts immediately)
-    Registered --> Dispatched: terminal deliver_sm arrives\n(atomic CAS prevents duplicate fan-out)
+    [*] --> EarlyReceipts: deliver_sm arrives FIRST<br/>(buffers up to 8 receipts)
+    [*] --> Registered: submit_sm_resp arrives FIRST<br/>(stores DlrOrigin)
+    EarlyReceipts --> Dispatched: submit_sm_resp registers DlrOrigin<br/>(replays buffered receipts immediately)
+    Registered --> Dispatched: terminal deliver_sm arrives<br/>(atomic CAS prevents duplicate fan-out)
     Dispatched --> [*]: duplicate receipts ignored
 ```
 

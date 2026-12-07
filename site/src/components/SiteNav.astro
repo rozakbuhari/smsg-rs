@@ -28,10 +28,45 @@ const { active = 'home' } = Astro.props;
         type="button"
         class="noc-theme-btn"
         id="noc-theme-toggle"
-        aria-label="Toggle color theme"
-        title="Toggle dark / light theme"
+        aria-label="Switch to light theme"
+        title="Switch to light theme"
       >
-        <span class="noc-theme-icon" aria-hidden="true">◐</span>
+        <svg
+          class="noc-theme-icon noc-icon-sun"
+          viewBox="0 0 24 24"
+          width="17"
+          height="17"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <circle cx="12" cy="12" r="4"></circle>
+          <path d="M12 2v2"></path>
+          <path d="M12 20v2"></path>
+          <path d="m4.93 4.93 1.41 1.41"></path>
+          <path d="m17.66 17.66 1.41 1.41"></path>
+          <path d="M2 12h2"></path>
+          <path d="M20 12h2"></path>
+          <path d="m6.34 17.66-1.41 1.41"></path>
+          <path d="m19.07 4.93-1.41 1.41"></path>
+        </svg>
+        <svg
+          class="noc-theme-icon noc-icon-moon"
+          viewBox="0 0 24 24"
+          width="17"
+          height="17"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+        </svg>
       </button>
       <a
         href="https://github.com/rozakbuhari/smsg-rs"
@@ -126,23 +161,46 @@ const { active = 'home' } = Astro.props;
   }
 
   .noc-theme-btn {
-    width: 34px;
-    height: 34px;
+    width: 36px;
+    height: 36px;
+    padding: 0;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     border-radius: 0.5rem;
     background: var(--noc-surface);
-    border: 1px solid var(--noc-border);
+    border: 1px solid var(--noc-border-strong);
     color: var(--noc-text-muted);
     cursor: pointer;
-    font-size: 1rem;
-    transition: border-color 0.15s ease, color 0.15s ease;
+    line-height: 1;
+    transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
   }
 
   .noc-theme-btn:hover {
     border-color: var(--noc-amber);
-    color: var(--noc-text);
+    color: var(--noc-amber);
+  }
+
+  .noc-theme-btn:focus-visible {
+    outline: 2px solid var(--noc-amber);
+    outline-offset: 2px;
+  }
+
+  .noc-theme-icon {
+    display: none;
+    width: 17px;
+    height: 17px;
+    flex-shrink: 0;
+  }
+
+  /* In dark mode, show the Sun icon (click to switch to light); in light mode, show Moon */
+  :global(:root:not([data-theme='light'])) .noc-icon-sun,
+  :global(:root[data-theme='dark']) .noc-icon-sun {
+    display: block;
+  }
+
+  :global(:root[data-theme='light']) .noc-icon-moon {
+    display: block;
   }
 
   .noc-gh-btn {
@@ -174,16 +232,24 @@ const { active = 'home' } = Astro.props;
 <script>
   const btn = document.getElementById('noc-theme-toggle');
   const root = document.documentElement;
+
+  const syncThemeUi = (theme: string) => {
+    const label = theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme';
+    if (btn) {
+      btn.setAttribute('aria-label', label);
+      btn.setAttribute('title', label);
+    }
+  };
+
   const saved = localStorage.getItem('starlight-theme');
-  if (saved === 'light' || saved === 'dark') {
-    root.dataset.theme = saved;
-  } else {
-    root.dataset.theme = 'dark';
-  }
+  const initial = saved === 'light' || saved === 'dark' ? saved : 'dark';
+  root.dataset.theme = initial;
+  syncThemeUi(initial);
 
   btn?.addEventListener('click', () => {
     const next = root.dataset.theme === 'light' ? 'dark' : 'light';
     root.dataset.theme = next;
     localStorage.setItem('starlight-theme', next);
+    syncThemeUi(next);
   });
 </script>

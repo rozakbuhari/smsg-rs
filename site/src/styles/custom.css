@@ -125,18 +125,130 @@ table td:nth-child(n + 2) {
   letter-spacing: 0.04em;
 }
 
-/* Mermaid diagram wrapper in docs */
+/* Mermaid diagram wrapper & toolbar in docs */
 .smsg-mermaid-wrap {
   margin: 1.5rem 0;
-  padding: 1.25rem;
   border-radius: 0.75rem;
   background: var(--noc-surface);
   border: 1px solid var(--noc-border);
+  overflow: hidden;
+  transition: border-color 0.15s ease;
+}
+
+.smsg-mermaid-wrap:hover {
+  border-color: var(--noc-border-strong);
+}
+
+/* Neutralize Starlight .sl-markdown-content adjacent-sibling margins inside diagram cards */
+.smsg-mermaid-wrap *,
+.smsg-mlb-backdrop * {
+  margin-top: 0;
+}
+
+.smsg-mermaid-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.5rem 0.85rem;
+  background: var(--noc-bg-elevated);
+  border-bottom: 1px solid var(--noc-border);
+}
+
+.smsg-mermaid-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.smsg-mermaid-badge {
+  font-family: var(--sl-font-mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--noc-text-dim);
+}
+
+.smsg-mermaid-scroll-hint {
+  font-family: var(--sl-font-mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  background: var(--noc-amber-soft);
+  border: 1px solid var(--noc-amber-border);
+  color: var(--noc-amber);
+}
+
+.smsg-mermaid-scroll-hint[hidden] {
+  display: none;
+}
+
+.smsg-mermaid-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.28rem 0.62rem;
+  border-radius: 0.42rem;
+  background: var(--noc-surface);
+  border: 1px solid var(--noc-border-strong);
+  color: var(--noc-text-muted);
+  font-family: var(--sl-font-mono);
+  font-size: 0.73rem;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+
+.smsg-mermaid-expand-btn:hover {
+  border-color: var(--noc-amber);
+  color: var(--noc-text);
+  background: var(--noc-amber-soft);
+}
+
+.smsg-mermaid-expand-btn:focus-visible {
+  outline: 2px solid var(--noc-amber);
+  outline-offset: 2px;
+}
+
+.smsg-mermaid-viewport {
+  padding: 1.1rem 1rem;
   overflow-x: auto;
+  overflow-y: hidden;
+  cursor: zoom-in;
+  scrollbar-width: thin;
+  scrollbar-color: var(--noc-border-strong) transparent;
+}
+
+.smsg-mermaid-viewport:focus-visible {
+  outline: 2px solid var(--noc-amber);
+  outline-offset: -2px;
+}
+
+.smsg-mermaid-stage {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: max-content;
+  min-width: 100%;
+}
+
+.smsg-mermaid-viewport.is-scrollable .smsg-mermaid-stage {
+  justify-content: flex-start;
+}
+
+.smsg-mermaid-stage svg {
+  display: block;
+  max-width: none;
+  flex-shrink: 0;
 }
 
 .smsg-mermaid-wrap pre.mermaid {
   margin: 0;
+  padding: 1.15rem;
   background: transparent;
   border: none;
   color: var(--noc-text-muted);
@@ -146,9 +258,176 @@ table td:nth-child(n + 2) {
   justify-content: center;
 }
 
-.smsg-mermaid-wrap svg {
-  max-width: 100%;
-  height: auto;
+/* Mermaid Expand / Zoom Lightbox Modal */
+body.smsg-mlb-open {
+  overflow: hidden;
+}
+
+.smsg-mlb-backdrop[hidden] {
+  display: none;
+}
+
+.smsg-mlb-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.25rem;
+  background: rgba(4, 7, 12, 0.84);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+:root[data-theme='light'] .smsg-mlb-backdrop {
+  background: rgba(15, 23, 42, 0.62);
+}
+
+.smsg-mlb-dialog {
+  width: min(96vw, 1520px);
+  height: min(90vh, 960px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 0.85rem;
+  background: var(--noc-surface);
+  border: 1px solid var(--noc-border-strong);
+  box-shadow: 0 28px 80px -20px rgba(0, 0, 0, 0.72);
+  overflow: hidden;
+  color: var(--noc-text);
+}
+
+.smsg-mlb-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.75rem 1rem;
+  background: var(--noc-bg-elevated);
+  border-bottom: 1px solid var(--noc-border);
+  flex-shrink: 0;
+}
+
+.smsg-mlb-title {
+  font-family: var(--sl-font);
+  font-size: 0.94rem;
+  font-weight: 700;
+  color: var(--noc-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.smsg-mlb-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-shrink: 0;
+}
+
+.smsg-mlb-zoom {
+  min-width: 3.3rem;
+  text-align: center;
+  font-family: var(--sl-font-mono);
+  font-size: 0.78rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--noc-text-muted);
+}
+
+.smsg-mlb-btn {
+  min-width: 30px;
+  height: 30px;
+  padding: 0 0.5rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 0.42rem;
+  background: var(--noc-surface);
+  border: 1px solid var(--noc-border-strong);
+  color: var(--noc-text);
+  font-family: var(--sl-font-mono);
+  font-size: 0.85rem;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+
+.smsg-mlb-btn-text {
+  font-size: 0.74rem;
+  padding: 0 0.6rem;
+}
+
+.smsg-mlb-btn:hover {
+  border-color: var(--noc-amber);
+  color: var(--noc-amber);
+}
+
+.smsg-mlb-close {
+  margin-left: 0.35rem;
+  color: var(--noc-text-muted);
+}
+
+.smsg-mlb-close:hover {
+  border-color: var(--noc-red);
+  color: var(--noc-red);
+}
+
+.smsg-mlb-canvas {
+  flex: 1;
+  overflow: auto;
+  padding: 1.5rem;
+  background: var(--noc-bg);
+  cursor: grab;
+  user-select: none;
+  display: grid;
+  place-items: safe center;
+}
+
+.smsg-mlb-canvas.is-dragging {
+  cursor: grabbing;
+}
+
+.smsg-mlb-stage {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.25rem;
+  border-radius: 0.7rem;
+  background: var(--noc-surface);
+  border: 1px solid var(--noc-border);
+}
+
+.smsg-mlb-stage svg {
+  display: block;
+  max-width: none;
+}
+
+.smsg-mlb-footer {
+  padding: 0.5rem 1rem;
+  background: var(--noc-bg-elevated);
+  border-top: 1px solid var(--noc-border);
+  font-family: var(--sl-font-mono);
+  font-size: 0.72rem;
+  color: var(--noc-text-dim);
+  text-align: center;
+  flex-shrink: 0;
+}
+
+@media (max-width: 640px) {
+  .smsg-mlb-backdrop {
+    padding: 0.5rem;
+  }
+
+  .smsg-mlb-dialog {
+    width: 100vw;
+    height: 94vh;
+  }
+
+  .smsg-mlb-btn-text {
+    display: none;
+  }
 }
 
 /* Starlight Footer NOTICE attribution */
