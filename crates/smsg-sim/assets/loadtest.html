@@ -1,0 +1,1173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>smsg-rs SMPP Load Test</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --surface: #131a2e;
+    --surface-2: #1a233d;
+    --border: #263252;
+    --text: #e6ecf8;
+    --muted: #92a0be;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --ok: #10b981;
+    --ok-bg: rgba(16, 185, 129, 0.14);
+    --warn: #f59e0b;
+    --warn-bg: rgba(245, 158, 11, 0.14);
+    --err: #ef4444;
+    --err-bg: rgba(239, 68, 68, 0.14);
+    --purple: #a78bfa;
+    --cyan: #22d3ee;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13.5px;
+    line-height: 1.45;
+  }
+  .mono { font-family: var(--mono); font-size: 12.5px; }
+  .muted { color: var(--muted); }
+  .hidden { display: none !important; }
+
+  header.topbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: rgba(11, 16, 32, 0.92);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 16px;
+    letter-spacing: -0.02em;
+  }
+  .brand-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 10px var(--accent);
+  }
+  .top-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--muted);
+  }
+  .pill.running { background: var(--ok-bg); color: #6ee7b7; border-color: rgba(16,185,129,0.4); }
+  .pill.warn { background: var(--warn-bg); color: #fcd34d; border-color: rgba(245,158,11,0.4); }
+  .pill.err { background: var(--err-bg); color: #fca5a5; border-color: rgba(239,68,68,0.4); }
+  .dot-live {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+
+  main.container {
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 18px 22px 42px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+  }
+  .card-title {
+    margin: 0 0 12px;
+    font-size: 13px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .config-grid {
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    gap: 16px;
+  }
+  .col-4 { grid-column: span 4; }
+  .col-5 { grid-column: span 5; }
+  .col-3 { grid-column: span 3; }
+  .col-6 { grid-column: span 6; }
+  .col-7 { grid-column: span 7; }
+  .col-8 { grid-column: span 8; }
+  .col-12 { grid-column: span 12; }
+  @media (max-width: 1100px) {
+    .col-4, .col-5, .col-3, .col-6, .col-7, .col-8 { grid-column: span 12; }
+  }
+
+  .form-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .form-row-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .form-row-4 {
+    display: grid;
+    grid-template-columns: 76px 76px 1fr 82px;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label {
+    font-size: 11.5px;
+    color: var(--muted);
+    font-weight: 500;
+  }
+  input[type="text"], input[type="number"], input[type="password"], select, textarea {
+    width: 100%;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 9px;
+    font-size: 13px;
+    font-family: var(--sans);
+    outline: none;
+    transition: border-color 0.15s;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+  textarea { resize: vertical; min-height: 62px; font-family: var(--mono); font-size: 12.5px; }
+
+  .checkbox-row {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    margin-top: 6px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .checkbox-row label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 8px 14px;
+    border-radius: 7px;
+    font-size: 13px;
+    font-weight: 600;
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition: background 0.15s, opacity 0.15s;
+  }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary { background: var(--ok); color: #052e16; }
+  .btn-primary:hover:not(:disabled) { background: #059669; color: #ecfdf5; }
+  .btn-danger { background: var(--err); color: #fff; }
+  .btn-danger:hover:not(:disabled) { background: #dc2626; }
+  .btn-secondary {
+    background: var(--surface-2);
+    color: var(--text);
+    border-color: var(--border);
+  }
+  .btn-secondary:hover:not(:disabled) { background: #233052; }
+  .btn-sm { padding: 5px 10px; font-size: 12px; }
+
+  .actions-bar {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+  }
+  .actions-bar .btn-primary { flex: 1; }
+
+  .banner-err {
+    padding: 10px 14px;
+    border-radius: 8px;
+    background: var(--err-bg);
+    border: 1px solid rgba(239, 68, 68, 0.4);
+    color: #fca5a5;
+    font-size: 13px;
+  }
+
+  /* KPI cards */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 1100px) { .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 640px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .kpi-label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .kpi-val {
+    font-size: 21px;
+    font-weight: 700;
+    font-family: var(--mono);
+    letter-spacing: -0.02em;
+  }
+  .kpi-sub {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 3px;
+    font-family: var(--mono);
+  }
+
+  /* Charts */
+  .chart-wrap {
+    position: relative;
+    width: 100%;
+    height: 240px;
+  }
+  canvas.chart-canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  .legend {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    color: var(--muted);
+    font-weight: 500;
+    text-transform: none;
+    letter-spacing: 0;
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .swatch { width: 10px; height: 3px; border-radius: 2px; display: inline-block; }
+  .swatch-band { width: 10px; height: 8px; border-radius: 2px; display: inline-block; }
+
+  /* Tables & logs */
+  table.status-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  table.status-table th, table.status-table td {
+    text-align: left;
+    padding: 7px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  table.status-table th {
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 11.5px;
+    text-transform: uppercase;
+  }
+  .bar-bg {
+    width: 100%;
+    height: 6px;
+    background: var(--bg);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .bar-fill { height: 100%; border-radius: 999px; }
+
+  .log-box {
+    height: 230px;
+    overflow-y: auto;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px 10px;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .log-line { padding: 3px 0; border-bottom: 1px solid rgba(38, 50, 82, 0.45); }
+  .log-line:last-child { border-bottom: none; }
+  .log-ts { color: var(--muted); margin-right: 8px; }
+  .log-info { color: #93c5fd; }
+  .log-warn { color: #fcd34d; }
+  .log-error { color: #fca5a5; }
+
+  .msg-meta {
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 6px;
+    font-family: var(--mono);
+  }
+  .msg-meta b { color: var(--text); }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-dot"></span>
+    <span>smsg-rs SMPP Load Test</span>
+  </div>
+  <div class="top-right">
+    <span id="statusPill" class="pill"><span class="dot-live"></span><span id="statusText">Idle</span></span>
+    <span id="ssePill" class="pill">Stream: connecting…</span>
+    <button id="copyUrlBtn" class="btn btn-secondary btn-sm" type="button">Copy Share URL</button>
+    <button id="exportBtn" class="btn btn-secondary btn-sm" type="button" disabled>Export JSON</button>
+  </div>
+</header>
+
+<main class="container">
+  <div id="errorBanner" class="banner-err hidden"></div>
+
+  <div class="config-grid">
+    <!-- 1. SMPP Connection -->
+    <section class="card col-4">
+      <div class="card-title">
+        <span>1. SMPP Account</span>
+        <span class="muted mono" style="font-size:11px;text-transform:none;">ESME Client</span>
+      </div>
+      <div class="form-row">
+        <div class="field">
+          <label for="host">Host</label>
+          <input id="host" type="text" value="127.0.0.1" placeholder="127.0.0.1">
+        </div>
+        <div class="field">
+          <label for="port">Port</label>
+          <input id="port" type="number" min="1" max="65535" value="2775">
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="field">
+          <label for="systemId">System ID</label>
+          <input id="systemId" type="text" value="bench">
+        </div>
+        <div class="field">
+          <label for="password">Password</label>
+          <input id="password" type="password" value="benchpw">
+        </div>
+      </div>
+      <div class="form-row-3">
+        <div class="field">
+          <label for="systemType">System Type</label>
+          <input id="systemType" type="text" value="" placeholder="(optional)">
+        </div>
+        <div class="field">
+          <label for="version">Version</label>
+          <select id="version">
+            <option value="52" selected>SMPP 3.4</option>
+            <option value="80">SMPP 5.0</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="bindMode">Bind Mode</label>
+          <select id="bindMode">
+            <option value="transceiver" selected>Transceiver</option>
+            <option value="transmitter">Transmitter</option>
+          </select>
+        </div>
+      </div>
+      <div class="checkbox-row">
+        <label><input id="tls" type="checkbox"> TLS (SMPP over TLS)</label>
+        <label><input id="tlsSkipVerify" type="checkbox"> Skip TLS cert verify</label>
+      </div>
+    </section>
+
+    <!-- 2. SubmitSM Configuration -->
+    <section class="card col-5">
+      <div class="card-title">
+        <span>2. SubmitSM Parameters</span>
+        <label style="font-size:11.5px;text-transform:none;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:5px;">
+          <input id="showAdvanced" type="checkbox"> Show advanced
+        </label>
+      </div>
+
+      <div class="field" style="margin-bottom:4px;"><label>Source (TON / NPI / Address / Range)</label></div>
+      <div class="form-row-4">
+        <select id="sourceTon" title="Source TON">
+          <option value="0" selected>0 Unk</option>
+          <option value="1">1 Intl</option>
+          <option value="2">2 Natl</option>
+          <option value="5">5 Alpha</option>
+        </select>
+        <select id="sourceNpi" title="Source NPI">
+          <option value="0" selected>0 Unk</option>
+          <option value="1">1 E.164</option>
+          <option value="6">6 Natl</option>
+        </select>
+        <input id="sourceAddr" type="text" value="SMSG" placeholder="Source address">
+        <input id="sourceRange" type="number" min="1" value="1" title="Address range size">
+      </div>
+
+      <div class="field" style="margin-bottom:4px;"><label>Destination (TON / NPI / Address / Range)</label></div>
+      <div class="form-row-4">
+        <select id="destTon" title="Destination TON">
+          <option value="0">0 Unk</option>
+          <option value="1" selected>1 Intl</option>
+          <option value="2">2 Natl</option>
+        </select>
+        <select id="destNpi" title="Destination NPI">
+          <option value="0">0 Unk</option>
+          <option value="1" selected>1 E.164</option>
+          <option value="6">6 Natl</option>
+        </select>
+        <input id="destAddr" type="text" value="628123456789" placeholder="Destination address">
+        <input id="destRange" type="number" min="1" value="1" title="Address range size">
+      </div>
+
+      <div class="form-row">
+        <div class="field">
+          <label for="registeredDelivery">Registered Delivery (DLR)</label>
+          <select id="registeredDelivery">
+            <option value="0" selected>0 — No receipt</option>
+            <option value="1">1 — Final (success &amp; failure)</option>
+            <option value="2">2 — Failure only</option>
+            <option value="17">17 — Intermediate + final</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="dataCoding">Data Coding</label>
+          <select id="dataCoding">
+            <option value="" selected>Auto (GSM-7 / UCS-2)</option>
+            <option value="0">0 — GSM-7 default</option>
+            <option value="1">1 — IA5 / ASCII</option>
+            <option value="3">3 — Latin-1</option>
+            <option value="8">8 — UCS-2 (UTF-16BE)</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="advancedFields" class="hidden">
+        <div class="form-row-3">
+          <div class="field">
+            <label for="serviceType">Service Type</label>
+            <input id="serviceType" type="text" value="" placeholder="CMT">
+          </div>
+          <div class="field">
+            <label for="esmClass">ESM Class</label>
+            <input id="esmClass" type="number" min="0" max="255" value="0">
+          </div>
+          <div class="field">
+            <label for="protocolId">Protocol ID</label>
+            <input id="protocolId" type="number" min="0" max="255" value="0">
+          </div>
+        </div>
+        <div class="form-row-3">
+          <div class="field">
+            <label for="priorityFlag">Priority Flag</label>
+            <select id="priorityFlag">
+              <option value="0" selected>0 — Level 0</option>
+              <option value="1">1 — Level 1</option>
+              <option value="2">2 — Level 2</option>
+              <option value="3">3 — Level 3</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="scheduleTime">Schedule Delivery Time</label>
+            <input id="scheduleTime" type="text" value="" placeholder="YYMMDDhhmmsstnnp">
+          </div>
+          <div class="field">
+            <label for="validityPeriod">Validity Period</label>
+            <input id="validityPeriod" type="text" value="" placeholder="000001000000000R">
+          </div>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="message">Message Content</label>
+        <textarea id="message">Hello from smsg-rs SMPP load test</textarea>
+      </div>
+      <div class="msg-meta">
+        <span>Charset: <b id="msgCharset">GSM-7</b></span>
+        <span>Chars: <b id="msgChars">0</b></span>
+        <span>Bytes: <b id="msgBytes">0</b></span>
+        <span>SMS parts: <b id="msgParts">1</b></span>
+      </div>
+    </section>
+
+    <!-- 3. Test Run Controls -->
+    <section class="card col-3">
+      <div class="card-title">
+        <span>3. Load Profile</span>
+        <span class="muted mono" style="font-size:11px;text-transform:none;">0 = uncapped</span>
+      </div>
+      <div class="form-row">
+        <div class="field">
+          <label for="tps">Target TPS</label>
+          <input id="tps" type="number" min="0" value="1000">
+        </div>
+        <div class="field">
+          <label for="durationSecs">Duration (sec)</label>
+          <input id="durationSecs" type="number" min="0" max="3600" value="30">
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="field">
+          <label for="maxMessages">Max Messages</label>
+          <input id="maxMessages" type="number" min="0" value="0" title="0 = unlimited">
+        </div>
+        <div class="field">
+          <label for="binds">Binds</label>
+          <input id="binds" type="number" min="1" max="512" value="4">
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="field">
+          <label for="window">Submit Window</label>
+          <input id="window" type="number" min="1" max="8192" value="64">
+        </div>
+        <div class="field">
+          <label>Effective Ceiling</label>
+          <input id="ceilingInfo" type="text" readonly value="256 in-flight">
+        </div>
+      </div>
+
+      <div class="actions-bar">
+        <button id="startBtn" class="btn btn-primary" type="button">Run Load Test</button>
+        <button id="abortBtn" class="btn btn-danger" type="button" disabled>Abort</button>
+      </div>
+      <p class="muted" style="font-size:11.5px;margin:10px 0 0;">
+        Set <b>Target TPS = 0</b> for max-speed burst. Set <b>Max Messages &gt; 0</b> with <b>Duration = 0</b> to send an exact batch.
+      </p>
+    </section>
+  </div>
+
+  <!-- Live KPI Strip -->
+  <section class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">SubmitSM TPS</div>
+      <div class="kpi-val" id="kpiTps" style="color:var(--ok);">0.0</div>
+      <div class="kpi-sub" id="kpiTpsSub">OK: 0.0 / Target: —</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Submitted / OK</div>
+      <div class="kpi-val" id="kpiSent">0</div>
+      <div class="kpi-sub" id="kpiSentSub">OK: 0 · Err: 0 (100%)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Latency p50 / p99</div>
+      <div class="kpi-val" id="kpiLat" style="color:var(--accent);">0.00 ms</div>
+      <div class="kpi-sub" id="kpiLatSub">avg: 0.00 · p95: 0.00 · max: 0.00</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Active Binds</div>
+      <div class="kpi-val" id="kpiBinds">0 / 0</div>
+      <div class="kpi-sub" id="kpiInFlight">In-flight: 0</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">DLRs Received</div>
+      <div class="kpi-val" id="kpiDlrs" style="color:var(--purple);">0</div>
+      <div class="kpi-sub" id="kpiDlrSub">DLR TPS: 0.0</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Elapsed</div>
+      <div class="kpi-val" id="kpiElapsed">0.0s</div>
+      <div class="kpi-sub" id="kpiAvgTps">Avg: 0.0 msg/s</div>
+    </div>
+  </section>
+
+  <!-- Live Charts -->
+  <div class="config-grid">
+    <section class="card col-6">
+      <div class="card-title">
+        <span>SubmitSM TPS</span>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:#3b82f6;"></span>Submit TPS</span>
+          <span class="legend-item"><span class="swatch" style="background:#10b981;"></span>OK TPS</span>
+          <span class="legend-item"><span class="swatch-band" style="background:rgba(16,185,129,0.22);border:1px solid rgba(16,185,129,0.5);"></span>Target ±5%</span>
+        </div>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="tpsChart" class="chart-canvas"></canvas>
+      </div>
+    </section>
+
+    <section class="card col-6">
+      <div class="card-title">
+        <span>SubmitSMResp Latency (ms)</span>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:#22d3ee;"></span>p50</span>
+          <span class="legend-item"><span class="swatch" style="background:#f59e0b;"></span>p95</span>
+          <span class="legend-item"><span class="swatch" style="background:#ef4444;"></span>p99</span>
+          <span class="legend-item"><span class="swatch" style="background:#a78bfa;"></span>avg</span>
+        </div>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="latChart" class="chart-canvas"></canvas>
+      </div>
+    </section>
+  </div>
+
+  <!-- Status Breakdown + Live Event Log -->
+  <div class="config-grid">
+    <section class="card col-5">
+      <div class="card-title">
+        <span>SMPP Response Status Breakdown</span>
+        <span class="muted mono" style="font-size:11px;text-transform:none;" id="statusTotal">0 responses</span>
+      </div>
+      <table class="status-table">
+        <thead>
+          <tr><th>Command Status</th><th>Count</th><th style="width:72px;">Share</th><th style="width:120px;">Ratio</th></tr>
+        </thead>
+        <tbody id="statusBody">
+          <tr><td colspan="4" class="muted">No responses yet.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card col-7">
+      <div class="card-title">
+        <span>Live Status &amp; Event Log</span>
+        <button id="clearLogBtn" class="btn btn-secondary btn-sm" type="button">Clear</button>
+      </div>
+      <div id="logBox" class="log-box"></div>
+    </section>
+  </div>
+</main>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+
+  let ticks = [];
+  let logs = [];
+  let lastReport = null;
+  let running = false;
+  let currentTargetTps = 0;
+
+  // Format helpers
+  const fmtInt = (n) => Number(n || 0).toLocaleString();
+  const fmtF = (n, d = 1) => Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
+  const fmtTime = (ms) => {
+    const d = new Date(ms || Date.now());
+    return d.toTimeString().slice(0, 8);
+  };
+
+  function showError(msg) {
+    const el = $('errorBanner');
+    if (!msg) { el.classList.add('hidden'); el.textContent = ''; return; }
+    el.textContent = msg;
+    el.classList.remove('hidden');
+  }
+
+  function setStatus(kind, text) {
+    const pill = $('statusPill');
+    pill.className = 'pill' + (kind ? ' ' + kind : '');
+    $('statusText').textContent = text;
+  }
+
+  function setRunningUI(isRunning) {
+    running = isRunning;
+    $('startBtn').disabled = isRunning;
+    $('abortBtn').disabled = !isRunning;
+    $('exportBtn').disabled = !lastReport && ticks.length === 0;
+  }
+
+  function updateCeilingInfo() {
+    const b = Math.max(1, parseInt($('binds').value, 10) || 1);
+    const w = Math.max(1, parseInt($('window').value, 10) || 1);
+    $('ceilingInfo').value = `${fmtInt(b * w)} max in-flight`;
+  }
+
+  let inspectTimer = null;
+  function scheduleInspectMessage() {
+    clearTimeout(inspectTimer);
+    inspectTimer = setTimeout(async () => {
+      const dcRaw = $('dataCoding').value;
+      const body = {
+        message: $('message').value,
+        data_coding: dcRaw === '' ? null : parseInt(dcRaw, 10),
+      };
+      try {
+        const res = await fetch('/api/inspect-message', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        if (!res.ok) return;
+        const info = await res.json();
+        $('msgCharset').textContent = `${info.charset} (dcs=${info.data_coding})`;
+        $('msgChars').textContent = info.chars;
+        $('msgBytes').textContent = info.encoded_bytes;
+        $('msgParts').textContent = info.segments;
+      } catch (_) {}
+    }, 120);
+  }
+
+  function appendLog(entry) {
+    logs.push(entry);
+    if (logs.length > 200) logs.shift();
+    renderLogs();
+  }
+
+  function renderLogs() {
+    const box = $('logBox');
+    box.innerHTML = '';
+    for (let i = logs.length - 1; i >= 0; i--) {
+      const l = logs[i];
+      const div = document.createElement('div');
+      div.className = 'log-line';
+      const ts = document.createElement('span');
+      ts.className = 'log-ts';
+      ts.textContent = fmtTime(l.ts_ms);
+      const msg = document.createElement('span');
+      msg.className = 'log-' + (l.level || 'info');
+      msg.textContent = l.message;
+      div.appendChild(ts);
+      div.appendChild(msg);
+      box.appendChild(div);
+    }
+  }
+
+  function renderStatusBreakdown(statusCounts) {
+    const tbody = $('statusBody');
+    const entries = Object.entries(statusCounts || {}).sort((a, b) => b[1] - a[1]);
+    const total = entries.reduce((acc, [, c]) => acc + c, 0);
+    $('statusTotal').textContent = `${fmtInt(total)} responses`;
+    if (entries.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="4" class="muted">No responses yet.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = '';
+    for (const [name, count] of entries) {
+      const pct = total > 0 ? (count * 100) / total : 0;
+      const isOk = name === 'ESME_ROK';
+      const tr = document.createElement('tr');
+      const tdName = document.createElement('td');
+      tdName.className = 'mono';
+      tdName.style.color = isOk ? '#6ee7b7' : '#fca5a5';
+      tdName.textContent = name;
+      const tdCount = document.createElement('td');
+      tdCount.className = 'mono';
+      tdCount.textContent = fmtInt(count);
+      const tdPct = document.createElement('td');
+      tdPct.className = 'mono';
+      tdPct.textContent = `${pct.toFixed(2)}%`;
+      const tdBar = document.createElement('td');
+      const barBg = document.createElement('div');
+      barBg.className = 'bar-bg';
+      const barFill = document.createElement('div');
+      barFill.className = 'bar-fill';
+      barFill.style.width = `${pct.toFixed(1)}%`;
+      barFill.style.background = isOk ? '#10b981' : '#ef4444';
+      barBg.appendChild(barFill);
+      tdBar.appendChild(barBg);
+      tr.append(tdName, tdCount, tdPct, tdBar);
+      tbody.appendChild(tr);
+    }
+  }
+
+  function updateKPIsFromTick(t) {
+    const totalResp = t.total_ok + t.total_err;
+    const okPct = totalResp > 0 ? (t.total_ok * 100 / totalResp).toFixed(2) : '100.00';
+    $('kpiTps').textContent = fmtF(t.submit_tps, 1);
+    $('kpiTpsSub').textContent = `OK: ${fmtF(t.ok_tps, 1)} / Target: ${t.target_tps > 0 ? fmtInt(t.target_tps) : 'uncapped'}`;
+    $('kpiSent').textContent = fmtInt(t.total_sent);
+    $('kpiSentSub').textContent = `OK: ${fmtInt(t.total_ok)} · Err: ${fmtInt(t.total_err)} (${okPct}%)`;
+    $('kpiLat').textContent = `${fmtF(t.latency_p50_ms, 2)} / ${fmtF(t.latency_p99_ms, 2)} ms`;
+    $('kpiLatSub').textContent = `avg: ${fmtF(t.latency_avg_ms, 2)} · p95: ${fmtF(t.latency_p95_ms, 2)} · max: ${fmtF(t.latency_max_ms, 2)}`;
+    $('kpiBinds').textContent = `${t.active_binds} / ${t.target_binds}`;
+    $('kpiInFlight').textContent = `In-flight: ${fmtInt(t.in_flight)}`;
+    $('kpiDlrs').textContent = fmtInt(t.dlrs_received);
+    $('kpiDlrSub').textContent = `DLR TPS: ${fmtF(t.dlr_tps, 1)}`;
+    $('kpiElapsed').textContent = `${fmtF(t.elapsed_secs, 1)}s`;
+    const avgTps = t.elapsed_secs > 0 ? t.total_ok / t.elapsed_secs : 0;
+    $('kpiAvgTps').textContent = `Avg: ${fmtF(avgTps, 1)} msg/s`;
+    renderStatusBreakdown(t.status_counts);
+    setStatus('running', `Running · ${t.active_binds}/${t.target_binds} binds`);
+  }
+
+  function updateKPIsFromReport(r) {
+    const totalResp = r.total_ok + r.total_err;
+    const okPct = totalResp > 0 ? (r.total_ok * 100 / totalResp).toFixed(2) : '100.00';
+    $('kpiTps').textContent = fmtF(r.throughput_mps, 1);
+    $('kpiTpsSub').textContent = `Overall avg OK TPS`;
+    $('kpiSent').textContent = fmtInt(r.total_sent);
+    $('kpiSentSub').textContent = `OK: ${fmtInt(r.total_ok)} · Err: ${fmtInt(r.total_err)} (${okPct}%)`;
+    $('kpiLat').textContent = `${fmtF(r.p50_ms, 2)} / ${fmtF(r.p99_ms, 2)} ms`;
+    $('kpiLatSub').textContent = `avg: ${fmtF(r.avg_ms, 2)} · p95: ${fmtF(r.p95_ms, 2)} · max: ${fmtF(r.max_ms, 2)}`;
+    $('kpiBinds').textContent = `${r.binds_connected} ok` + (r.binds_failed ? ` / ${r.binds_failed} fail` : '');
+    $('kpiInFlight').textContent = `In-flight: 0`;
+    $('kpiDlrs').textContent = fmtInt(r.dlrs_received);
+    $('kpiDlrSub').textContent = r.dlr_p50_ms != null
+      ? `DLR p50/p99: ${fmtF(r.dlr_p50_ms, 1)}/${fmtF(r.dlr_p99_ms, 1)} ms`
+      : 'DLR latency: —';
+    $('kpiElapsed').textContent = `${fmtF(r.elapsed_secs, 2)}s`;
+    $('kpiAvgTps').textContent = `Avg: ${fmtF(r.throughput_mps, 1)} msg/s`;
+    renderStatusBreakdown(r.status_counts);
+    if (r.aborted) {
+      setStatus('warn', 'Aborted');
+    } else if (r.total_err > 0) {
+      setStatus('warn', `Done (${fmtInt(r.total_err)} errs)`);
+    } else {
+      setStatus('running', 'Completed');
+    }
+  }
+
+  // Zero-dependency high-DPI Canvas line chart
+  function drawLineChart(canvasId, seriesList, opts = {}) {
+    const canvas = $(canvasId);
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(200, Math.floor(rect.width));
+    const h = Math.max(140, Math.floor(rect.height));
+    if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+      canvas.width = w * dpr;
+      canvas.height = h * dpr;
+    }
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const pad = { top: 14, right: 16, bottom: 26, left: 56 };
+    const pw = w - pad.left - pad.right;
+    const ph = h - pad.top - pad.bottom;
+
+    let maxY = opts.minMaxY || 1;
+    for (const s of seriesList) {
+      for (const v of s.values) {
+        if (v > maxY) maxY = v;
+      }
+    }
+    if (opts.targetBand && opts.targetBand > 0) {
+      maxY = Math.max(maxY, opts.targetBand * 1.15);
+    }
+    maxY *= 1.1;
+
+    // Gridlines & Y labels
+    ctx.strokeStyle = '#263252';
+    ctx.fillStyle = '#92a0be';
+    ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    const gridRows = 4;
+    for (let i = 0; i <= gridRows; i++) {
+      const y = pad.top + (ph * i) / gridRows;
+      const val = maxY * (1 - i / gridRows);
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(pad.left + pw, y);
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      const label = opts.decimals != null ? val.toFixed(opts.decimals) : (val >= 1000 ? (val / 1000).toFixed(1) + 'k' : val.toFixed(0));
+      ctx.fillText(label, pad.left - 7, y);
+    }
+
+    const toY = (v) => pad.top + ph - Math.min(1, Math.max(0, v / maxY)) * ph;
+
+    // Melrose-style ±5% target TPS band
+    if (opts.targetBand && opts.targetBand > 0) {
+      const yTop = toY(opts.targetBand * 1.05);
+      const yBot = toY(opts.targetBand * 0.95);
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.16)';
+      ctx.fillRect(pad.left, yTop, pw, Math.max(2, yBot - yTop));
+      ctx.strokeStyle = 'rgba(16, 185, 129, 0.45)';
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      const yMid = toY(opts.targetBand);
+      ctx.moveTo(pad.left, yMid);
+      ctx.lineTo(pad.left + pw, yMid);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    const n = ticks.length;
+    if (n === 0) {
+      ctx.fillStyle = '#64748b';
+      ctx.textAlign = 'center';
+      ctx.fillText('Waiting for load test telemetry…', pad.left + pw / 2, pad.top + ph / 2);
+      return;
+    }
+
+    const toX = (i) => n === 1 ? pad.left + pw / 2 : pad.left + (pw * i) / (n - 1);
+
+    // X-axis elapsed labels
+    ctx.fillStyle = '#92a0be';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    const xTicks = Math.min(6, n);
+    for (let k = 0; k < xTicks; k++) {
+      const idx = xTicks === 1 ? 0 : Math.round((k * (n - 1)) / (xTicks - 1));
+      ctx.fillText(`${ticks[idx].elapsed_secs.toFixed(0)}s`, toX(idx), pad.top + ph + 7);
+    }
+
+    // Series lines
+    for (const s of seriesList) {
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = s.width || 2;
+      ctx.beginPath();
+      for (let i = 0; i < s.values.length; i++) {
+        const x = toX(i);
+        const y = toY(s.values[i]);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+  }
+
+  function renderCharts() {
+    drawLineChart('tpsChart', [
+      { color: '#3b82f6', values: ticks.map(t => t.submit_tps), width: 2 },
+      { color: '#10b981', values: ticks.map(t => t.ok_tps), width: 2 },
+    ], { targetBand: currentTargetTps, minMaxY: 10 });
+
+    drawLineChart('latChart', [
+      { color: '#a78bfa', values: ticks.map(t => t.latency_avg_ms), width: 1.5 },
+      { color: '#22d3ee', values: ticks.map(t => t.latency_p50_ms), width: 2 },
+      { color: '#f59e0b', values: ticks.map(t => t.latency_p95_ms), width: 2 },
+      { color: '#ef4444', values: ticks.map(t => t.latency_p99_ms), width: 2 },
+    ], { minMaxY: 1, decimals: 1 });
+  }
+
+  function collectFormPayload() {
+    const dcRaw = $('dataCoding').value;
+    const maxMsg = parseInt($('maxMessages').value, 10) || 0;
+    return {
+      host: $('host').value.trim(),
+      port: parseInt($('port').value, 10) || 2775,
+      system_id: $('systemId').value,
+      password: $('password').value,
+      system_type: $('systemType').value,
+      version: parseInt($('version').value, 10) || 52,
+      bind_mode: $('bindMode').value,
+      tls: $('tls').checked,
+      tls_insecure_skip_verify: $('tlsSkipVerify').checked,
+      binds: parseInt($('binds').value, 10) || 1,
+      window: parseInt($('window').value, 10) || 64,
+      tps: parseInt($('tps').value, 10) || 0,
+      max_messages: maxMsg > 0 ? maxMsg : null,
+      duration_secs: parseInt($('durationSecs').value, 10) || 0,
+      source_addr: $('sourceAddr').value,
+      source_ton: parseInt($('sourceTon').value, 10) || 0,
+      source_npi: parseInt($('sourceNpi').value, 10) || 0,
+      source_range: Math.max(1, parseInt($('sourceRange').value, 10) || 1),
+      dest_addr: $('destAddr').value,
+      dest_ton: parseInt($('destTon').value, 10) || 0,
+      dest_npi: parseInt($('destNpi').value, 10) || 0,
+      dest_range: Math.max(1, parseInt($('destRange').value, 10) || 1),
+      registered_delivery: parseInt($('registeredDelivery').value, 10) || 0,
+      service_type: $('serviceType').value,
+      esm_class: parseInt($('esmClass').value, 10) || 0,
+      protocol_id: parseInt($('protocolId').value, 10) || 0,
+      priority_flag: parseInt($('priorityFlag').value, 10) || 0,
+      data_coding: dcRaw === '' ? null : parseInt(dcRaw, 10),
+      schedule_delivery_time: $('scheduleTime').value,
+      validity_period: $('validityPeriod').value,
+      message: $('message').value,
+    };
+  }
+
+  async function startTest() {
+    showError('');
+    const payload = collectFormPayload();
+    currentTargetTps = payload.tps;
+    ticks = [];
+    logs = [];
+    lastReport = null;
+    renderLogs();
+    renderCharts();
+    renderStatusBreakdown({});
+
+    try {
+      const res = await fetch('/api/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showError(data.error || `Start failed (${res.status})`);
+        return;
+      }
+      setRunningUI(true);
+      setStatus('running', `Starting · 0/${payload.binds} binds`);
+    } catch (err) {
+      showError(`Network error: ${err}`);
+    }
+  }
+
+  async function abortTest() {
+    try {
+      await fetch('/api/abort', { method: 'POST' });
+    } catch (err) {
+      showError(`Abort failed: ${err}`);
+    }
+  }
+
+  function applyQueryParams() {
+    const p = new URLSearchParams(window.location.search);
+    if (p.has('host')) $('host').value = p.get('host');
+    if (p.has('port')) $('port').value = p.get('port');
+    if (p.has('systemid')) $('systemId').value = p.get('systemid');
+    if (p.has('systemtype')) $('systemType').value = p.get('systemtype');
+    if (p.has('tps')) $('tps').value = p.get('tps');
+    if (p.has('binds')) $('binds').value = p.get('binds');
+    if (p.has('window')) $('window').value = p.get('window');
+    if (p.has('duration')) $('durationSecs').value = p.get('duration');
+    if (p.has('messages')) $('maxMessages').value = p.get('messages');
+  }
+
+  function connectSSE() {
+    const es = new EventSource('/api/events');
+    es.onopen = () => {
+      $('ssePill').textContent = 'Stream: live';
+      $('ssePill').className = 'pill running';
+    };
+    es.onerror = () => {
+      $('ssePill').textContent = 'Stream: reconnecting…';
+      $('ssePill').className = 'pill warn';
+    };
+    es.onmessage = (e) => {
+      try {
+        const ev = JSON.parse(e.data);
+        if (ev.type === 'tick') {
+          currentTargetTps = ev.target_tps || currentTargetTps;
+          ticks.push(ev);
+          if (ticks.length > 600) ticks.shift();
+          updateKPIsFromTick(ev);
+          renderCharts();
+        } else if (ev.type === 'log') {
+          appendLog(ev);
+        } else if (ev.type === 'completed') {
+          lastReport = ev;
+          setRunningUI(false);
+          updateKPIsFromReport(ev);
+          renderCharts();
+        } else if (ev.type === 'failed') {
+          setRunningUI(false);
+          setStatus('err', 'Failed');
+          showError(ev.error || 'Load test failed');
+        }
+      } catch (_) {}
+    };
+  }
+
+  async function init() {
+    // Load server defaults, then let query params override.
+    try {
+      const def = await (await fetch('/api/defaults')).json();
+      if (def.host) $('host').value = def.host;
+      if (def.port) $('port').value = def.port;
+      if (def.system_id) $('systemId').value = def.system_id;
+      if (def.password) $('password').value = def.password;
+    } catch (_) {}
+    applyQueryParams();
+    updateCeilingInfo();
+    scheduleInspectMessage();
+
+    // Rehydrate active or previous run state.
+    try {
+      const st = await (await fetch('/api/state')).json();
+      ticks = st.history || [];
+      logs = st.logs || [];
+      lastReport = st.last_report || null;
+      if (st.config) currentTargetTps = st.config.target_tps || 0;
+      renderLogs();
+      if (st.latest_tick) updateKPIsFromTick(st.latest_tick);
+      if (!st.running && st.last_report) updateKPIsFromReport(st.last_report);
+      if (st.last_error) showError(st.last_error);
+      setRunningUI(Boolean(st.running));
+      renderCharts();
+    } catch (_) {}
+
+    connectSSE();
+  }
+
+  // Event bindings
+  $('startBtn').addEventListener('click', startTest);
+  $('abortBtn').addEventListener('click', abortTest);
+  $('clearLogBtn').addEventListener('click', () => { logs = []; renderLogs(); });
+  $('showAdvanced').addEventListener('change', (e) => {
+    $('advancedFields').classList.toggle('hidden', !e.target.checked);
+  });
+  $('binds').addEventListener('input', updateCeilingInfo);
+  $('window').addEventListener('input', updateCeilingInfo);
+  $('message').addEventListener('input', scheduleInspectMessage);
+  $('dataCoding').addEventListener('change', scheduleInspectMessage);
+
+  $('copyUrlBtn').addEventListener('click', async () => {
+    const u = new URL(window.location.href);
+    u.search = '';
+    u.searchParams.set('host', $('host').value.trim());
+    u.searchParams.set('port', $('port').value);
+    if ($('systemId').value) u.searchParams.set('systemid', $('systemId').value);
+    u.searchParams.set('tps', $('tps').value);
+    u.searchParams.set('binds', $('binds').value);
+    u.searchParams.set('window', $('window').value);
+    u.searchParams.set('duration', $('durationSecs').value);
+    try {
+      await navigator.clipboard.writeText(u.toString());
+      $('copyUrlBtn').textContent = 'Copied!';
+      setTimeout(() => { $('copyUrlBtn').textContent = 'Copy Share URL'; }, 1500);
+    } catch (_) {
+      window.prompt('Share URL (password excluded):', u.toString());
+    }
+  });
+
+  $('exportBtn').addEventListener('click', () => {
+    const blob = new Blob([JSON.stringify({ report: lastReport, ticks, logs }, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `smsg-smpp-loadtest-${Date.now()}.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+
+  window.addEventListener('resize', renderCharts);
+  init();
+})();
+</script>
+</body>
+</html>

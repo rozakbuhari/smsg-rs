@@ -5,14 +5,19 @@ pub mod esme;
 pub mod grpc_load;
 pub mod http_load;
 pub mod smsc;
+pub mod web;
 pub mod webhook_sink;
 
-pub use esme::{EsmeLoadConfig, EsmeLoadError, EsmeLoadReport, run_esme_load};
+pub use esme::{
+    EsmeBindMode, EsmeLoadConfig, EsmeLoadError, EsmeLoadReport, EsmeStreamEvent, EsmeTickSnapshot,
+    MessageEncodingInfo, inspect_message_encoding, run_esme_load, run_esme_load_with_observer,
+};
 pub use grpc_load::{GrpcLoadConfig, GrpcLoadError, GrpcLoadReport, run_grpc_load};
 pub use http_load::{HttpLoadConfig, HttpLoadError, HttpLoadReport, run_http_load};
 pub use smsc::{
     DlrIdMode, SmscSimConfig, SmscSimError, SmscSimulator, SmscStats, SmscStatsSnapshot,
 };
+pub use web::{LoadTestWebConfig, LoadTestWebServer, StartLoadTestRequest};
 pub use webhook_sink::{SinkStats, WebhookSink};
 
 #[cfg(test)]
@@ -56,6 +61,7 @@ mod tests {
             source_addr: "TEST".to_owned(),
             dest_addr: "62811111111".to_owned(),
             message: "ping".to_owned(),
+            ..Default::default()
         })
         .await
         .expect("run esme load");
@@ -522,6 +528,247 @@ mod tests {
         assert_eq!(dc, 8);
         assert_eq!(smsg_sms::decode_text(&sm, 8), "Hi 🚀");
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn esme_load_max_messages_ranges_status_counts_and_dlr_latency() {
+        let smsc = SmscSimulator::start(SmscSimConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            dlr_enabled: true,
+            ..Default::default()
+        })
+        .await
+        .expect("start smsc");
+
+        let (obs_tx, mut obs_rx) = tokio::sync::mpsc::channel(256);
+        let report = run_esme_load_with_observer(
+            EsmeLoadConfig {
+                target: smsc.local_addr(),
+                binds: 3,
+                window: 16,
+                rate: 0,
+                duration: Duration::ZERO,
+                max_messages: Some(25),
+                request_dlr: true,
+                source_addr: "447000000000".to_owned(),
+                source_addr_ton: 1,
+                source_addr_npi: 1,
+                source_addr_range: 5,
+                dest_addr: "628120000000".to_owned(),
+                dest_addr_ton: 1,
+                dest_addr_npi: 1,
+                dest_addr_range: 10,
+                interface_version: 0x50,
+                ..Default::default()
+            },
+            tokio_util::sync::CancellationToken::new(),
+            Some(obs_tx),
+        )
+        .await
+        .expect("run esme load");
+
+        assert_eq!(report.total_sent, 25);
+        assert_eq!(report.total_ok, 25);
+        assert_eq!(report.total_err, 0);
+        assert_eq!(report.binds_connected, 3);
+        assert_eq!(report.binds_failed, 0);
+        assert!(!report.aborted);
+        assert_eq!(report.status_counts.get("ESME_ROK"), Some(&25));
+        assert!(report.dlrs_received > 0);
+        assert!(report.dlr_p50_ms.is_some());
+
+        let mut saw_completed = false;
+        let mut saw_log = false;
+        while let Ok(ev) = obs_rx.try_recv() {
+            match ev {
+                EsmeStreamEvent::Completed(r) => {
+                    assert_eq!(r.total_ok, 25);
+                    saw_completed = true;
+                }
+                EsmeStreamEvent::Log { .. } => saw_log = true,
+                _ => {}
+            }
+        }
+        assert!(saw_completed);
+        assert!(saw_log);
+        smsc.shutdown();
+    }
+
+    #[tokio::test]
+    async fn esme_load_tracks_error_status_and_cancellation() {
+        let smsc = SmscSimulator::start(SmscSimConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            dlr_enabled: false,
+            error_rate: 1.0,
+            error_status: CommandStatus::EsmeRthrottled,
+            ..Default::default()
+        })
+        .await
+        .expect("start smsc");
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            cancel_clone.cancel();
+        });
+
+        let report = run_esme_load_with_observer(
+            EsmeLoadConfig {
+                target: smsc.local_addr(),
+                binds: 1,
+                window: 8,
+                rate: 500,
+                duration: Duration::from_secs(10),
+                ..Default::default()
+            },
+            cancel,
+            None,
+        )
+        .await
+        .expect("run esme load with abort");
+
+        assert!(report.aborted);
+        assert!(report.total_err > 0);
+        assert_eq!(
+            report.status_counts.get("ESME_RTHROTTLED").copied(),
+            Some(report.total_err)
+        );
+        smsc.shutdown();
+    }
+
+    #[tokio::test]
+    async fn loadtest_web_server_runs_and_aborts_end_to_end() {
+        let smsc = SmscSimulator::start(SmscSimConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            dlr_enabled: true,
+            ..Default::default()
+        })
+        .await
+        .expect("start smsc");
+
+        let web = LoadTestWebServer::start(LoadTestWebConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            default_host: "127.0.0.1".to_owned(),
+            default_port: smsc.local_addr().port(),
+            default_system_id: "bench".to_owned(),
+            default_password: "benchpw".to_owned(),
+        })
+        .await
+        .expect("start loadtest web server");
+
+        let client = reqwest::Client::new();
+        let base = web.base_url();
+
+        // 1. HTML UI loads cleanly
+        let index = client.get(&base).send().await.unwrap();
+        assert_eq!(index.status(), StatusCode::OK);
+        let html = index.text().await.unwrap();
+        assert!(html.contains("smsg-rs SMPP Load Test"));
+
+        // 2. Inspect message encoding endpoint
+        let insp: MessageEncodingInfo = client
+            .post(format!("{base}/api/inspect-message"))
+            .json(&serde_json::json!({ "message": "Hello 🚀" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(insp.data_coding, 8);
+        assert_eq!(insp.charset, "UCS-2");
+
+        // 3. Start exact-count test via POST /api/start
+        let start_resp = client
+            .post(format!("{base}/api/start"))
+            .json(&serde_json::json!({
+                "host": "127.0.0.1",
+                "port": smsc.local_addr().port(),
+                "system_id": "bench",
+                "password": "benchpw",
+                "binds": 2,
+                "window": 16,
+                "tps": 0,
+                "max_messages": 30,
+                "duration_secs": 0,
+                "registered_delivery": 1,
+                "dest_addr": "628120000000",
+                "dest_range": 10,
+                "message": "web test"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(start_resp.status(), StatusCode::OK);
+
+        // Wait for completion via GET /api/state
+        let mut completed_report = None;
+        for _ in 0..50 {
+            let st: serde_json::Value = client
+                .get(format!("{base}/api/state"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if !st["running"].as_bool().unwrap_or(true) && st["last_report"].is_object() {
+                completed_report = Some(st["last_report"].clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let rep = completed_report.expect("web load test should complete");
+        assert_eq!(rep["total_sent"].as_u64(), Some(30));
+        assert_eq!(rep["total_ok"].as_u64(), Some(30));
+        assert_eq!(rep["aborted"].as_bool(), Some(false));
+
+        // 4. Start long-running test and abort it cleanly
+        let long_start = client
+            .post(format!("{base}/api/start"))
+            .json(&serde_json::json!({
+                "host": "127.0.0.1",
+                "port": smsc.local_addr().port(),
+                "binds": 1,
+                "window": 8,
+                "tps": 50,
+                "duration_secs": 30,
+                "message": "abort test"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(long_start.status(), StatusCode::OK);
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let abort_resp = client
+            .post(format!("{base}/api/abort"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(abort_resp.status(), StatusCode::OK);
+
+        let mut aborted_flag = false;
+        for _ in 0..50 {
+            let st: serde_json::Value = client
+                .get(format!("{base}/api/state"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if !st["running"].as_bool().unwrap_or(true) && st["last_report"].is_object() {
+                aborted_flag = st["last_report"]["aborted"].as_bool().unwrap_or(false);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(aborted_flag, "aborted test must mark report.aborted = true");
+
+        web.shutdown().await;
+        smsc.shutdown();
     }
 
     async fn read_next_pdu(

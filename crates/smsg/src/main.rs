@@ -21,8 +21,9 @@ use smsg_http::{
     load_tls_server_config, serve_http,
 };
 use smsg_sim::{
-    EsmeLoadConfig, GrpcLoadConfig, HttpLoadConfig, SmscSimConfig, SmscSimulator, WebhookSink,
-    run_esme_load, run_grpc_load, run_http_load,
+    EsmeBindMode, EsmeLoadConfig, EsmeStreamEvent, GrpcLoadConfig, HttpLoadConfig,
+    LoadTestWebConfig, LoadTestWebServer, SmscSimConfig, SmscSimulator, WebhookSink,
+    run_esme_load_with_observer, run_grpc_load, run_http_load,
 };
 use smsg_smpp::{ReloadableServerTls, SmppServer};
 use std::net::SocketAddr;
@@ -93,23 +94,24 @@ enum SimCommands {
         dlr_before_resp_prob: f64,
     },
     /// Run a pipelined multi-bind ESME SMPP load generator.
-    Esme {
-        #[arg(long, default_value = "127.0.0.1:2775")]
-        target: SocketAddr,
+    Esme(Box<EsmeSimArgs>),
+    /// Start an embedded browser-based SMPP Load Test UI with live TPS & latency charts.
+    Web {
+        /// Listen address for the load test web UI (default loopback only).
+        #[arg(long, default_value = "127.0.0.1:8999")]
+        bind: SocketAddr,
+        /// Pre-filled target SMPP server host.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Pre-filled target SMPP server port.
+        #[arg(long, default_value_t = 2775)]
+        port: u16,
+        /// Pre-filled SMPP system_id.
         #[arg(long = "system-id", default_value = "bench")]
         system_id: String,
+        /// Pre-filled SMPP password.
         #[arg(long, default_value = "benchpw")]
         password: String,
-        #[arg(long, default_value_t = 4)]
-        binds: usize,
-        #[arg(long, default_value_t = 512)]
-        window: usize,
-        #[arg(long, default_value_t = 0)]
-        rate: u64,
-        #[arg(long = "duration-secs", default_value_t = 10)]
-        duration_secs: u64,
-        #[arg(long, default_value_t = false)]
-        dlr: bool,
     },
     /// Run an HTTP/1.1 keep-alive pooled load generator.
     Http {
@@ -144,6 +146,88 @@ enum SimCommands {
         #[arg(long, default_value = "127.0.0.1:18080")]
         bind: SocketAddr,
     },
+}
+
+#[derive(clap::Args)]
+struct EsmeSimArgs {
+    /// Target SMPP server host:port (accepts IP:port or hostname:port).
+    #[arg(long, default_value = "127.0.0.1:2775")]
+    target: String,
+    #[arg(long = "system-id", default_value = "bench")]
+    system_id: String,
+    #[arg(long, default_value = "benchpw")]
+    password: String,
+    #[arg(long = "system-type", default_value = "")]
+    system_type: String,
+    /// SMPP interface version: 3.4 or 5.0.
+    #[arg(long, default_value = "3.4")]
+    version: String,
+    /// Bind mode: transceiver or transmitter.
+    #[arg(long = "bind-mode", default_value = "transceiver")]
+    bind_mode: String,
+    #[arg(long, default_value_t = 4)]
+    binds: usize,
+    #[arg(long, default_value_t = 512)]
+    window: usize,
+    /// Target submit_sm/sec across all binds (0 = uncapped).
+    #[arg(long, default_value_t = 0)]
+    rate: u64,
+    /// Maximum test duration in seconds (0 = unlimited when --count is set).
+    #[arg(long = "duration-secs", default_value_t = 10)]
+    duration_secs: u64,
+    /// Optional total message cap across all binds.
+    #[arg(long)]
+    count: Option<u64>,
+    /// Shorthand to request final delivery receipts (registered_delivery = 1).
+    #[arg(long, default_value_t = false)]
+    dlr: bool,
+    /// Explicit SMPP registered_delivery byte (overrides --dlr when set).
+    #[arg(long = "registered-delivery")]
+    registered_delivery: Option<u8>,
+    #[arg(long = "source-addr", default_value = "SMSG")]
+    source_addr: String,
+    #[arg(long = "source-ton", default_value_t = 0)]
+    source_ton: u8,
+    #[arg(long = "source-npi", default_value_t = 0)]
+    source_npi: u8,
+    #[arg(long = "source-range", default_value_t = 1)]
+    source_range: u64,
+    #[arg(long = "dest-addr", default_value = "628123456789")]
+    dest_addr: String,
+    #[arg(long = "dest-ton", default_value_t = 0)]
+    dest_ton: u8,
+    #[arg(long = "dest-npi", default_value_t = 0)]
+    dest_npi: u8,
+    #[arg(long = "dest-range", default_value_t = 1)]
+    dest_range: u64,
+    #[arg(long = "service-type", default_value = "")]
+    service_type: String,
+    #[arg(long = "esm-class", default_value_t = 0)]
+    esm_class: u8,
+    #[arg(long = "protocol-id", default_value_t = 0)]
+    protocol_id: u8,
+    #[arg(long = "priority", default_value_t = 0)]
+    priority_flag: u8,
+    #[arg(long = "data-coding")]
+    data_coding: Option<u8>,
+    #[arg(long = "schedule-delivery-time", default_value = "")]
+    schedule_delivery_time: String,
+    #[arg(long = "validity-period", default_value = "")]
+    validity_period: String,
+    #[arg(long, default_value = "Hello from smsg-sim")]
+    message: String,
+    /// Connect using SMPP over TLS.
+    #[arg(long, default_value_t = false)]
+    tls: bool,
+    #[arg(long = "tls-server-name")]
+    tls_server_name: Option<String>,
+    #[arg(long = "tls-ca-path")]
+    tls_ca_path: Option<String>,
+    #[arg(long = "tls-insecure-skip-verify", default_value_t = false)]
+    tls_insecure_skip_verify: bool,
+    /// Print 1-second live progress summaries to stderr during the test.
+    #[arg(long, default_value_t = false)]
+    live: bool,
 }
 
 #[derive(Subcommand)]
@@ -701,29 +785,139 @@ async fn cmd_sim(sim: SimCommands) -> Result<()> {
             smsc.shutdown();
             Ok(())
         }
-        SimCommands::Esme {
-            target,
+        SimCommands::Esme(args) => {
+            let resolved = tokio::net::lookup_host(&args.target)
+                .await
+                .with_context(|| format!("failed to resolve target '{}'", args.target))?
+                .next()
+                .with_context(|| format!("target '{}' resolved to no addresses", args.target))?;
+
+            let interface_version = match args.version.trim() {
+                "3.4" | "34" | "0x34" => 0x34u8,
+                "5.0" | "5" | "50" | "0x50" => 0x50u8,
+                other => anyhow::bail!("unsupported SMPP version '{other}' (expected 3.4 or 5.0)"),
+            };
+            let bind_mode = match args.bind_mode.trim().to_ascii_lowercase().as_str() {
+                "transceiver" | "trx" => EsmeBindMode::Transceiver,
+                "transmitter" | "tx" => EsmeBindMode::Transmitter,
+                other => anyhow::bail!(
+                    "unsupported --bind-mode '{other}' (expected transceiver or transmitter)"
+                ),
+            };
+            let max_messages = args.count.filter(|&n| n > 0);
+            if args.duration_secs == 0 && max_messages.is_none() {
+                anyhow::bail!("either --duration-secs > 0 or --count > 0 is required");
+            }
+
+            let tls_server_name = args.tls_server_name.or_else(|| {
+                args.target
+                    .rsplit_once(':')
+                    .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']').to_owned())
+            });
+
+            let cancel = CancellationToken::new();
+            let sig_cancel = cancel.clone();
+            tokio::spawn(async move {
+                wait_for_shutdown_signal().await;
+                sig_cancel.cancel();
+            });
+
+            let (obs_tx, obs_task) = if args.live {
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<EsmeStreamEvent>(256);
+                let task = tokio::spawn(async move {
+                    while let Some(ev) = rx.recv().await {
+                        if let EsmeStreamEvent::Tick(t) = ev {
+                            eprintln!(
+                                "[{:>5.1}s] binds={}/{} tps={:.1} ok_tps={:.1} sent={} ok={} err={} dlrs={} p50={:.2}ms p95={:.2}ms p99={:.2}ms",
+                                t.elapsed_secs,
+                                t.active_binds,
+                                t.target_binds,
+                                t.submit_tps,
+                                t.ok_tps,
+                                t.total_sent,
+                                t.total_ok,
+                                t.total_err,
+                                t.dlrs_received,
+                                t.latency_p50_ms,
+                                t.latency_p95_ms,
+                                t.latency_p99_ms,
+                            );
+                        }
+                    }
+                });
+                (Some(tx), Some(task))
+            } else {
+                (None, None)
+            };
+
+            let report = run_esme_load_with_observer(
+                EsmeLoadConfig {
+                    target: resolved,
+                    system_id: args.system_id,
+                    password: args.password,
+                    system_type: args.system_type,
+                    interface_version,
+                    bind_mode,
+                    binds: args.binds,
+                    window: args.window,
+                    rate: args.rate,
+                    duration: Duration::from_secs(args.duration_secs),
+                    max_messages,
+                    request_dlr: args.dlr,
+                    registered_delivery: args.registered_delivery,
+                    source_addr: args.source_addr,
+                    source_addr_ton: args.source_ton,
+                    source_addr_npi: args.source_npi,
+                    source_addr_range: args.source_range.max(1),
+                    dest_addr: args.dest_addr,
+                    dest_addr_ton: args.dest_ton,
+                    dest_addr_npi: args.dest_npi,
+                    dest_addr_range: args.dest_range.max(1),
+                    service_type: args.service_type,
+                    esm_class: args.esm_class,
+                    protocol_id: args.protocol_id,
+                    priority_flag: args.priority_flag,
+                    data_coding: args.data_coding,
+                    schedule_delivery_time: args.schedule_delivery_time,
+                    validity_period: args.validity_period,
+                    message: args.message,
+                    tls: args.tls,
+                    tls_server_name,
+                    tls_ca_path: args.tls_ca_path,
+                    tls_insecure_skip_verify: args.tls_insecure_skip_verify,
+                    tick_interval: Duration::from_secs(1),
+                },
+                cancel,
+                obs_tx,
+            )
+            .await?;
+            if let Some(t) = obs_task {
+                let _ = t.await;
+            }
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        SimCommands::Web {
+            bind,
+            host,
+            port,
             system_id,
             password,
-            binds,
-            window,
-            rate,
-            duration_secs,
-            dlr,
         } => {
-            let report = run_esme_load(EsmeLoadConfig {
-                target,
-                system_id,
-                password,
-                binds,
-                window,
-                rate,
-                duration: Duration::from_secs(duration_secs),
-                request_dlr: dlr,
-                ..Default::default()
+            let web = LoadTestWebServer::start(LoadTestWebConfig {
+                bind,
+                default_host: host,
+                default_port: port,
+                default_system_id: system_id,
+                default_password: password,
             })
             .await?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            info!(
+                url = %web.base_url(),
+                "SMPP Load Test Web UI running (Ctrl+C to stop)"
+            );
+            wait_for_shutdown_signal().await;
+            web.shutdown().await;
             Ok(())
         }
         SimCommands::Http {
@@ -1285,5 +1479,93 @@ trusted_proxies = ["not-a-cidr"]
             "s3cr3t pass "
         );
         assert!(read_password_from_reader(std::io::Cursor::new(b"\n")).is_err());
+    }
+
+    #[test]
+    fn cli_parses_sim_esme_extended_and_sim_web() {
+        let cli_esme = Cli::try_parse_from([
+            "smsg",
+            "sim",
+            "esme",
+            "--target",
+            "smsc.internal:2776",
+            "--system-id",
+            "user1",
+            "--password",
+            "secret",
+            "--version",
+            "5.0",
+            "--bind-mode",
+            "transmitter",
+            "--binds",
+            "8",
+            "--window",
+            "128",
+            "--rate",
+            "5000",
+            "--count",
+            "100000",
+            "--duration-secs",
+            "0",
+            "--source-addr",
+            "447000000000",
+            "--source-range",
+            "10",
+            "--dest-addr",
+            "628120000000",
+            "--dest-range",
+            "1000",
+            "--tls",
+            "--live",
+        ])
+        .expect("parse extended sim esme");
+        match cli_esme.command {
+            Commands::Sim {
+                sim: SimCommands::Esme(args),
+            } => {
+                assert_eq!(args.target, "smsc.internal:2776");
+                assert_eq!(args.version, "5.0");
+                assert_eq!(args.bind_mode, "transmitter");
+                assert_eq!(args.count, Some(100_000));
+                assert_eq!(args.source_range, 10);
+                assert_eq!(args.dest_range, 1000);
+                assert!(args.tls);
+                assert!(args.live);
+            }
+            _ => panic!("expected SimCommands::Esme"),
+        }
+
+        let cli_web = Cli::try_parse_from([
+            "smsg",
+            "sim",
+            "web",
+            "--bind",
+            "127.0.0.1:9099",
+            "--host",
+            "10.0.1.20",
+            "--port",
+            "2775",
+            "--system-id",
+            "bench",
+        ])
+        .expect("parse sim web");
+        match cli_web.command {
+            Commands::Sim {
+                sim:
+                    SimCommands::Web {
+                        bind,
+                        host,
+                        port,
+                        system_id,
+                        ..
+                    },
+            } => {
+                assert_eq!(bind, "127.0.0.1:9099".parse::<SocketAddr>().unwrap());
+                assert_eq!(host, "10.0.1.20");
+                assert_eq!(port, 2775);
+                assert_eq!(system_id, "bench");
+            }
+            _ => panic!("expected SimCommands::Web"),
+        }
     }
 }
