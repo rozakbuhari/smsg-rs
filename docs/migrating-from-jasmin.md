@@ -221,7 +221,7 @@ log_body = true                            # redacted as "** <N> byte content **
 
 ## 5. Replacing `stunnel` with Native SMPP-over-TLS (`:2776`)
 
-Jasmin's SMPP server has no native TLS listener, so production setups typically wrap `:2775` in a `stunnel` sidecar. `smsg-rs` terminates SMPP-over-TLS natively on `:2776` with automatic certificate hot-reload:
+Jasmin's SMPP server has no native TLS listener, so production setups typically wrap `:2775` in a `stunnel` sidecar. `smsg-rs` terminates SMPP-over-TLS natively on `:2776` with zero-downtime certificate hot-reload (automatic file-mtime watching, `SIGHUP`, and `POST /admin/tls/reload` across all native TLS listeners):
 
 - **Standalone / `smsg.toml`**: Set `tls_bind`, `cert_path`, and `key_path` under `[smpp_server]`.
 - **Kubernetes (Helm)**: Enable `smppTls` in `deploy/helm/smsg-rs/values.yaml` (either pointing at an existing TLS Secret or letting `cert-manager` provision and renew it automatically):
@@ -258,7 +258,7 @@ jasmin_rest_quirks = true
 
 # Multipart splitting defaults matching Jasmin
 long_content_max_parts = 5
-long_content_split = "sar"          # "sar", "udh" (8-bit), or "udh16" (16-bit)
+long_content_split = "sar"          # "sar" (16-bit SAR TLVs) or "udh" (8-bit UDH)
 
 # DLR PDU type sent to downstream ESMEs
 dlr_pdu_mode = "deliver_sm"         # "deliver_sm" or "data_sm"

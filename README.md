@@ -41,9 +41,9 @@
 |---|---|---|
 | **Runtime & Topology** | 7 processes (`jasmind`, `dlrlookupd`, `dlrd`, `deliversmd`, `interceptord`, `restapi`, `celery`) + RabbitMQ + Redis | **One static binary** (Tokio work-stealing + lock-free per-bind actors) |
 | **Deployment Modes** | Always requires RabbitMQ + Redis | **Standalone**: zero external deps (`fjall` WAL + SQLite). **Cluster**: NATS JetStream + PostgreSQL |
-| **Serialization & Safety** | `pickle` across queues, Redis, and config stores (RCE risk) | Strictly typed `serde`/`bincode` envelopes; zero code-executing deserialization |
+| **Serialization & Safety** | `pickle` across queues, Redis, and config stores (RCE risk) | Strictly typed Rust binary envelopes (zero code-executing deserialization) |
 | **Routing Engine** | Sequential `O(N)` Python `re` scanning | Lock-free compiled snapshot (`ArcSwap`): E.164 digit trie + `RegexSet` + `RoaringBitmap` (< 0.5 µs) |
-| **Throughput** | ~1.5k–5k msg/s per node | **120k–254k msg/s** durable per 8-vCPU node (fsync / JetStream enabled) |
+| **Throughput** | ~1.5k–5k msg/s per node | **120k msg/s** sustained 0-backlog parity (up to **254k msg/s** durable WAL ingest burst) per 8-vCPU node |
 | **High Availability** | Single-node state; SMPP client connector is a SPOF | Stateless active-active ingress, fenced KV leases, dynamic bind rebalancing, zero-`ESME_RALYBND` rolling deploys |
 | **Rate Limiting** | Inter-arrival delta with zero burst | Lock-free GCRA (`governor`) with configurable burst + AIMD congestion backoff |
 
@@ -98,7 +98,7 @@ flowchart LR
 - **Legacy HTTP API (`:1401`):** `/send`, `/rate`, `/balance`, `/ping` (`Jasmin/PONG`), and `/metrics` emitting Jasmin-compatible Prometheus metric names (`httpapi_*`, `smppsapi_*`, `smppc_*`).
 - **REST API (`:1402`):** `/ping`, `/secure/{balance,rate,send,sendbatch}` (with configurable `compat.jasmin_rest_quirks`) plus modern HTTP/2 `/v2/messages` and `/v2/messages:batch`.
 - **gRPC v2 API (`:50051`):** `tonic` service defined in [proto/smsg/v2/gateway.proto](proto/smsg/v2/gateway.proto) supporting `Ping`, `GetBalance`, `CheckRate`, `Submit`, `SubmitBatch`, and pipelined bidirectional `StreamSubmit`.
-- **SMPP v3.4 / v5.0 Server (`:2775`, TLS `:2776`) & Client Connectors:** Lenient zero-copy `Bytes`-backed codec tolerating real-world carrier quirks (v5.0 `0x50` bind negotiation & `0x0600..0x0613` TLVs, USSD `ussd_service_op` / `its_session_info`, Flash Class 0, WAP Push SI, TLV-only & `message_payload` DLRs, hex↔dec ID base conversion, opt-in per-connector `auto_detect_ton_npi`), TX/RX/TRX multi-bind routing, live TLS certificate hot-reload (with Helm `smppTls` & `cert-manager` support), strict state/timer enforcement, and nightly `cargo-fuzz` CI.
+- **SMPP v3.4 / v5.0 Server (`:2775`, TLS `:2776`) & Client Connectors *(excl. cell `broadcast_sm`)*:** Lenient zero-copy `Bytes`-backed codec tolerating real-world carrier quirks (v3.4 `0x34` default and configurable upstream/server v5.0 `0x50` bind negotiation & `0x0600..0x0613` TLVs, USSD `ussd_service_op` / `its_session_info`, Flash Class 0, WAP Push SI, TLV-only & `message_payload` DLRs, hex↔dec ID base conversion, opt-in per-connector `auto_detect_ton_npi`), TX/RX/TRX multi-bind routing, live TLS certificate hot-reload (`POST /admin/tls/reload`, `SIGHUP`, and file-mtime watching across SMPP/HTTP/Admin/gRPC, with Helm `smppTls` & `cert-manager` support), strict state/timer enforcement, and nightly `cargo-fuzz` CI.
 - **Admin REST API (`:8991`), `smsgctl` CLI & Embedded Web UI (`/ui`):** Constant-time Bearer-authenticated CRUD + partial `PATCH` for groups, users, quotas, SMPP/HTTP connectors, filters, MT/MO routes (including route flush), webhook interceptors, live session unbind/ban, per-user/connector/SMPP server stats, opt-in CORS (`admin.cors_allowed_origins`), cluster slot visibility, dry-run route testing (`POST /admin/routes/test`), opt-in CDR `submit_log` & delivery analytics (`/admin/logs`, `/admin/analytics/{summary,daily}`), and persistent DLQ inspection/replay/purge — operable via `smsgctl` (including interactive `smsgctl shell`) or the zero-dependency full-CRUD embedded dashboard at `http://127.0.0.1:8991/ui`.
 
 ### Carrier-Grade Core
@@ -122,7 +122,7 @@ Measured on Intel Core i7-14700K (Linux, NVMe, pinned CPUs, `--release`, full `S
 |---|---|---:|---|
 | **SMPP Server → WAL → 8-bind SMSC** | Standalone, 8 vCPU, `SyncData` ON | **119,870 msg/s** (262k burst) | p99 **3.35 ms** |
 | **Legacy HTTP `/send`** | Standalone, 8 vCPU, `SyncData` ON | **191,327 RPS** | p99 **2.64 ms** |
-| **gRPC v2 `StreamSubmit` (steady)** | Standalone, 8 vCPU, `SyncData` ON | **253,884 msg/s** (261k peak) | p50 **0.82 ms** / p99 **3.57 ms** |
+| **gRPC v2 `StreamSubmit` (WAL ingest burst)\*** | Standalone, 8 vCPU, `SyncData` ON | **253,884 msg/s** (261k peak) | p50 **0.82 ms** / p99 **3.57 ms** |
 | **2-Node Cluster gRPC Ingest (peak)** | 4 + 4 vCPU, NATS R1 + Postgres | **235,937 msg/s** | p99 **10.8 ms** (165 MiB RSS/node) |
 | **2-Node Cluster Simultaneous In + Out** | 4 + 4 vCPU, 8 binds (4+4), 0 ms SMSC | **121,033 in / 120,954 out** | 100% real-time parity, 0 backlog |
 | **2-Node Cluster Egress Drain (R1)** | 4 + 4 vCPU, JetStream R1 → 8-bind SMSC | **144,887 avg / 155,731 peak** | ~24% CPU/node (NATS-bound) |
@@ -130,6 +130,8 @@ Measured on Intel Core i7-14700K (Linux, NVMe, pinned CPUs, `--release`, full `S
 | **3-Node NATS R3 Meta-Leader Kill** | Hard-stop leader mid-burst (`2/3` quorum) | **99.996% ok** (1.545M msgs) | Zero downtime, all 8 SMSC leases preserved |
 | **Single-Bind SMSC Rolling Takeover** | Docker NATS + Postgres chaos suite | **13 ms** takeover | +20 MTs in **97 ms**, `0` `ESME_RALYBND` |
 | **8-Bind Rebalance (Join / Leave)** | Docker NATS + Postgres chaos suite | `8+0 → 4+4` in **936 ms** | `4+4 → 8+0` in **54 ms**, `0` `ESME_RALYBND` |
+
+> **\*Burst vs. Sustained Parity Context:** The **253,884 msg/s** gRPC `StreamSubmit` (and 262k SMPP peak) figures measure **durable WAL ingest burst** outpacing the 8-bind 20 ms SMSC simulator—accumulating a 3.2–4.2 M message WAL backlog (~4.8 GiB RSS during the burst and 0.20% server-side admission rejections). For **sustained, zero-backlog ingress + egress parity**, refer to **119,870 msg/s** standalone (420 MiB RSS, 0 errors), **121,033 in / 120,954 out** on the 2-node cluster (144 MiB RSS/node, 0 backlog), and **53,985 msg/s** on the 3-node NATS R3 Raft cluster (48–123 MiB RSS/node, 0 errors). See [bench/RESULTS.md](bench/RESULTS.md) for full caveats and exact reproduction commands.
 
 ---
 
@@ -295,7 +297,7 @@ See [docs/api-reference.md](docs/api-reference.md) for complete Legacy HTTP, RES
 |---|---|
 | [`smsg-core`](crates/smsg-core) | Domain types, fixed-point `Money`, validated IDs, Argon2id + keyed-BLAKE3 `AuthCache`, error/status mapping |
 | [`smsg-sms`](crates/smsg-sms) | Clean-room 3GPP TS 23.038 GSM-7 / UCS-2 / Latin-1 codecs, escape/surrogate-safe splitting, DLR parsing, MO reassembly |
-| [`smsg-smpp`](crates/smsg-smpp) | Zero-copy lenient SMPP v3.4/v5.0 codec, SMPP server & multi-bind client session engines, hot-reloadable TLS |
+| [`smsg-smpp`](crates/smsg-smpp) | Zero-copy lenient SMPP v3.4/v5.0 codec (excl. cell `broadcast_sm`), SMPP server & multi-bind client session engines, hot-reloadable TLS |
 | [`smsg-router`](crates/smsg-router) | Lock-free compiled routing table (`ArcSwap` + E.164 digit trie + `RegexSet` + `RoaringBitmap`) and 17 filter types |
 | [`smsg-store`](crates/smsg-store) | Pluggable storage backends: standalone (`fjall` rotating WAL + SQLite) and cluster (NATS JetStream + PostgreSQL) |
 | [`smsg-engine`](crates/smsg-engine) | Core 9-step MT pipeline, egress manager, DLR/MO dispatchers, SSRF-safe webhooks, fenced cluster HA coordinator |
@@ -308,6 +310,8 @@ See [docs/api-reference.md](docs/api-reference.md) for complete Legacy HTTP, RES
 
 ## Documentation
 
+- [Public Roadmap](ROADMAP.md) — Milestone plan from `v0.5.3` through `v1.0.0` LTS, Stability Contract preview, and explicit non-goals
+- [Changelog](CHANGELOG.md) — Release history and unreleased changes
 - [Architecture & Design](docs/architecture.md) — MT pipeline, storage engines, DLR rendezvous, and Jasmin bugs fixed by design
 - [API Reference](docs/api-reference.md) — Legacy HTTP, REST, HTTP `/v2`, gRPC v2, SMPP, and Admin APIs
 - [Migrating from Jasmin](docs/migrating-from-jasmin.md) — Safe pickle-free export, filter mapping, and rolling cutover
@@ -315,6 +319,8 @@ See [docs/api-reference.md](docs/api-reference.md) for complete Legacy HTTP, RES
 - [Deploying on AWS EC2](docs/deploy-aws-ec2.md) — Step-by-step production deployment for both standalone EC2 and multi-AZ active-active clusters (NLB, 3-AZ NATS R3, RDS PostgreSQL, systemd)
 - [Benchmark Methodology & Results](bench/RESULTS.md) — Standalone, cluster, and chaos verification numbers
 - [Grafana Dashboard](deploy/grafana/smsg-overview.json) — Ready-to-import Prometheus dashboard JSON
+- [Security Policy](SECURITY.md) — Supported versions, private vulnerability reporting, and security boundaries
+- [Contributing Guide](CONTRIBUTING.md) — Local setup, CI gates, clean-room guidelines, and PR conventions
 
 ---
 
@@ -344,13 +350,13 @@ cargo llvm-cov nextest -p smsg-smpp -p smsg-engine -E 'not binary(cluster_ha_and
 - **Privacy by default:** `[logging].log_privacy = true` redacts SMS message bodies and credentials from structured logs.
 - **Supply chain:** `cargo-deny` enforces `MIT OR Apache-2.0` licensing (blocking GPL/AGPL/MPL crates) and RustSec advisory checks on every commit.
 
-To report a security issue, please open a private security advisory on GitHub rather than a public issue.
+To report a security issue, please follow [SECURITY.md](SECURITY.md) and open a private security advisory on GitHub rather than a public issue.
 
 ---
 
 ## Contributing
 
-Contributions are welcome! Please open an issue to discuss larger architectural changes before submitting a pull request, and ensure all CI checks (`cargo fmt`, `cargo clippy -D warnings`, `cargo deny check`, and `cargo nextest run --workspace`) pass.
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) and check [ROADMAP.md](ROADMAP.md) before starting larger architectural changes, and ensure all CI checks (`cargo fmt`, `cargo clippy -D warnings`, `cargo deny check`, and `cargo nextest run --workspace`) pass.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in `smsg-rs` by you, as defined in the Apache-2.0 license, shall be dual-licensed as below, without any additional terms or conditions.
 

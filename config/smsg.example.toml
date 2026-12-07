@@ -5,7 +5,9 @@ data_dir = "/var/lib/smsg"
 [http]
 legacy_bind = "0.0.0.0:1401"
 rest_bind = "0.0.0.0:1402"
-# Optional native TLS for Legacy HTTP and REST/v2 listeners (PEM certificate & private key):
+# Optional native TLS for Legacy HTTP and REST/v2 listeners (PEM certificate & private key).
+# All native TLS listeners support live hot-reload via POST /admin/tls/reload, SIGHUP,
+# or automatic periodic file-mtime watching:
 # cert_path = "/etc/smsg/tls/http.crt"
 # key_path = "/etc/smsg/tls/http.key"
 
@@ -65,7 +67,10 @@ cors_allowed_origins = []
 allow_private_webhooks = false
 allowed_webhook_cidrs = []
 # CIDRs of trusted reverse proxies (HAProxy/Envoy/NLB) allowed to supply client IPs
-# via X-Forwarded-For / X-Real-IP / PROXY protocol v2 (empty = use direct socket peer IP).
+# via X-Forwarded-For / X-Real-IP on HTTP, REST, v2, Admin, and gRPC listeners
+# (empty = use direct socket peer IP).
+# NOTE: SMPP PROXY protocol v2 is planned for v0.7.0 (not yet implemented in v0.5.x;
+# see deploy/haproxy/haproxy.cfg).
 # trusted_proxies = ["10.0.0.0/8"]
 # Optional HMAC-SHA256 shared secret for signing outbound DLR, MO, and interceptor webhooks.
 # Override via SMSG_WEBHOOK_SIGNING_SECRET environment variable.
@@ -129,6 +134,9 @@ log_privacy = true
 # max_window = 256
 # username = "smppclient"
 # password = "password"
+# # Upstream SMPP protocol interface_version: 0x34 (52, SMPP v3.4, default) or 0x50 (80, SMPP v5.0).
+# # (Also configurable per connector via Admin API POST/PATCH /admin/connectors/smpp.)
+# # interface_version = 0x34
 # submit_throughput = 0.0
 # # Opt-in automatic TON/NPI inference for HTTP/REST/gRPC ingress (false = static connector defaults).
 # auto_detect_ton_npi = false

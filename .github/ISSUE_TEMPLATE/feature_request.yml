@@ -1,0 +1,61 @@
+name: Feature Request
+description: Propose a new capability, API enhancement, or operational improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before proposing a new feature, please check [ROADMAP.md](https://github.com/rozakbuhari/smsg-rs/blob/main/ROADMAP.md) to see whether it is already planned or listed as an explicit non-goal.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target Area
+      options:
+        - SMPP Server / Client Protocol
+        - HTTP / REST / v2 / gRPC API
+        - Routing, Filters, QBR, or Interceptors
+        - Billing, Quotas, or CDR Analytics
+        - Security, TLS, Auth, or Compliance
+        - Cluster HA, Storage, or Observability
+        - Admin API, smsgctl CLI, or Embedded Web UI
+        - Jasmin Migration Tooling
+        - Packaging / Deployment (Docker, Helm, OS Packages)
+        - Documentation / Developer Tools
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement / Use Case
+      description: What operational or telecom problem are you trying to solve, and why does current smsg-rs behavior fall short?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the API, TOML config, CLI flags, or behavior you envision.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Have you considered workarounds (e.g. HTTP webhook interceptors, existing filters, external reverse proxy)?
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-Submission Checks
+      options:
+        - label: I checked ROADMAP.md and existing issues to avoid duplicates.
+          required: true
+        - label: This proposal does not require executing Python `pickle` or adding GPL/AGPL/MPL dependencies.
+          required: true

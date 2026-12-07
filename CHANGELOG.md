@@ -1,0 +1,79 @@
+# Changelog
+
+All notable changes to `smsg-rs` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (pre-1.0 minor releases may introduce breaking changes until the `v1.0.0` stability freeze; see [ROADMAP.md](ROADMAP.md)).
+
+---
+
+## [Unreleased]
+
+### Added
+- **Live TLS certificate hot-reload** across SMPP (`:2776`), HTTP/REST (`:1401`/`:1402`), Admin (`:8991`), and gRPC (`:50051`) listeners via `POST /admin/tls/reload`, Unix `SIGHUP`, and automatic periodic file-mtime watching (keeping active certificates intact if reload fails).
+- **Upstream SMPP client `interface_version` (`0x34` / `0x50`)** configuration on SMPP connectors (defaulting to `0x34` for SMPP v3.4, with `0x50` enabling upstream SMPP v5.0 binds).
+- **NATS `.creds` NKey/JWT authentication** wired via `async-nats` `nkeys` support for `[cluster].nats_creds_path`.
+- **PostgreSQL `settled_bills` retention**: added `idx_settled_bills_created_at` index and 7-day automatic pruning (matching standalone SQLite).
+- **Community & project documentation**: added [ROADMAP.md](ROADMAP.md), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), `CHANGELOG.md`, and structured `.github/ISSUE_TEMPLATE/` YAML forms (including a Carrier Interop Quirk template).
+
+### Changed
+- Migrated PEM certificate/key parsing from unmaintained `rustls-pemfile` (`RUSTSEC-2025-0134`) to `rustls-pki-types` and improved default system CA certificate loading for SMPP TLS clients.
+- Removed unused `aho-corasick` crate dependency from `smsg-router` and the workspace.
+- Improved documentation accuracy across `README.md`, `config/smsg.example.toml`, and `docs/*.md` (clarifying SMPP PROXY protocol v2 as planned for `v0.7.0`, SMPP v5.0 scope excluding cell `broadcast_sm`, `compat.long_content_split` options, and benchmark burst vs. sustained 0-backlog parity context).
+
+### Fixed
+- **Prometheus `/metrics`:** Added compliant `# HELP` lines before every metric's `# TYPE`, fixed `read_rss_bytes()` to avoid hardcoded 4096-byte page assumptions on 16K/64K ARM64 kernels, and fixed placeholder/aliased `smppc_*` connector metrics.
+
+---
+
+## [0.5.2] - 2026-12-07
+
+### Fixed
+- `smsg-sim`: Drain trailing delivery receipts (DLRs) on SMPP TRX binds before unbinding during load tests ([#4](https://github.com/rozakbuhari/smsg-rs/pull/4)).
+
+---
+
+## [0.5.1] - 2026-12-07
+
+### Fixed
+- `smsgctl`: Decode redacted user and SMPP connector DTOs returned by the Admin API, and added a local Docker loadtest helper script ([#3](https://github.com/rozakbuhari/smsg-rs/pull/3)).
+
+### Security
+- Bumped `serde_json` to `1.0.157` addressing `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650`.
+
+---
+
+## [0.5.0] - 2026-12-07
+
+### Added
+- **SMPP Load Test Web UI (`smsg sim web`)** and extended multi-bind ESME load generator with live SSE TPS/latency telemetry, TLS support, and encoding inspection ([#2](https://github.com/rozakbuhari/smsg-rs/pull/2)).
+- **Native `rustls` TLS** on Legacy HTTP (`:1401`), REST/v2 (`:1402`), Admin (`:8991`), and gRPC (`:50051`) listeners alongside SMPP-over-TLS (`:2776`) ([#1](https://github.com/rozakbuhari/smsg-rs/pull/1)).
+- **Structured NATS auth & TLS** configuration (`nats_token`, `nats_username`/`nats_password`, `nats_tls_enabled`, `nats_tls_ca_cert`) with URL userinfo redaction in logs ([#1](https://github.com/rozakbuhari/smsg-rs/pull/1)).
+- **Trusted reverse-proxy client IP propagation** (`[security].trusted_proxies`) across HTTP, REST, Admin, and gRPC listeners ([#1](https://github.com/rozakbuhari/smsg-rs/pull/1)).
+- **Readiness probe (`GET :1401/readyz`)** checking store/PostgreSQL/NATS readiness ([#1](https://github.com/rozakbuhari/smsg-rs/pull/1)).
+- **Redacted Admin DTOs** (`RedactedUser`, `RedactedSmppClientConfig`) omitting password hashes and carrier credentials from Admin GET responses and Web UI ([#1](https://github.com/rozakbuhari/smsg-rs/pull/1)).
+- **Carrier interoperability & billing controls:** `send_more_messages_to_send` (`0x0426` toggle), `apply_ton_npi_on_unknown`, `[compat].refund_on_permanent_failure` (default `true`, fixing `jookies/jasmin#603`), midnight-wrapping `TimeInterval` filters, and decoded `ShortMessage` regex matching ([#1](https://github.com/rozakbuhari/smsg-rs/pull/1)).
+
+### Fixed & Hardened
+- Comprehensive architecture, protocol, security, and Jasmin parity audit fixes across all 10 crates ([#1](https://github.com/rozakbuhari/smsg-rs/pull/1)):
+  - **Storage & WAL:** Sealed and reaped WAL segments atomically after commit; fixed ledger split-billing escrow/corruption edge cases, cluster lease handling, and DLR reuse edge cases.
+  - **Engine & Protocol:** Resolved audited SSRF, billing, ingress, routing, DLR, MO, webhook interceptor, SMPP codec/session, SMS encoding, and cluster HA bugs.
+  - **HTTP & gRPC:** Enforced upfront `http_bulk` authorization, batch/stream/body size limits, request timeouts, and per-IP auth failure throttling with exponential lockout.
+  - **Migration & Deploy:** Improved `smsg migrate jasmin` fidelity (preserving fine-grained authorizations, value filters, and mixed MO failover) and hardened Docker, Compose, HAProxy, Helm chart, systemd unit, and `deny.toml` configurations.
+
+---
+
+## Earlier Releases (`v0.1.0` – `v0.4.0`)
+
+- **`v0.4.0` (2026-12-07):** Structured opt-in CDR event pipeline (`[cdr]` SQLite/PostgreSQL `submit_log`, JSONL, NATS `smsg.cdr.*`), delivery analytics API (`/admin/logs`, `/admin/analytics/{summary,daily}`), `QuotaThreshold` filter, partial `PATCH` updates for users & SMPP connectors, opt-in Admin CORS, full-CRUD embedded Web UI (`/ui`), and Helm `smppTls` / `cert-manager` support.
+- **`v0.3.0` (2026-12-06):** Carrier interoperability enhancements (`auto_detect_ton_npi`, weighted route live effective shares, extended `smsgctl` commands).
+- **`v0.2.1` (2026-12-06):** Native PostgreSQL TLS (`sslmode=require` / `verify-full` for Amazon RDS), fix for MD5-to-Argon2id upgrade race, and AWS EC2 production deployment guide.
+- **`v0.2.0` (2026-12-05):** Operator UX (`smsgctl` CLI + REPL, embedded Web Admin UI, DLQ inspection/replay, dry-run route tester), OpenTelemetry OTLP tracing, structured audit logging, HMAC-SHA256 webhook signing, SMPP v5.0 carrier interop, nightly `cargo-fuzz` CI, and 3-node NATS JetStream R3 Raft benchmarks & failover verification.
+- **`v0.1.1` (2026-12-05):** Automated multi-arch static binary & GHCR container releases, MD5-to-Argon2id revocation race fix, Rust `1.100` MSRV.
+- **`v0.1.0` (2026-12-05):** Initial release — standalone (`fjall` WAL + SQLite) and active-active cluster (NATS JetStream + PostgreSQL) SMS gateway with Jasmin Legacy HTTP/REST/SMPP compatibility, gRPC v2 `StreamSubmit`, lock-free `ArcSwap` routing, race-free DLR rendezvous, and fenced SMSC bind leasing.
+
+---
+
+[Unreleased]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.1...v0.5.2
+[0.5.1]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/rozakbuhari/smsg-rs/compare/v0.4.0...v0.5.0
