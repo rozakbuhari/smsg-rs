@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+---
+
+## [0.5.3] - 2026-12-07
+
 ### Added
 - **Live TLS certificate hot-reload** across all native TLS listeners (`legacy_http`, `rest_http`, `admin_http`, `smpp_tls`, and `grpc`) via `POST /admin/tls/reload` (returning structured JSON `status`/`total`/`reloaded`/`failed`/`listeners`), Unix `SIGHUP`, and an automatic 30-second symlink-aware file watcher (keeping active certificates intact if reload fails).
 - **Upstream SMPP client `interface_version`** configuration on SMPP connectors (`0x34` / `52` / `"3.4"` for SMPP v3.4 [default], or `0x50` / `80` / `"5.0"` for SMPP v5.0) across `[bootstrap.smpp_connectors]` and Admin API `POST`/`PATCH /admin/connectors/smpp`.
@@ -73,7 +77,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
-[Unreleased]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/rozakbuhari/smsg-rs/compare/v0.4.0...v0.5.0
