@@ -3,7 +3,7 @@ import starlight from '@astrojs/starlight';
 import starlightLinksValidator from 'starlight-links-validator';
 import remarkMermaid from './src/plugins/remark-mermaid.mjs';
 
-const siteUrl = process.env.SITE_URL || 'https://smsg-rs.pages.dev';
+const siteUrl = process.env.SITE_URL || 'https://smsg-rs.dev';
 
 export default defineConfig({
   site: siteUrl,

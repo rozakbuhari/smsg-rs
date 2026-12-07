@@ -4,7 +4,7 @@ import SiteNav from '../components/SiteNav.astro';
 import SiteFooter from '../components/SiteFooter.astro';
 import benchData from '../data/benchmarks.json';
 
-const siteUrl = (import.meta.env.SITE || 'https://smsg-rs.pages.dev').replace(/\/$/, '');
+const siteUrl = (import.meta.env.SITE || 'https://smsg-rs.dev').replace(/\/$/, '');
 const pageTitle = 'Benchmarks & Verification — smsg-rs';
 const pageDesc =
   'Complete verified release benchmarks, Criterion micro-benchmarks, 2-node R1 & 3-node NATS R3 Raft cluster tests, Docker chaos failover timings, and nightly cargo-fuzz results for smsg-rs.';

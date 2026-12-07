@@ -55,7 +55,7 @@ jobs:
       - name: Build Astro + Starlight site & validate links
         working-directory: site
         env:
-          SITE_URL: ${{ vars.SITE_URL || 'https://smsg-rs.pages.dev' }}
+          SITE_URL: ${{ vars.SITE_URL || 'https://smsg-rs.dev' }}
         run: npm run build
 
       - name: Upload built site artifact

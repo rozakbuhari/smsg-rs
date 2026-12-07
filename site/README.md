@@ -43,12 +43,12 @@ You can deploy either via **Cloudflare Pages Git integration** or via the reposi
 - **Build output directory:** `dist`
 - **Environment variables:**
   - `NODE_VERSION=24`
-  - `SITE_URL=https://<your-pages-domain>` *(optional; defaults to `https://smsg-rs.pages.dev`)*
+  - `SITE_URL=https://<your-custom-domain>` *(optional; defaults to `https://smsg-rs.dev`)*
 
 ### Option B: GitHub Actions (`docs.yml`)
 Add the following repository secrets in GitHub Settings → Secrets and variables → Actions:
 - `CLOUDFLARE_API_TOKEN` (Cloudflare Pages: Edit permission)
 - `CLOUDFLARE_ACCOUNT_ID`
-- Optional repository variables: `CF_PAGES_PROJECT` (defaults to `smsg-rs`), `SITE_URL` (defaults to `https://smsg-rs.pages.dev`)
+- Optional repository variables: `CF_PAGES_PROJECT` (defaults to `smsg-rs`), `SITE_URL` (defaults to `https://smsg-rs.dev`)
 
 PRs and forks without Cloudflare secrets still build and validate all internal links cleanly without failing.
