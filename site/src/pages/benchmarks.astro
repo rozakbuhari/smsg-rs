@@ -1,0 +1,692 @@
+---
+import '../styles/custom.css';
+import SiteNav from '../components/SiteNav.astro';
+import SiteFooter from '../components/SiteFooter.astro';
+import benchData from '../data/benchmarks.json';
+
+const siteUrl = (import.meta.env.SITE || 'https://smsg-rs.pages.dev').replace(/\/$/, '');
+const pageTitle = 'Benchmarks & Verification — smsg-rs';
+const pageDesc =
+  'Complete verified release benchmarks, Criterion micro-benchmarks, 2-node R1 & 3-node NATS R3 Raft cluster tests, Docker chaos failover timings, and nightly cargo-fuzz results for smsg-rs.';
+
+const reproSmsc = `# 1. Start mock upstream SMSC simulator (pinned CPUs 8-15)
+taskset -c 8-15 ./target/release/smsg sim smsc \\
+  --bind 127.0.0.1:2776 --latency-ms 20 --window 512`;
+
+const reproGateway = `# 2. Run release smsg-rs gateway (pinned 8 vCPUs 0-7, SyncData fsync ON)
+taskset -c 0-7 ./target/release/smsg run -c bench/smsg.bench.toml`;
+
+const reproLoad = `# 3a. Drive SMPP steady-state load (pinned CPUs 16-27)
+taskset -c 16-27 ./target/release/smsg sim esme \\
+  --target 127.0.0.1:2775 --system-id demo --password change-me \\
+  --binds 8 --window 64 --duration-secs 30
+
+# 3b. Drive gRPC v2 StreamSubmit load
+taskset -c 16-27 ./target/release/smsg sim grpc \\
+  --target http://127.0.0.1:50051 --username demo --password change-me \\
+  --streams 8 --in-flight 32 --duration-secs 30
+
+# 3c. Run real Docker NATS + PostgreSQL cluster HA & chaos suite
+cargo nextest run -p smsg-engine --test cluster_ha_and_chaos`;
+---
+
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{pageTitle}</title>
+    <meta name="description" content={pageDesc} />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="canonical" href={`${siteUrl}/benchmarks/`} />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={pageTitle} />
+    <meta property="og:description" content={pageDesc} />
+    <meta property="og:image" content={`${siteUrl}/og-card.svg`} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#090C10" />
+    <script is:inline>
+      (function () {
+        const saved = localStorage.getItem('starlight-theme');
+        document.documentElement.dataset.theme = saved === 'light' ? 'light' : 'dark';
+      })();
+    </script>
+  </head>
+  <body class="noc-page">
+    <SiteNav active="benchmarks" />
+
+    <main>
+      <section class="bm-hero noc-grid-bg">
+        <div class="noc-container">
+          <div class="bm-hero-top">
+            <div>
+              <span class="noc-kicker">Benchmarks &amp; Verification · {benchData.meta.version}</span>
+              <h1 class="bm-title">Reproducible Throughput, Latency &amp; Chaos Verification</h1>
+              <p class="bm-lead">
+                Full release-mode numbers from
+                <a
+                  href="https://github.com/rozakbuhari/smsg-rs/blob/main/bench/RESULTS.md"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <code>bench/RESULTS.md</code>
+                </a>
+                — measured with durable <code>fjall</code> WAL <code>SyncData</code> fsync ON or
+                NATS JetStream FileStore persistence ON.
+              </p>
+            </div>
+            <div class="bm-jump noc-mono">
+              <a href="#standalone">Standalone</a>
+              <a href="#cluster-r1">2-Node R1</a>
+              <a href="#cluster-r3">3-Node R3 Raft</a>
+              <a href="#chaos">Chaos &amp; HA</a>
+              <a href="#micro">Micro-Bench</a>
+              <a href="#verification">Fuzz &amp; LCOV</a>
+              <a href="#reproduce">Reproduce</a>
+            </div>
+          </div>
+
+          <!-- Hardware & Durability Card -->
+          <div class="bm-env noc-card">
+            <div class="bm-env-item">
+              <span class="bm-env-label">Host Hardware</span>
+              <span class="bm-env-val noc-mono">{benchData.meta.host}</span>
+            </div>
+            <div class="bm-env-item">
+              <span class="bm-env-label">Rust Toolchain</span>
+              <span class="bm-env-val noc-mono">{benchData.meta.toolchain}</span>
+            </div>
+            <div class="bm-env-item">
+              <span class="bm-env-label">Cluster Infrastructure</span>
+              <span class="bm-env-val noc-mono">{benchData.meta.docker}</span>
+            </div>
+            <div class="bm-env-item">
+              <span class="bm-env-label">Durability Policy</span>
+              <span class="bm-env-val">{benchData.meta.durabilityNote}</span>
+            </div>
+          </div>
+
+          <div class="bm-honest noc-card">
+            <span class="noc-pill noc-pill-amber">Methodology · Burst vs. Sustained Parity</span>
+            <p>{benchData.honestNote}</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 1: Standalone Pinned 8-vCPU -->
+      <section class="noc-section" id="standalone">
+        <div class="noc-container">
+          <div class="noc-section-header">
+            <span class="noc-kicker">Standalone Engine · 8 Pinned vCPUs</span>
+            <h2 class="noc-section-title">End-to-End Standalone Release Benchmarks</h2>
+            <p class="noc-section-lead">
+              Gateway pinned to <code>taskset -c 0-7</code>, SMSC simulator on <code>8-15</code>
+              (<code>--latency-ms 20 --window 512</code>), load generators on <code>16-27</code>.
+              <code>PersistMode::SyncData</code> fsync enabled on every ingress batch.
+            </p>
+          </div>
+
+          <!-- SVG Visual Chart -->
+          <div class="bm-chart noc-card">
+            {
+              benchData.showcase.standalone.bars.map((bar) => {
+                const pct = Math.max(4, Math.min(100, (bar.value / benchData.showcase.standalone.maxValue) * 100));
+                return (
+                  <div class="bm-bar-row">
+                    <div class="bm-bar-head">
+                      <span class="bm-bar-name">{bar.name}</span>
+                      <span class="bm-bar-val noc-mono">{bar.display}</span>
+                    </div>
+                    <svg class="bm-svg" viewBox="0 0 1000 14" preserveAspectRatio="none" aria-hidden="true">
+                      <rect x="0" y="0" width="1000" height="14" rx="7" class="bm-svg-bg" />
+                      <rect x="0" y="0" width={Math.round(pct * 10)} height="14" rx="7" class:list={['bm-svg-fill', `fill-${bar.tone}`]} />
+                    </svg>
+                  </div>
+                );
+              })
+            }
+          </div>
+
+          <div class="bm-table-wrap noc-card">
+            <table class="bm-table">
+              <thead>
+                <tr>
+                  <th>Benchmark Gate</th>
+                  <th>Profile</th>
+                  <th>Throughput</th>
+                  <th>Latency</th>
+                  <th>RSS</th>
+                  <th>Notes</th>
+                </tr>
+              </thead>
+              <tbody>
+                {
+                  benchData.standaloneTable.map((r) => (
+                    <tr>
+                      <td class="bm-strong">{r.gate}</td>
+                      <td class="noc-mono bm-dim">{r.profile}</td>
+                      <td class="noc-mono bm-hi">{r.throughput}</td>
+                      <td class="noc-mono">{r.latency}</td>
+                      <td class="noc-mono">{r.rss}</td>
+                      <td class="bm-dim">{r.notes}</td>
+                    </tr>
+                  ))
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 2: 2-Node Active-Active Cluster (R1) -->
+      <section class="noc-section" id="cluster-r1">
+        <div class="noc-container">
+          <div class="noc-section-header">
+            <span class="noc-kicker">Active-Active Cluster · NATS JetStream R1 + PostgreSQL 17</span>
+            <h2 class="noc-section-title">2-Node Cluster Simultaneous Ingress &amp; Egress (M3)</h2>
+            <p class="noc-section-lead">
+              <code>node-1</code> pinned to CPUs <code>0-3</code>, <code>node-2</code> to
+              <code>4-7</code> (8 gateway vCPUs total), 8 upstream SMSC binds split fairly
+              <code>4 + 4</code>. Persistent per-partition JetStream pull streams raised cluster
+              egress by <strong>4.5×–6.1×</strong>.
+            </p>
+          </div>
+
+          <div class="bm-table-wrap noc-card">
+            <table class="bm-table">
+              <thead>
+                <tr>
+                  <th>Scenario</th>
+                  <th>Combined Ingress</th>
+                  <th>Active Egress During Load</th>
+                  <th>Post-Load Drain</th>
+                  <th>Ingress Latency</th>
+                  <th>RSS (n1 / n2)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {
+                  benchData.clusterR1Table.map((r) => (
+                    <tr>
+                      <td class="bm-strong">{r.scenario}</td>
+                      <td class="noc-mono bm-hi">{r.ingress}</td>
+                      <td class="noc-mono bm-emerald">{r.activeEgress}</td>
+                      <td class="noc-mono">{r.drain}</td>
+                      <td class="noc-mono">{r.latency}</td>
+                      <td class="noc-mono">{r.rss}</td>
+                    </tr>
+                  ))
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 3: 3-Node NATS R3 Raft Cluster -->
+      <section class="noc-section" id="cluster-r3">
+        <div class="noc-container">
+          <div class="noc-section-header">
+            <span class="noc-kicker">Quorum Replication · stream_replicas = 3</span>
+            <h2 class="noc-section-title">3-Node NATS JetStream R3 Raft &amp; Live Leader Kill</h2>
+            <p class="noc-section-lead">
+              Real 3-broker NATS 2.11 JetStream Raft quorum with FileStore persistence on all 3
+              brokers. PostgreSQL stays off the hot path (~0.08% CPU) while each <code>smsg</code>
+              node stays under 30% of its 4 vCPUs and 46–123 MiB RSS.
+            </p>
+          </div>
+
+          <div class="bm-table-wrap noc-card">
+            <table class="bm-table">
+              <thead>
+                <tr>
+                  <th>Scenario</th>
+                  <th>Combined R3 Ingress</th>
+                  <th>Combined R3 Egress / Leases</th>
+                  <th>Parity / Failover</th>
+                  <th>Latency</th>
+                  <th>RSS / CPU</th>
+                </tr>
+              </thead>
+              <tbody>
+                {
+                  benchData.clusterR3Table.map((r) => (
+                    <tr>
+                      <td class="bm-strong">{r.scenario}</td>
+                      <td class="noc-mono bm-hi">{r.ingress}</td>
+                      <td class="noc-mono bm-emerald">{r.egress}</td>
+                      <td>{r.parity}</td>
+                      <td class="noc-mono">{r.latency}</td>
+                      <td class="noc-mono">{r.rss}</td>
+                    </tr>
+                  ))
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 4: Docker Multi-Node Chaos & Failover -->
+      <section class="noc-section" id="chaos">
+        <div class="noc-container">
+          <div class="noc-section-header">
+            <span class="noc-kicker">Real Docker Chaos Suite · cluster_ha_and_chaos.rs</span>
+            <h2 class="noc-section-title">Fenced HA, Bind Rebalancing &amp; Failover Timings</h2>
+            <p class="noc-section-lead">
+              Every chaos test spawns real <code>nats:2.11-alpine -js</code> and
+              <code>postgres:17-alpine</code> containers with multiple <code>GatewayEngine::open_cluster</code>
+              nodes and verifies zero <code>ESME_RALYBND</code> violations.
+            </p>
+          </div>
+
+          <div class="bm-table-wrap noc-card">
+            <table class="bm-table">
+              <thead>
+                <tr>
+                  <th>Chaos Scenario</th>
+                  <th>Measured Result</th>
+                  <th>Safety Mechanism</th>
+                </tr>
+              </thead>
+              <tbody>
+                {
+                  benchData.chaosTable.map((r) => (
+                    <tr>
+                      <td class="bm-strong">{r.scenario}</td>
+                      <td class="noc-mono bm-emerald">{r.measured}</td>
+                      <td class="bm-dim">{r.guarantee}</td>
+                    </tr>
+                  ))
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 5: Criterion Micro-Benchmarks -->
+      <section class="noc-section" id="micro">
+        <div class="noc-container">
+          <div class="noc-section-header">
+            <span class="noc-kicker">Criterion Micro-Benchmarks</span>
+            <h2 class="noc-section-title">Sub-50ns Lock-Free Routing &amp; Storage Primitives</h2>
+          </div>
+
+          <div class="bm-table-wrap noc-card">
+            <table class="bm-table">
+              <thead>
+                <tr>
+                  <th>Benchmark</th>
+                  <th>Target Gate</th>
+                  <th>Measured Result</th>
+                  <th>Verdict</th>
+                </tr>
+              </thead>
+              <tbody>
+                {
+                  benchData.microBenchmarks.map((r) => (
+                    <tr>
+                      <td class="bm-strong noc-mono">{r.name}</td>
+                      <td class="noc-mono bm-dim">{r.target}</td>
+                      <td class="noc-mono bm-hi">{r.result}</td>
+                      <td class="noc-mono bm-emerald">{r.verdict}</td>
+                    </tr>
+                  ))
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 6: Fuzzing & LCOV Verification -->
+      <section class="noc-section" id="verification">
+        <div class="noc-container">
+          <div class="noc-section-header">
+            <span class="noc-kicker">Continuous Verification</span>
+            <h2 class="noc-section-title">Nightly SMPP Fuzzing &amp; LCOV Coverage Gate</h2>
+            <p class="noc-section-lead">
+              <code>cargo fmt</code>, <code>cargo clippy -D warnings</code>,
+              <code>cargo deny check</code> (zero GPL/AGPL/MPL), <strong>134/134</strong> workspace
+              tests, and a strict <code>&gt;= 92%</code> SMPP server line coverage gate
+              (<strong>{benchData.fuzzing.coveragePct}</strong>, {benchData.fuzzing.coverageLines}
+              lines) run on every commit.
+            </p>
+          </div>
+
+          <div class="bm-table-wrap noc-card">
+            <table class="bm-table">
+              <thead>
+                <tr>
+                  <th>Fuzz Target (crates/smsg-smpp/fuzz, 60s each)</th>
+                  <th>Executions</th>
+                  <th>Rate</th>
+                  <th>Peak RSS</th>
+                  <th>Crashes / OOMs</th>
+                </tr>
+              </thead>
+              <tbody>
+                {
+                  benchData.fuzzing.targets.map((f) => (
+                    <tr>
+                      <td class="bm-strong noc-mono">{f.target}</td>
+                      <td class="noc-mono">{f.execs}</td>
+                      <td class="noc-mono bm-dim">{f.rate}</td>
+                      <td class="noc-mono bm-dim">{f.rss}</td>
+                      <td class="noc-mono bm-emerald">{f.crashes}</td>
+                    </tr>
+                  ))
+                }
+                <tr>
+                  <td class="bm-strong">Total</td>
+                  <td class="noc-mono bm-hi">{benchData.fuzzing.totalExecs}</td>
+                  <td class="bm-dim">—</td>
+                  <td class="bm-dim">—</td>
+                  <td class="noc-mono bm-emerald">0</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 7: Reproducible Commands -->
+      <section class="noc-section" id="reproduce">
+        <div class="noc-container">
+          <div class="noc-section-header">
+            <span class="noc-kicker">Reproduce Locally</span>
+            <h2 class="noc-section-title">Run the exact benchmarks with <code>smsg sim</code></h2>
+            <p class="noc-section-lead">
+              Every load generator and carrier simulator ships inside the <code>smsg</code> binary.
+            </p>
+          </div>
+
+          <div class="repro-stack">
+            <div class="repro-box noc-card">
+              <div class="repro-head">
+                <span class="noc-mono">1. Mock Upstream SMSC</span>
+                <button type="button" class="noc-copy-btn" data-copy-text={reproSmsc}>Copy</button>
+              </div>
+              <pre class="noc-code-block"><code>{reproSmsc}</code></pre>
+            </div>
+
+            <div class="repro-box noc-card">
+              <div class="repro-head">
+                <span class="noc-mono">2. Pinned Release Gateway</span>
+                <button type="button" class="noc-copy-btn" data-copy-text={reproGateway}>Copy</button>
+              </div>
+              <pre class="noc-code-block"><code>{reproGateway}</code></pre>
+            </div>
+
+            <div class="repro-box noc-card">
+              <div class="repro-head">
+                <span class="noc-mono">3. Drive SMPP / gRPC Load or Chaos Suite</span>
+                <button type="button" class="noc-copy-btn" data-copy-text={reproLoad}>Copy</button>
+              </div>
+              <pre class="noc-code-block"><code>{reproLoad}</code></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <SiteFooter />
+
+    <script>
+      document.querySelectorAll<HTMLButtonElement>('[data-copy-text]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const text = btn.dataset.copyText;
+          if (!text) return;
+          try {
+            await navigator.clipboard.writeText(text);
+            const orig = btn.textContent;
+            btn.dataset.copied = 'true';
+            btn.textContent = 'Copied';
+            setTimeout(() => {
+              btn.dataset.copied = 'false';
+              btn.textContent = orig;
+            }, 1600);
+          } catch {
+            // ignore
+          }
+        });
+      });
+    </script>
+  </body>
+</html>
+
+<style>
+  .bm-hero {
+    padding-block: 3.5rem 3rem;
+  }
+
+  .bm-hero-top {
+    display: flex;
+    flex-direction: column;
+    gap: 1.25rem;
+    margin-bottom: 1.75rem;
+  }
+
+  .bm-title {
+    margin: 0 0 0.75rem;
+    font-size: clamp(1.9rem, 3.6vw, 2.8rem);
+    line-height: 1.12;
+    letter-spacing: -0.03em;
+    font-weight: 850;
+  }
+
+  .bm-lead {
+    margin: 0;
+    font-size: 1.03rem;
+    color: var(--noc-text-muted);
+    max-width: 760px;
+  }
+
+  .bm-lead a {
+    color: var(--noc-amber);
+    text-decoration: none;
+  }
+
+  .bm-lead a:hover {
+    text-decoration: underline;
+  }
+
+  .bm-jump {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    font-size: 0.78rem;
+  }
+
+  .bm-jump a {
+    padding: 0.34rem 0.68rem;
+    border-radius: 0.45rem;
+    background: var(--noc-surface);
+    border: 1px solid var(--noc-border);
+    color: var(--noc-text-muted);
+    text-decoration: none;
+    transition: border-color 0.15s ease, color 0.15s ease;
+  }
+
+  .bm-jump a:hover {
+    border-color: var(--noc-amber);
+    color: var(--noc-text);
+  }
+
+  .bm-env {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1rem 1.5rem;
+    padding: 1.35rem 1.5rem;
+    margin-bottom: 1rem;
+  }
+
+  .bm-env-item {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+
+  .bm-env-label {
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--noc-text-dim);
+  }
+
+  .bm-env-val {
+    font-size: 0.84rem;
+    color: var(--noc-text-muted);
+  }
+
+  .bm-honest {
+    padding: 1.1rem 1.5rem;
+    display: flex;
+    align-items: flex-start;
+    gap: 0.85rem;
+    flex-wrap: wrap;
+    border-color: var(--noc-amber-border);
+  }
+
+  .bm-honest p {
+    margin: 0;
+    flex: 1 1 500px;
+    font-size: 0.87rem;
+    color: var(--noc-text-muted);
+  }
+
+  .bm-chart {
+    padding: 1.35rem 1.5rem;
+    margin-bottom: 1.25rem;
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .bm-bar-row {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+
+  .bm-bar-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 0.75rem;
+    font-size: 0.88rem;
+  }
+
+  .bm-bar-name {
+    font-weight: 600;
+  }
+
+  .bm-bar-val {
+    font-weight: 700;
+    color: var(--noc-amber);
+  }
+
+  .bm-svg {
+    width: 100%;
+    height: 12px;
+    display: block;
+  }
+
+  .bm-svg-bg {
+    fill: var(--noc-bg);
+    stroke: var(--noc-border);
+  }
+
+  .bm-svg-fill.fill-emerald {
+    fill: var(--noc-emerald);
+  }
+
+  .bm-svg-fill.fill-amber {
+    fill: var(--noc-amber);
+  }
+
+  .bm-svg-fill.fill-slate {
+    fill: #64748b;
+  }
+
+  .bm-table-wrap {
+    overflow-x: auto;
+  }
+
+  .bm-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.86rem;
+    text-align: left;
+  }
+
+  .bm-table th {
+    padding: 0.85rem 1rem;
+    font-family: var(--sl-font-mono);
+    font-size: 0.73rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--noc-text-dim);
+    background: var(--noc-bg-elevated);
+    border-bottom: 1px solid var(--noc-border);
+    white-space: nowrap;
+  }
+
+  .bm-table td {
+    padding: 0.85rem 1rem;
+    border-bottom: 1px solid var(--noc-border);
+    vertical-align: top;
+  }
+
+  .bm-table tr:last-child td {
+    border-bottom: none;
+  }
+
+  .bm-strong {
+    font-weight: 600;
+    color: var(--noc-text);
+  }
+
+  .bm-hi {
+    font-weight: 700;
+    color: var(--noc-amber);
+    white-space: nowrap;
+  }
+
+  .bm-emerald {
+    font-weight: 700;
+    color: var(--noc-emerald);
+  }
+
+  .bm-dim {
+    color: var(--noc-text-muted);
+  }
+
+  .repro-stack {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 1rem;
+  }
+
+  .repro-box {
+    padding: 1rem 1.15rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+  }
+
+  .repro-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.82rem;
+    color: var(--noc-text-muted);
+  }
+
+  @media (max-width: 768px) {
+    .bm-env {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

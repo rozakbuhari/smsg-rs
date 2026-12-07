@@ -1,0 +1,760 @@
+---
+const defaultMessage = 'Your ACME code is 482910 — don’t share it.';
+const dockerCmd = `docker run -d --name smsg \\
+  -p 1401:1401 -p 1402:1402 -p 2775:2775 -p 50051:50051 -p 8991:8991 \\
+  -e SMSG_ADMIN_TOKEN="dev-secret-token" \\
+  ghcr.io/rozakbuhari/smsg-rs:latest`;
+const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-me&to=628123456789&from=ACME&content=Hello+from+smsg-rs"
+# Success "01960f3c-8a42-7c91-a210-4f9e2c1b8d01"`;
+---
+
+<div class="hero-widget noc-card" data-hero-widget>
+  <div class="hw-header">
+    <div class="hw-tabs" role="tablist" aria-label="Interactive hero preview">
+      <button
+        type="button"
+        role="tab"
+        aria-selected="true"
+        class="hw-tab is-active"
+        data-hw-tab="codec"
+      >
+        <span class="hw-dot hw-dot-amber"></span>
+        SMS Cost-Trap Preview
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected="false"
+        class="hw-tab"
+        data-hw-tab="terminal"
+      >
+        <span class="hw-dot hw-dot-emerald"></span>
+        60s Quickstart
+      </button>
+    </div>
+    <span class="hw-tag noc-mono">3GPP TS 23.038</span>
+  </div>
+
+  <!-- Tab 1: Live SMS Segment & Cost-Trap Preview -->
+  <div class="hw-panel" data-hw-panel="codec">
+    <div class="hw-input-wrap">
+      <div class="hw-label-row">
+        <label for="smsg-sms-input" class="hw-label">SMS Payload</label>
+        <div class="hw-presets">
+          <button type="button" class="hw-preset" data-preset="trap">OTP Trap</button>
+          <button type="button" class="hw-preset" data-preset="long">Long UCS-2</button>
+          <button type="button" class="hw-preset" data-preset="ext">GSM-7 Ext (€)</button>
+        </div>
+      </div>
+      <textarea
+        id="smsg-sms-input"
+        class="hw-textarea noc-mono"
+        rows="3"
+        spellcheck="false"
+        aria-label="Test SMS message text">{defaultMessage}</textarea>
+    </div>
+
+    <div class="hw-inspect-box" aria-live="polite">
+      <div class="hw-inspect-title">
+        <span>Character Inspection</span>
+        <span class="hw-legend">
+          <span class="hw-key"><i class="hw-swatch sw-red"></i>UCS-2 trap</span>
+          <span class="hw-key"><i class="hw-swatch sw-amber"></i>0x1B ext (2 septets)</span>
+        </span>
+      </div>
+      <div id="smsg-char-preview" class="hw-char-preview noc-mono"></div>
+    </div>
+
+    <div class="hw-metrics">
+      <div class="hw-metric">
+        <span class="hw-metric-label">Encoding</span>
+        <span id="smsg-enc-val" class="hw-metric-val noc-mono">UCS-2</span>
+      </div>
+      <div class="hw-metric">
+        <span class="hw-metric-label">Segments</span>
+        <span id="smsg-seg-val" class="hw-metric-val noc-mono">1</span>
+      </div>
+      <div class="hw-metric">
+        <span class="hw-metric-label">Per-Seg Limit</span>
+        <span id="smsg-limit-val" class="hw-metric-val noc-mono">70 chars</span>
+      </div>
+      <div class="hw-metric">
+        <span class="hw-metric-label">Units Used</span>
+        <span id="smsg-units-val" class="hw-metric-val noc-mono">42 / 70</span>
+      </div>
+    </div>
+
+    <div id="smsg-trap-banner" class="hw-alert hw-alert-red">
+      <div class="hw-alert-text" id="smsg-trap-msg">
+        <strong>2 Unicode trap chars</strong> forced UCS-2 — cutting single-SMS capacity from 160 to 70 chars (2.29× cost risk on longer messages).
+      </div>
+      <button type="button" id="smsg-sanitize-btn" class="hw-sanitize-btn">
+        Sanitize to GSM-7
+      </button>
+    </div>
+
+    <div class="hw-wasm-footer">
+      <span class="hw-wasm-badge">v0.6.0 Roadmap</span>
+      <span>
+        Full Rust/WASM <code>smsg-sms</code> inspector + SMPP PDU hex decoder shipping in
+        <a href="/project/roadmap/">v0.6.0</a>.
+      </span>
+    </div>
+  </div>
+
+  <!-- Tab 2: 60-Second Quickstart Terminal -->
+  <div class="hw-panel" data-hw-panel="terminal" hidden>
+    <div class="hw-term-block">
+      <div class="hw-term-head">
+        <span class="noc-mono">1. Boot standalone gateway (zero external deps)</span>
+        <button type="button" class="noc-copy-btn" data-copy-text={dockerCmd}>Copy</button>
+      </div>
+      <pre class="noc-code-block"><code>{dockerCmd}</code></pre>
+    </div>
+
+    <div class="hw-term-block">
+      <div class="hw-term-head">
+        <span class="noc-mono">2. Send an SMS via Legacy HTTP (:1401)</span>
+        <button
+          type="button"
+          class="noc-copy-btn"
+          data-copy-text='curl "http://127.0.0.1:1401/send?username=demo&password=change-me&to=628123456789&from=ACME&content=Hello+from+smsg-rs"'
+        >
+          Copy
+        </button>
+      </div>
+      <pre class="noc-code-block"><code>{curlCmd}</code></pre>
+    </div>
+
+    <div class="hw-term-foot">
+      <span>Embedded Admin UI live at <code>http://127.0.0.1:8991/ui</code></span>
+      <a href="/getting-started/quickstart/">Full 60s Guide →</a>
+    </div>
+  </div>
+</div>
+
+<style>
+  .hero-widget {
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .hw-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.7rem 0.9rem;
+    background: var(--noc-bg-elevated);
+    border-bottom: 1px solid var(--noc-border);
+  }
+
+  .hw-tabs {
+    display: flex;
+    gap: 0.35rem;
+  }
+
+  .hw-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.4rem 0.72rem;
+    border-radius: 0.5rem;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--noc-text-muted);
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  }
+
+  .hw-tab:hover {
+    color: var(--noc-text);
+  }
+
+  .hw-tab.is-active {
+    background: var(--noc-surface-2);
+    border-color: var(--noc-border-strong);
+    color: var(--noc-text);
+  }
+
+  .hw-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+  }
+
+  .hw-dot-amber {
+    background: var(--noc-amber);
+  }
+
+  .hw-dot-emerald {
+    background: var(--noc-emerald);
+  }
+
+  .hw-tag {
+    font-size: 0.72rem;
+    color: var(--noc-text-dim);
+  }
+
+  .hw-panel {
+    padding: 1rem 1.05rem 1.05rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+  }
+
+  .hw-panel[hidden] {
+    display: none;
+  }
+
+  .hw-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-bottom: 0.4rem;
+  }
+
+  .hw-label {
+    font-size: 0.76rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--noc-text-dim);
+  }
+
+  .hw-presets {
+    display: flex;
+    gap: 0.3rem;
+    flex-wrap: wrap;
+  }
+
+  .hw-preset {
+    padding: 0.16rem 0.5rem;
+    border-radius: 0.35rem;
+    border: 1px solid var(--noc-border);
+    background: var(--noc-bg-elevated);
+    color: var(--noc-text-muted);
+    font-size: 0.72rem;
+    font-family: var(--sl-font-mono);
+    cursor: pointer;
+  }
+
+  .hw-preset:hover {
+    border-color: var(--noc-amber);
+    color: var(--noc-text);
+  }
+
+  .hw-textarea {
+    width: 100%;
+    padding: 0.65rem 0.75rem;
+    border-radius: 0.55rem;
+    border: 1px solid var(--noc-border-strong);
+    background: var(--noc-bg);
+    color: var(--noc-text);
+    font-size: 0.86rem;
+    line-height: 1.5;
+    resize: vertical;
+  }
+
+  .hw-textarea:focus {
+    outline: none;
+    border-color: var(--noc-amber);
+  }
+
+  .hw-inspect-box {
+    padding: 0.65rem 0.75rem;
+    border-radius: 0.55rem;
+    background: var(--noc-bg);
+    border: 1px solid var(--noc-border);
+  }
+
+  .hw-inspect-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    font-size: 0.72rem;
+    color: var(--noc-text-dim);
+    margin-bottom: 0.45rem;
+    flex-wrap: wrap;
+  }
+
+  .hw-legend {
+    display: inline-flex;
+    gap: 0.7rem;
+  }
+
+  .hw-key {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+  }
+
+  .hw-swatch {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+  }
+
+  .sw-red {
+    background: var(--noc-red);
+  }
+
+  .sw-amber {
+    background: var(--noc-amber);
+  }
+
+  .hw-char-preview {
+    font-size: 0.85rem;
+    line-height: 1.75;
+    word-break: break-word;
+    white-space: pre-wrap;
+    min-height: 2.2rem;
+  }
+
+  .hw-char-preview :global(.ch-trap) {
+    background: var(--noc-red-soft);
+    color: #fca5a5;
+    border: 1px solid var(--noc-red-border);
+    border-radius: 0.28rem;
+    padding: 0.02rem 0.24rem;
+    font-weight: 700;
+  }
+
+  :global([data-theme='light']) .hw-char-preview :global(.ch-trap) {
+    color: #b91c1c;
+  }
+
+  .hw-char-preview :global(.ch-ext) {
+    background: var(--noc-amber-soft);
+    color: var(--noc-amber);
+    border: 1px solid var(--noc-amber-border);
+    border-radius: 0.28rem;
+    padding: 0.02rem 0.22rem;
+    font-weight: 700;
+  }
+
+  .hw-metrics {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 0.5rem;
+  }
+
+  .hw-metric {
+    padding: 0.55rem 0.65rem;
+    border-radius: 0.55rem;
+    background: var(--noc-bg-elevated);
+    border: 1px solid var(--noc-border);
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+  }
+
+  .hw-metric-label {
+    font-size: 0.69rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--noc-text-dim);
+  }
+
+  .hw-metric-val {
+    font-size: 0.92rem;
+    font-weight: 700;
+    color: var(--noc-text);
+  }
+
+  .hw-metric-val.is-ucs2 {
+    color: var(--noc-red);
+  }
+
+  .hw-metric-val.is-gsm7 {
+    color: var(--noc-emerald);
+  }
+
+  .hw-alert {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.65rem 0.78rem;
+    border-radius: 0.55rem;
+    font-size: 0.8rem;
+    line-height: 1.45;
+  }
+
+  .hw-alert-red {
+    background: var(--noc-red-soft);
+    border: 1px solid var(--noc-red-border);
+    color: var(--noc-text);
+  }
+
+  .hw-alert-emerald {
+    background: var(--noc-emerald-soft);
+    border: 1px solid var(--noc-emerald-border);
+    color: var(--noc-text);
+  }
+
+  .hw-sanitize-btn {
+    flex-shrink: 0;
+    padding: 0.42rem 0.72rem;
+    border-radius: 0.45rem;
+    border: 1px solid var(--noc-amber);
+    background: var(--noc-amber);
+    color: #090c10;
+    font-size: 0.78rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background-color 0.15s ease;
+  }
+
+  .hw-sanitize-btn:hover {
+    background: #fb923c;
+  }
+
+  .hw-sanitize-btn[hidden] {
+    display: none;
+  }
+
+  .hw-wasm-footer {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.76rem;
+    color: var(--noc-text-dim);
+    flex-wrap: wrap;
+  }
+
+  .hw-wasm-footer a {
+    color: var(--noc-amber);
+    text-decoration: none;
+    font-weight: 600;
+  }
+
+  .hw-wasm-footer a:hover {
+    text-decoration: underline;
+  }
+
+  .hw-wasm-badge {
+    font-family: var(--sl-font-mono);
+    font-size: 0.68rem;
+    font-weight: 700;
+    padding: 0.12rem 0.42rem;
+    border-radius: 0.3rem;
+    background: var(--noc-surface-2);
+    border: 1px solid var(--noc-border-strong);
+    color: var(--noc-text-muted);
+  }
+
+  .hw-term-block {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+  }
+
+  .hw-term-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.75rem;
+    color: var(--noc-text-muted);
+  }
+
+  .hw-term-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    font-size: 0.8rem;
+    color: var(--noc-text-muted);
+    padding-top: 0.25rem;
+  }
+
+  .hw-term-foot a {
+    color: var(--noc-amber);
+    font-weight: 600;
+    text-decoration: none;
+  }
+
+  .hw-term-foot a:hover {
+    text-decoration: underline;
+  }
+
+  @media (max-width: 560px) {
+    .hw-metrics {
+      grid-template-columns: repeat(2, 1fr);
+    }
+
+    .hw-alert {
+      flex-direction: column;
+      align-items: flex-start;
+    }
+  }
+</style>
+
+<script>
+  // Accurate 3GPP TS 23.038 GSM-7 default basic alphabet (excluding 0x1B ESC)
+  const GSM7_BASIC = new Set([
+    '@', '£', '$', '¥', 'è', 'é', 'ù', 'ì', 'ò', 'Ç', '\n', 'Ø', 'ø', '\r', 'Å', 'å',
+    'Δ', '_', 'Φ', 'Γ', 'Λ', 'Ω', 'Π', 'Ψ', 'Σ', 'Θ', 'Ξ', 'Æ', 'æ', 'ß', 'É',
+    ' ', '!', '"', '#', '¤', '%', '&', "'", '(', ')', '*', '+', ',', '-', '.', '/',
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', ':', ';', '<', '=', '>', '?',
+    '¡', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O',
+    'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'Ä', 'Ö', 'Ñ', 'Ü', '§',
+    '¿', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o',
+    'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'ä', 'ö', 'ñ', 'ü', 'à',
+  ]);
+
+  // 3GPP TS 23.038 extension table (0x1B prefix = 2 septets)
+  const GSM7_EXT = new Set(['\f', '^', '{', '}', '\\', '[', '~', ']', '|', '€']);
+
+  const SANITIZE_MAP: Record<string, string> = {
+    '\u2018': "'",
+    '\u2019': "'",
+    '\u201A': ',',
+    '\u201B': "'",
+    '\u201C': '"',
+    '\u201D': '"',
+    '\u201E': '"',
+    '\u2013': '-',
+    '\u2014': '-',
+    '\u2015': '-',
+    '\u2212': '-',
+    '\u2026': '...',
+    '\u00A0': ' ',
+    '\u200B': '',
+    '\u2022': '-',
+    '\u00B7': '-',
+    '\u0060': "'",
+    '\u00B4': "'",
+  };
+
+  const PRESETS: Record<string, string> = {
+    trap: 'Your ACME code is 482910 — don’t share it.',
+    long: 'Reminder: Your ACME verification code is 482910 — please don’t share this OTP with anyone. Valid for 5 minutes.',
+    ext: 'ACME receipt: €49.00 charged [ref #8841] — reply {OK} | ^status.',
+  };
+
+  function escapeHtml(s: string): string {
+    return s
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;');
+  }
+
+  function analyzeSms(text: string) {
+    const chars = Array.from(text);
+    let septets = 0;
+    let trapCount = 0;
+    let extCount = 0;
+    const traps: string[] = [];
+
+    for (const ch of chars) {
+      if (GSM7_BASIC.has(ch)) {
+        septets += 1;
+      } else if (GSM7_EXT.has(ch)) {
+        septets += 2;
+        extCount += 1;
+      } else {
+        trapCount += 1;
+        traps.push(ch);
+      }
+    }
+
+    const isUcs2 = trapCount > 0;
+
+    if (!isUcs2) {
+      if (septets <= 160) {
+        return {
+          encoding: 'GSM-7',
+          segments: septets === 0 ? 0 : 1,
+          limit: 160,
+          units: septets,
+          capacity: 160,
+          trapCount,
+          extCount,
+          traps,
+        };
+      }
+      // 3GPP TS 23.038 escape-pair-safe UDH8 splitting (153 septets/segment)
+      let segs = 1;
+      let cur = 0;
+      for (const ch of chars) {
+        const cost = GSM7_EXT.has(ch) ? 2 : 1;
+        if (cur + cost > 153) {
+          segs += 1;
+          cur = cost;
+        } else {
+          cur += cost;
+        }
+      }
+      return {
+        encoding: 'GSM-7',
+        segments: segs,
+        limit: 153,
+        units: septets,
+        capacity: segs * 153,
+        trapCount,
+        extCount,
+        traps,
+      };
+    }
+
+    // UCS-2 (UTF-16 code units, surrogate-pair-safe UDH8 splitting)
+    const codeUnits = text.length;
+    if (codeUnits <= 70) {
+      return {
+        encoding: 'UCS-2',
+        segments: 1,
+        limit: 70,
+        units: codeUnits,
+        capacity: 70,
+        trapCount,
+        extCount,
+        traps,
+      };
+    }
+    let segs = 1;
+    let cur = 0;
+    for (const ch of chars) {
+      const units = ch.length; // 2 for surrogate pairs (emoji), 1 for BMP
+      if (cur + units > 67) {
+        segs += 1;
+        cur = units;
+      } else {
+        cur += units;
+      }
+    }
+    return {
+      encoding: 'UCS-2',
+      segments: segs,
+      limit: 67,
+      units: codeUnits,
+      capacity: segs * 67,
+      trapCount,
+      extCount,
+      traps,
+    };
+  }
+
+  function sanitizeToGsm7(text: string): string {
+    return Array.from(text)
+      .map((ch) => {
+        if (GSM7_BASIC.has(ch) || GSM7_EXT.has(ch)) return ch;
+        if (Object.prototype.hasOwnProperty.call(SANITIZE_MAP, ch)) return SANITIZE_MAP[ch];
+        // Strip diacritics if base ASCII/GSM-7 exists
+        const decomposed = ch.normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
+        if (decomposed && Array.from(decomposed).every((c) => GSM7_BASIC.has(c) || GSM7_EXT.has(c))) {
+          return decomposed;
+        }
+        return '';
+      })
+      .join('');
+  }
+
+  const root = document.querySelector('[data-hero-widget]');
+  if (root) {
+    // Tab switching
+    const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-hw-tab]'));
+    const panels = Array.from(root.querySelectorAll<HTMLElement>('[data-hw-panel]'));
+    tabs.forEach((tab) => {
+      tab.addEventListener('click', () => {
+        const target = tab.dataset.hwTab;
+        tabs.forEach((t) => {
+          const active = t.dataset.hwTab === target;
+          t.classList.toggle('is-active', active);
+          t.setAttribute('aria-selected', String(active));
+        });
+        panels.forEach((p) => {
+          p.hidden = p.dataset.hwPanel !== target;
+        });
+      });
+    });
+
+    // SMS preview state
+    const input = document.getElementById('smsg-sms-input') as HTMLTextAreaElement | null;
+    const preview = document.getElementById('smsg-char-preview');
+    const encVal = document.getElementById('smsg-enc-val');
+    const segVal = document.getElementById('smsg-seg-val');
+    const limitVal = document.getElementById('smsg-limit-val');
+    const unitsVal = document.getElementById('smsg-units-val');
+    const banner = document.getElementById('smsg-trap-banner');
+    const trapMsg = document.getElementById('smsg-trap-msg');
+    const sanitizeBtn = document.getElementById('smsg-sanitize-btn');
+
+    const update = () => {
+      if (!input || !preview || !encVal || !segVal || !limitVal || !unitsVal || !banner || !trapMsg || !sanitizeBtn) {
+        return;
+      }
+      const text = input.value;
+      const stats = analyzeSms(text);
+
+      // Render highlighted character preview
+      const html = Array.from(text)
+        .map((ch) => {
+          const cp = ch.codePointAt(0)?.toString(16).toUpperCase().padStart(4, '0') ?? '0000';
+          if (!GSM7_BASIC.has(ch) && !GSM7_EXT.has(ch)) {
+            const visible = ch === '\u00A0' ? 'NBSP' : escapeHtml(ch);
+            return `<span class="ch-trap" title="UCS-2 trap · U+${cp}">${visible}</span>`;
+          }
+          if (GSM7_EXT.has(ch)) {
+            return `<span class="ch-ext" title="GSM-7 0x1B extension (2 septets) · U+${cp}">${escapeHtml(ch)}</span>`;
+          }
+          return escapeHtml(ch);
+        })
+        .join('');
+      preview.innerHTML = html || '<span style="opacity:0.45">Type an SMS payload above…</span>';
+
+      encVal.textContent = stats.encoding;
+      encVal.classList.toggle('is-ucs2', stats.encoding === 'UCS-2');
+      encVal.classList.toggle('is-gsm7', stats.encoding === 'GSM-7');
+      segVal.textContent = String(stats.segments);
+      limitVal.textContent = stats.encoding === 'GSM-7' ? `${stats.limit} septets` : `${stats.limit} chars`;
+      unitsVal.textContent = `${stats.units} / ${stats.capacity}`;
+
+      if (stats.trapCount > 0) {
+        const sanitized = sanitizeToGsm7(text);
+        const cleanStats = analyzeSms(sanitized);
+        const segSaved = stats.segments - cleanStats.segments;
+        banner.className = 'hw-alert hw-alert-red';
+        const savingsCopy =
+          segSaved > 0
+            ? ` Sanitizing saves <strong>${segSaved} segment${segSaved > 1 ? 's' : ''} per SMS</strong> (${stats.segments} → ${cleanStats.segments}).`
+            : ' Capacity drops from 160 → 70 chars/segment (2.29× cost risk above 70 chars).';
+        trapMsg.innerHTML = `<strong>${stats.trapCount} Unicode trap char${stats.trapCount > 1 ? 's' : ''}</strong> forced UCS-2.${savingsCopy}`;
+        sanitizeBtn.hidden = false;
+      } else {
+        banner.className = 'hw-alert hw-alert-emerald';
+        const extNote =
+          stats.extCount > 0
+            ? ` Includes ${stats.extCount} GSM-7 0x1B extension char${stats.extCount > 1 ? 's' : ''} (2 septets each).`
+            : '';
+        trapMsg.innerHTML = `<strong>Clean GSM-7 payload</strong> — optimal 160/153-septet carrier rate.${extNote}`;
+        sanitizeBtn.hidden = true;
+      }
+    };
+
+    input?.addEventListener('input', update);
+    sanitizeBtn?.addEventListener('click', () => {
+      if (!input) return;
+      input.value = sanitizeToGsm7(input.value);
+      update();
+    });
+
+    root.querySelectorAll<HTMLButtonElement>('[data-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!input) return;
+        const key = btn.dataset.preset ?? 'trap';
+        input.value = PRESETS[key] ?? PRESETS.trap;
+        update();
+      });
+    });
+
+    update();
+  }
+</script>

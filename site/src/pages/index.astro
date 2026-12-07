@@ -1,0 +1,697 @@
+---
+import '../styles/custom.css';
+import SiteNav from '../components/SiteNav.astro';
+import HeroWidget from '../components/HeroWidget.astro';
+import BenchmarkShowcase from '../components/BenchmarkShowcase.astro';
+import PipelineExplorer from '../components/PipelineExplorer.astro';
+import QuickstartTabs from '../components/QuickstartTabs.astro';
+import SiteFooter from '../components/SiteFooter.astro';
+
+const siteUrl = (import.meta.env.SITE || 'https://smsg-rs.pages.dev').replace(/\/$/, '');
+const pageTitle = 'smsg-rs — Carrier-grade SMS infrastructure in one static Rust binary';
+const pageDesc =
+  'High-throughput SMPP v3.4/v5.0, HTTP, REST, and streaming gRPC v2 SMS gateway written in Rust. Start in 60 seconds with an embedded WAL, or scale active-active on NATS JetStream + PostgreSQL — with drop-in Jasmin compatibility.';
+
+const proofItems = [
+  {
+    value: '121k msg/s',
+    label: 'Sustained 0-backlog parity',
+    sub: '2-node cluster · 253.9k WAL burst',
+    href: '/benchmarks/#cluster-r1',
+    accent: 'emerald',
+  },
+  {
+    value: '45.7 ns',
+    label: 'Lock-free route lookup',
+    sub: '10,000 compiled routes (ArcSwap)',
+    href: '/benchmarks/#micro',
+    accent: 'amber',
+  },
+  {
+    value: '13 ms',
+    label: 'Single-bind SMSC takeover',
+    sub: '0 ESME_RALYBND · fenced KV leases',
+    href: '/benchmarks/#chaos',
+    accent: 'emerald',
+  },
+  {
+    value: '12.9M',
+    label: 'Nightly SMPP fuzz execs',
+    sub: '0 crashes · 93.4% server LCOV gate',
+    href: '/benchmarks/#verification',
+    accent: 'sky',
+  },
+  {
+    value: '0 Pickles',
+    label: 'Strict typed Rust schemas',
+    sub: 'CWE-502 refused · zero-GPL cargo-deny',
+    href: '/guides/security-hardening/',
+    accent: 'amber',
+  },
+];
+
+const comparisonRows = [
+  {
+    area: 'Runtime & Footprint',
+    jasmin: '7 Python/Twisted processes + RabbitMQ + Redis',
+    kannel: 'Legacy C daemons (bearerbox, smsbox, opensmppbox)',
+    smsg: 'One static Rust binary (Tokio + lock-free per-bind actors)',
+  },
+  {
+    area: 'Deployment Modes',
+    jasmin: 'Always requires RabbitMQ + Redis + external stores',
+    kannel: 'Single-node spool files / external SQLbox',
+    smsg: 'Standalone (fjall WAL + SQLite, zero deps) or Cluster (NATS JetStream + PostgreSQL)',
+  },
+  {
+    area: 'Security & Serialization',
+    jasmin: 'Python pickle across queues/configs (CWE-502), MD5 auth, stunnel sidecar',
+    kannel: 'Manual C memory safety; limited modern TLS/audit controls',
+    smsg: 'Zero pickle, Argon2id + BLAKE3 cache, native hot-reloadable rustls TLS, SSRF-guarded HMAC webhooks',
+  },
+  {
+    area: 'Routing Engine',
+    jasmin: 'Sequential O(N) Python regex evaluation',
+    kannel: 'Static config-file regex routing (reload requires restart)',
+    smsg: '45.7 ns lock-free ArcSwap snapshot: E.164 radix trie + RoaringBitmap + RegexSet + QuotaThreshold',
+  },
+  {
+    area: 'Throughput & Durability',
+    jasmin: '~1.5k–5k msg/s per node (Python GIL bound)',
+    kannel: 'Moderate C throughput; weak HA durability model',
+    smsg: '121k msg/s sustained 0-backlog cluster parity (119.9k standalone; 253.9k WAL burst), fsync ON',
+  },
+  {
+    area: 'High Availability',
+    jasmin: 'Single-node state; SMPP client connector is a SPOF',
+    kannel: 'Active-passive manual failover; split-bind risk',
+    smsg: 'Stateless active-active ingress, fenced KV bind leases, auto-rebalancing (8+0 ↔ 4+4), 0 ESME_RALYBND',
+  },
+  {
+    area: 'Ops, APIs & Simulators',
+    jasmin: 'Telnet jcli, HTTP/REST, SMPP v3.4; separate tools needed',
+    kannel: 'Basic HTTP admin, SMPP via addon',
+    smsg: 'Embedded /ui Dashboard, smsgctl REPL, HTTP/REST v2, streaming gRPC v2, SMPP v3.4/v5.0, built-in smsg sim',
+  },
+];
+---
+
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{pageTitle}</title>
+    <meta name="description" content={pageDesc} />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="canonical" href={`${siteUrl}/`} />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={pageTitle} />
+    <meta property="og:description" content={pageDesc} />
+    <meta property="og:image" content={`${siteUrl}/og-card.svg`} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={pageTitle} />
+    <meta name="twitter:description" content={pageDesc} />
+    <meta name="twitter:image" content={`${siteUrl}/og-card.svg`} />
+    <meta name="theme-color" content="#090C10" />
+    <script is:inline>
+      (function () {
+        const saved = localStorage.getItem('starlight-theme');
+        document.documentElement.dataset.theme = saved === 'light' ? 'light' : 'dark';
+      })();
+    </script>
+  </head>
+  <body class="noc-page">
+    <SiteNav active="home" />
+
+    <main>
+      <!-- Section 1: Above-the-Fold Hero -->
+      <section class="hero noc-grid-bg">
+        <div class="noc-container hero-grid">
+          <div class="hero-copy">
+            <div class="hero-eyebrow noc-mono">
+              <span class="hero-status-dot" aria-hidden="true"></span>
+              v0.5.3 · Dual-Licensed MIT / Apache-2.0 · Standalone or Active-Active Cluster
+            </div>
+            <h1 class="hero-title">
+              Carrier-grade SMS infrastructure.
+              <span class="hero-title-accent">One static Rust binary.</span>
+            </h1>
+            <p class="hero-sub">
+              High-throughput <strong>SMPP v3.4/v5.0</strong>, <strong>HTTP</strong>,
+              <strong>REST v2</strong>, and streaming <strong>gRPC v2</strong> SMS gateway written in
+              Rust. Start in 60 seconds with an embedded WAL, or scale active-active on NATS
+              JetStream + PostgreSQL — with drop-in Jasmin compatibility.
+            </p>
+            <div class="hero-ctas">
+              <a href="/getting-started/quickstart/" class="noc-btn noc-btn-primary">
+                Get Started in 60s →
+              </a>
+              <a href="/benchmarks/" class="noc-btn noc-btn-secondary">Benchmarks</a>
+              <a
+                href="https://github.com/rozakbuhari/smsg-rs"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="noc-btn noc-btn-ghost"
+              >
+                GitHub
+              </a>
+            </div>
+            <div class="hero-protocols noc-mono">
+              <span>SMPP :2775 / TLS :2776</span>
+              <span>HTTP :1401</span>
+              <span>REST &amp; /v2 :1402</span>
+              <span>gRPC v2 :50051</span>
+              <span>Admin &amp; /ui :8991</span>
+            </div>
+          </div>
+
+          <div class="hero-interactive">
+            <HeroWidget />
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 2: Honest Proof Strip -->
+      <section class="proof-strip" aria-label="Verified performance and safety proofs">
+        <div class="noc-container proof-grid">
+          {
+            proofItems.map((item) => (
+              <a href={item.href} class="proof-card">
+                <span class:list={['proof-val noc-mono', `accent-${item.accent}`]}>
+                  {item.value}
+                </span>
+                <span class="proof-label">{item.label}</span>
+                <span class="proof-sub noc-mono">{item.sub}</span>
+              </a>
+            ))
+          }
+        </div>
+      </section>
+
+      <!-- Section 3: Why Switch? Comparison Table -->
+      <section class="noc-section" id="why-switch">
+        <div class="noc-container">
+          <div class="noc-section-header">
+            <span class="noc-kicker">Why Switch?</span>
+            <h2 class="noc-section-title">
+              Built for operators who outgrew Python processes and legacy C spools.
+            </h2>
+            <p class="noc-section-lead">
+              Keep your existing Jasmin HTTP, REST, and SMPP clients while upgrading to predictable
+              sub-millisecond routing, fenced active-active HA, and zero-pickle security.
+            </p>
+          </div>
+
+          <div class="cmp-wrap noc-card">
+            <table class="cmp-table">
+              <thead>
+                <tr>
+                  <th>Capability</th>
+                  <th>Jasmin (Python)</th>
+                  <th>Kannel (C)</th>
+                  <th class="cmp-col-smsg">smsg-rs (Rust)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {
+                  comparisonRows.map((row) => (
+                    <tr>
+                      <td class="cmp-area">{row.area}</td>
+                      <td class="cmp-legacy">{row.jasmin}</td>
+                      <td class="cmp-legacy">{row.kannel}</td>
+                      <td class="cmp-smsg">{row.smsg}</td>
+                    </tr>
+                  ))
+                }
+              </tbody>
+            </table>
+          </div>
+
+          <div class="cmp-actions">
+            <a href="/getting-started/migrating-from-jasmin/" class="noc-btn noc-btn-secondary">
+              Read the Safe Jasmin Migration Playbook →
+            </a>
+            <a href="/reference/smpp-status-codes/" class="noc-btn noc-btn-ghost">
+              Browse Auto-Generated SMPP Status &amp; TLV Reference
+            </a>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 4: Interactive Benchmark Showcase -->
+      <BenchmarkShowcase />
+
+      <!-- Section 5: Standalone vs. Active-Active Architecture & 9-Step Pipeline -->
+      <PipelineExplorer />
+
+      <!-- Section 6: Built-In Batteries Bento Grid -->
+      <section class="noc-section" id="batteries">
+        <div class="noc-container">
+          <div class="noc-section-header">
+            <span class="noc-kicker">Built-In Batteries</span>
+            <h2 class="noc-section-title">
+              Everything telecom operations usually glue together — compiled into one binary.
+            </h2>
+            <p class="noc-section-lead">
+              No external web admin stacks, no third-party carrier mocks, and no TLS sidecar proxies
+              required on day one.
+            </p>
+          </div>
+
+          <div class="bento-grid">
+            <!-- Card 1: Embedded /ui + smsgctl -->
+            <article class="bento-card noc-card">
+              <div class="bento-head">
+                <span class="noc-pill noc-pill-amber">Admin &amp; Live Ops</span>
+                <span class="noc-mono bento-port">:8991/ui</span>
+              </div>
+              <h3>Embedded /ui Admin Dashboard &amp; <code>smsgctl</code></h3>
+              <p>
+                Zero-dependency full-CRUD web console served directly from the binary alongside an
+                ergonomic <code>smsgctl</code> CLI &amp; interactive <code>jcli</code>-style REPL.
+                Dry-run route matching, inspect/replay DLQs, view CDR analytics, and unbind live
+                ESME sessions.
+              </p>
+              <div class="bento-preview noc-mono">
+                <div class="bp-bar">
+                  <span>● smsgctl shell — 127.0.0.1:8991</span>
+                  <span class="bp-ok">ESME_ROK</span>
+                </div>
+                <div class="bp-lines">
+                  <div><span class="bp-prompt">$</span> smsgctl routes test --to 628123456789</div>
+                  <div class="bp-out">→ matched route #20 (weighted: carrier_a 70% / carrier_b 30%)</div>
+                  <div><span class="bp-prompt">$</span> smsgctl stats connectors</div>
+                  <div class="bp-out">→ carrier_a  8/8 TRX BOUND  p99=1.4ms  dlq=0</div>
+                </div>
+              </div>
+              <a href="/reference/api-admin/" class="bento-link">Explore Admin API &amp; CLI →</a>
+            </article>
+
+            <!-- Card 2: smsg sim -->
+            <article class="bento-card noc-card">
+              <div class="bento-head">
+                <span class="noc-pill noc-pill-emerald">Staging &amp; Load</span>
+                <span class="noc-mono bento-port">smsg sim</span>
+              </div>
+              <h3>Built-In Carrier &amp; Load Simulators</h3>
+              <p>
+                Validate routing, failover, and capacity before touching carrier accounts. The same
+                <code>smsg</code> executable ships a mock upstream SMPP SMSC with configurable
+                latency and DLR generation, multi-bind ESME, HTTP &amp; gRPC v2 load generators, and
+                a webhook sink.
+              </p>
+              <div class="bento-preview noc-mono">
+                <div class="bp-bar">
+                  <span>● smsg sim suite</span>
+                  <span class="bp-ok">IN-TREE</span>
+                </div>
+                <div class="bp-lines">
+                  <div><span class="bp-tag">smsc</span> Mock carrier :2776 (--latency-ms, --dlr)</div>
+                  <div><span class="bp-tag">esme</span> Multi-bind SMPP load (--binds, --window)</div>
+                  <div><span class="bp-tag">grpc</span> Pipelined StreamSubmit load generator</div>
+                  <div><span class="bp-tag">sink</span> Local HTTP DLR / MO callback sink</div>
+                </div>
+              </div>
+              <a href="/reference/cli-smsgctl/" class="bento-link">View Simulator Commands →</a>
+            </article>
+
+            <!-- Card 3: Carrier Interop & Live TLS -->
+            <article class="bento-card noc-card">
+              <div class="bento-head">
+                <span class="noc-pill noc-pill-amber">Protocol Accuracy</span>
+                <span class="noc-mono bento-port">v3.4 / v5.0</span>
+              </div>
+              <h3>Real-World Carrier Interop &amp; Live TLS Hot-Reload</h3>
+              <p>
+                Built for messy upstream SMSCs: configurable v3.4 (<code>0x34</code>) and v5.0
+                (<code>0x50</code>) binds, <code>0x0600..0x0613</code> &amp; USSD TLVs, Flash Class
+                0, WAP Push SI, <code>auto_detect_ton_npi</code>, hex↔dec DLR ID normalization,
+                <code>0x0426</code> toggle, permanent-failure refunds, and zero-restart TLS
+                certificate hot-reload across SMPP/HTTP/Admin/gRPC.
+              </p>
+              <div class="bento-chips noc-mono">
+                <span>SMPP v5.0 0x50</span>
+                <span>POST /admin/tls/reload</span>
+                <span>SIGHUP + Watcher</span>
+                <span>auto_detect_ton_npi</span>
+                <span>0x0426 toggle</span>
+                <span>Hex↔Dec DLR</span>
+                <span>NLI Shift Tables</span>
+                <span>Permanent-Fail Refund</span>
+              </div>
+              <a href="/guides/carrier-interop/" class="bento-link">Read Carrier Interop Guide →</a>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 7: 60-Second Quickstart & Send Your First SMS -->
+      <QuickstartTabs />
+    </main>
+
+    <SiteFooter />
+  </body>
+</html>
+
+<style>
+  .hero {
+    padding-block: 4.25rem 4rem;
+  }
+
+  .hero-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+    gap: 2.5rem;
+    align-items: center;
+  }
+
+  .hero-eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.55rem;
+    padding: 0.34rem 0.78rem;
+    border-radius: 999px;
+    background: var(--noc-surface);
+    border: 1px solid var(--noc-border-strong);
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: var(--noc-text-muted);
+    margin-bottom: 1.25rem;
+  }
+
+  .hero-status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--noc-emerald);
+    box-shadow: 0 0 0 3px var(--noc-emerald-soft);
+    flex-shrink: 0;
+  }
+
+  .hero-title {
+    margin: 0 0 1.15rem;
+    font-size: clamp(2.15rem, 4.1vw, 3.35rem);
+    line-height: 1.08;
+    letter-spacing: -0.03em;
+    font-weight: 850;
+    color: var(--noc-text);
+  }
+
+  .hero-title-accent {
+    display: block;
+    color: var(--noc-amber);
+  }
+
+  .hero-sub {
+    margin: 0 0 1.75rem;
+    font-size: 1.05rem;
+    line-height: 1.65;
+    color: var(--noc-text-muted);
+    max-width: 580px;
+  }
+
+  .hero-sub strong {
+    color: var(--noc-text);
+    font-weight: 600;
+  }
+
+  .hero-ctas {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    margin-bottom: 1.6rem;
+  }
+
+  .hero-protocols {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    font-size: 0.74rem;
+    color: var(--noc-text-dim);
+  }
+
+  .hero-protocols span {
+    padding: 0.2rem 0.55rem;
+    border-radius: 0.35rem;
+    background: var(--noc-surface);
+    border: 1px solid var(--noc-border);
+  }
+
+  /* Proof Strip */
+  .proof-strip {
+    border-top: 1px solid var(--noc-border);
+    background: var(--noc-bg-elevated);
+    padding-block: 1.5rem;
+  }
+
+  .proof-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 0.9rem;
+  }
+
+  .proof-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.22rem;
+    padding: 0.95rem 1rem;
+    border-radius: 0.7rem;
+    background: var(--noc-surface);
+    border: 1px solid var(--noc-border);
+    text-decoration: none;
+    transition: border-color 0.15s ease, transform 0.12s ease;
+  }
+
+  .proof-card:hover {
+    border-color: var(--noc-amber-border);
+    transform: translateY(-2px);
+  }
+
+  .proof-val {
+    font-size: 1.38rem;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+  }
+
+  .proof-val.accent-emerald {
+    color: var(--noc-emerald);
+  }
+
+  .proof-val.accent-amber {
+    color: var(--noc-amber);
+  }
+
+  .proof-val.accent-sky {
+    color: var(--noc-sky);
+  }
+
+  .proof-label {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--noc-text);
+  }
+
+  .proof-sub {
+    font-size: 0.73rem;
+    color: var(--noc-text-dim);
+  }
+
+  /* Comparison Table */
+  .cmp-wrap {
+    overflow-x: auto;
+  }
+
+  .cmp-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.9rem;
+    text-align: left;
+  }
+
+  .cmp-table th {
+    padding: 0.95rem 1.1rem;
+    font-family: var(--sl-font-mono);
+    font-size: 0.76rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--noc-text-dim);
+    background: var(--noc-bg-elevated);
+    border-bottom: 1px solid var(--noc-border);
+  }
+
+  .cmp-table th.cmp-col-smsg {
+    color: var(--noc-amber);
+    background: var(--noc-amber-soft);
+  }
+
+  .cmp-table td {
+    padding: 0.95rem 1.1rem;
+    border-bottom: 1px solid var(--noc-border);
+    vertical-align: top;
+  }
+
+  .cmp-table tr:last-child td {
+    border-bottom: none;
+  }
+
+  .cmp-area {
+    font-weight: 700;
+    color: var(--noc-text);
+    white-space: nowrap;
+  }
+
+  .cmp-legacy {
+    color: var(--noc-text-muted);
+  }
+
+  .cmp-smsg {
+    color: var(--noc-text);
+    font-weight: 500;
+    background: color-mix(in srgb, var(--noc-amber-soft) 35%, transparent);
+  }
+
+  .cmp-actions {
+    margin-top: 1.35rem;
+    display: flex;
+    gap: 0.8rem;
+    flex-wrap: wrap;
+  }
+
+  /* Bento Grid */
+  .bento-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1.25rem;
+  }
+
+  .bento-card {
+    padding: 1.45rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+  }
+
+  .bento-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  .bento-port {
+    font-size: 0.76rem;
+    color: var(--noc-text-dim);
+  }
+
+  .bento-card h3 {
+    margin: 0;
+    font-size: 1.12rem;
+    font-weight: 700;
+    color: var(--noc-text);
+  }
+
+  .bento-card p {
+    margin: 0;
+    font-size: 0.9rem;
+    color: var(--noc-text-muted);
+    flex: 1;
+  }
+
+  .bento-preview {
+    border-radius: 0.55rem;
+    background: var(--noc-code-bg);
+    border: 1px solid #1e293b;
+    overflow: hidden;
+    font-size: 0.74rem;
+    color: #cbd5e1;
+  }
+
+  .bp-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.4rem 0.65rem;
+    background: #111827;
+    border-bottom: 1px solid #1e293b;
+    font-size: 0.7rem;
+    color: #94a3b8;
+  }
+
+  .bp-ok {
+    color: #10b981;
+    font-weight: 700;
+  }
+
+  .bp-lines {
+    padding: 0.6rem 0.65rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    line-height: 1.45;
+  }
+
+  .bp-prompt {
+    color: #f97316;
+    font-weight: 700;
+  }
+
+  .bp-out {
+    color: #94a3b8;
+  }
+
+  .bp-tag {
+    display: inline-block;
+    min-width: 3rem;
+    color: #10b981;
+    font-weight: 700;
+  }
+
+  .bento-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    font-size: 0.72rem;
+  }
+
+  .bento-chips span {
+    padding: 0.24rem 0.5rem;
+    border-radius: 0.38rem;
+    background: var(--noc-bg);
+    border: 1px solid var(--noc-border);
+    color: var(--noc-text-muted);
+  }
+
+  .bento-link {
+    font-size: 0.86rem;
+    font-weight: 600;
+    color: var(--noc-amber);
+    text-decoration: none;
+    margin-top: 0.2rem;
+  }
+
+  .bento-link:hover {
+    text-decoration: underline;
+  }
+
+  @media (max-width: 1024px) {
+    .hero-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .proof-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .bento-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  @media (max-width: 560px) {
+    .proof-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>
