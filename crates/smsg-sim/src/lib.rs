@@ -771,6 +771,42 @@ mod tests {
         smsc.shutdown();
     }
 
+    #[tokio::test]
+    async fn esme_load_drains_delayed_dlrs_before_unbind() {
+        let smsc = SmscSimulator::start(SmscSimConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            dlr_enabled: true,
+            dlr_delay: Duration::from_millis(80),
+            ..Default::default()
+        })
+        .await
+        .expect("start smsc");
+
+        let report = run_esme_load(EsmeLoadConfig {
+            target: smsc.local_addr(),
+            binds: 2,
+            window: 16,
+            rate: 0,
+            duration: Duration::ZERO,
+            max_messages: Some(20),
+            request_dlr: true,
+            dlr_drain_timeout: Duration::from_secs(2),
+            ..Default::default()
+        })
+        .await
+        .expect("run esme load with delayed DLRs");
+
+        assert_eq!(report.total_sent, 20);
+        assert_eq!(report.total_ok, 20);
+        assert_eq!(report.total_err, 0);
+        assert_eq!(
+            report.dlrs_received, 20,
+            "all 20 delayed DLRs should be drained before unbind"
+        );
+        assert!(report.dlr_p50_ms.is_some_and(|ms| ms >= 60.0));
+        smsc.shutdown();
+    }
+
     async fn read_next_pdu(
         stream: &mut TcpStream,
         codec: &mut SmppCodec,

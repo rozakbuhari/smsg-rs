@@ -125,6 +125,13 @@ pub struct StartLoadTestRequest {
     pub validity_period: String,
     #[serde(default = "default_message")]
     pub message: String,
+    /// Post-submit grace window (seconds) to wait for trailing DLRs before unbinding (`0` = skip).
+    #[serde(default = "default_dlr_drain_secs")]
+    pub dlr_drain_secs: u64,
+}
+
+fn default_dlr_drain_secs() -> u64 {
+    3
 }
 
 fn default_port() -> u16 {
@@ -480,6 +487,7 @@ async fn api_start(
         tls_ca_path: None,
         tls_insecure_skip_verify: req.tls_insecure_skip_verify,
         tick_interval: Duration::from_secs(1),
+        dlr_drain_timeout: Duration::from_secs(req.dlr_drain_secs.min(60)),
     };
 
     let (obs_tx, mut obs_rx) = mpsc::channel::<EsmeStreamEvent>(256);
