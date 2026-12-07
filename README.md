@@ -98,13 +98,13 @@ flowchart LR
 - **Legacy HTTP API (`:1401`):** `/send`, `/rate`, `/balance`, `/ping` (`Jasmin/PONG`), and `/metrics` emitting Jasmin-compatible Prometheus metric names (`httpapi_*`, `smppsapi_*`, `smppc_*`).
 - **REST API (`:1402`):** `/ping`, `/secure/{balance,rate,send,sendbatch}` (with configurable `compat.jasmin_rest_quirks`) plus modern HTTP/2 `/v2/messages` and `/v2/messages:batch`.
 - **gRPC v2 API (`:50051`):** `tonic` service defined in [proto/smsg/v2/gateway.proto](proto/smsg/v2/gateway.proto) supporting `Ping`, `GetBalance`, `CheckRate`, `Submit`, `SubmitBatch`, and pipelined bidirectional `StreamSubmit`.
-- **SMPP v3.4 / v5.0 Server (`:2775`, TLS `:2776`) & Client Connectors:** Lenient zero-copy `Bytes`-backed codec tolerating real-world carrier quirks (v5.0 `0x50` bind negotiation & `0x0600..0x0613` TLVs, USSD `ussd_service_op` / `its_session_info`, Flash Class 0, WAP Push SI, TLV-only & `message_payload` DLRs, hex↔dec ID base conversion), TX/RX/TRX multi-bind routing, live TLS certificate hot-reload, strict state/timer enforcement, and nightly `cargo-fuzz` CI.
-- **Admin REST API (`:8991`), `smsgctl` CLI & Embedded Web UI (`/ui`):** Constant-time Bearer-authenticated CRUD for groups, users, quotas, SMPP/HTTP connectors, filters, MT/MO routes, webhook interceptors, live session unbind/ban, cluster slot visibility, dry-run route testing (`POST /admin/routes/test`), and persistent DLQ inspection/replay/purge — operable via `smsgctl` (including interactive `smsgctl shell`) or the zero-dependency embedded dashboard at `http://127.0.0.1:8991/ui`.
+- **SMPP v3.4 / v5.0 Server (`:2775`, TLS `:2776`) & Client Connectors:** Lenient zero-copy `Bytes`-backed codec tolerating real-world carrier quirks (v5.0 `0x50` bind negotiation & `0x0600..0x0613` TLVs, USSD `ussd_service_op` / `its_session_info`, Flash Class 0, WAP Push SI, TLV-only & `message_payload` DLRs, hex↔dec ID base conversion, opt-in per-connector `auto_detect_ton_npi`), TX/RX/TRX multi-bind routing, live TLS certificate hot-reload (with Helm `smppTls` & `cert-manager` support), strict state/timer enforcement, and nightly `cargo-fuzz` CI.
+- **Admin REST API (`:8991`), `smsgctl` CLI & Embedded Web UI (`/ui`):** Constant-time Bearer-authenticated CRUD + partial `PATCH` for groups, users, quotas, SMPP/HTTP connectors, filters, MT/MO routes (including route flush), webhook interceptors, live session unbind/ban, per-user/connector/SMPP server stats, opt-in CORS (`admin.cors_allowed_origins`), cluster slot visibility, dry-run route testing (`POST /admin/routes/test`), opt-in CDR `submit_log` & delivery analytics (`/admin/logs`, `/admin/analytics/{summary,daily}`), and persistent DLQ inspection/replay/purge — operable via `smsgctl` (including interactive `smsgctl shell`) or the zero-dependency full-CRUD embedded dashboard at `http://127.0.0.1:8991/ui`.
 
 ### Carrier-Grade Core
 - **Clean-Room 3GPP TS 23.038 Codecs:** GSM-7, UCS-2, and Latin-1 encoding with escape-pair (`0x1B`) and UTF-16 surrogate-safe segmentation (`SAR` / 8-bit `UDH` / `message_payload`) and any-order multipart MO reassembly.
-- **Compiled Lock-Free Routing:** Atomic `ArcSwap` snapshots supporting all 10 Jasmin standard filters (`Transparent`, `Connector`, `User`, `Group`, `SourceAddr`, `DestinationAddr`, `ShortMessage`, `DateInterval`, `TimeInterval`, `Tag`) plus 6 native fast filters (`Not`, `Any`, `PrefixList`, `Length`, `DataCoding`, `Tlv`) and HTTP/JSON webhook interceptors.
-- **Race-Free DLR & Billing:** Single atomic ingress batch commits message parts, fixed-point `i64` micro-unit billing reservation, and DLR registration — eliminating `deliver_sm`-before-`submit_sm_resp` races and duplicate receipt fan-out.
+- **Compiled Lock-Free Routing:** Atomic `ArcSwap` snapshots supporting all 10 Jasmin standard filters (`Transparent`, `Connector`, `User`, `Group`, `SourceAddr`, `DestinationAddr`, `ShortMessage`, `DateInterval`, `TimeInterval`, `Tag`) plus 7 native fast filters (`Not`, `Any`, `PrefixList`, `Length`, `DataCoding`, `Tlv`, `QuotaThreshold`) and quota-aware HTTP/JSON webhook interceptors.
+- **Race-Free DLR, Billing & Opt-In CDR Pipeline:** Single atomic ingress batch commits message parts, fixed-point `i64` micro-unit billing reservation, and DLR registration — eliminating `deliver_sm`-before-`submit_sm_resp` races and duplicate receipt fan-out — with an optional zero-overhead-when-disabled CDR event stream (`[cdr]`: SQLite/PostgreSQL `submit_log`, JSONL, and NATS `smsg.cdr.*`).
 
 ### Active-Active Cluster & High Availability
 - **Fenced SMSC Bind Leasing:** Each connector bind slot is backed by a CAS-renewed JetStream KV lease with proactive self-fencing before TTL expiry and unbind-before-release so single-bind SMSCs never see `ESME_RALYBND`.
@@ -252,9 +252,11 @@ curl -H "Authorization: Bearer dev-secret-token" \
 export SMSG_ADMIN_URL="http://127.0.0.1:8991"
 export SMSG_ADMIN_TOKEN="dev-secret-token"
 smsgctl stats
+smsgctl stats users
 smsgctl connectors list
 smsgctl routes add-mt --order 20 --kind weighted --target carrier_a=70 --target carrier_b=30 --rate 0.01 --filter dst:^628
 smsgctl routes test --direction mt --username demo --to 628123456789 --content "hello"
+smsgctl routes flush-mt --yes
 smsgctl dlq list --limit 50
 smsgctl shell   # interactive jcli-style REPL
 
@@ -290,7 +292,7 @@ Existing Jasmin users with MD5 hashes log in seamlessly without password resets 
 | [`smsg-core`](crates/smsg-core) | Domain types, fixed-point `Money`, validated IDs, Argon2id + keyed-BLAKE3 `AuthCache`, error/status mapping |
 | [`smsg-sms`](crates/smsg-sms) | Clean-room 3GPP TS 23.038 GSM-7 / UCS-2 / Latin-1 codecs, escape/surrogate-safe splitting, DLR parsing, MO reassembly |
 | [`smsg-smpp`](crates/smsg-smpp) | Zero-copy lenient SMPP v3.4/v5.0 codec, SMPP server & multi-bind client session engines, hot-reloadable TLS |
-| [`smsg-router`](crates/smsg-router) | Lock-free compiled routing table (`ArcSwap` + E.164 digit trie + `RegexSet` + `RoaringBitmap`) and 16 filter types |
+| [`smsg-router`](crates/smsg-router) | Lock-free compiled routing table (`ArcSwap` + E.164 digit trie + `RegexSet` + `RoaringBitmap`) and 17 filter types |
 | [`smsg-store`](crates/smsg-store) | Pluggable storage backends: standalone (`fjall` rotating WAL + SQLite) and cluster (NATS JetStream + PostgreSQL) |
 | [`smsg-engine`](crates/smsg-engine) | Core 9-step MT pipeline, egress manager, DLR/MO dispatchers, SSRF-safe webhooks, fenced cluster HA coordinator |
 | [`smsg-http`](crates/smsg-http) | Legacy HTTP (`:1401`), Jasmin REST & `/v2` (`:1402`), Bearer Admin API (`:8991`), Prometheus `/metrics` |

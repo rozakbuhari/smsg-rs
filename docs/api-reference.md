@@ -27,7 +27,7 @@ Drop-in compatible with Jasmin's HTTP API.
 
 ### Parameters for `/send`
 - **Required**: `username`, `password`, `to`, and either `content` or `hex-content`.
-- **Optional**: `from`, `coding` (`0`–`14`), `priority` (`0`–`3`), `validity-period`, `sdt` (schedule delivery time), `dlr` (`yes`/`no`), `dlr-url`, `dlr-level` (`1` = SMSC ack, `2` = terminal DLR, `3` = both), `dlr-method` (`GET`/`POST`), `tags` (comma-separated), `custom_tlvs` (JSON object `{"0x1401:OctetString":"v"}` or tuple array `[[5121,"OctetString","v"]]`).
+- **Optional**: `from`, `coding` (`0`–`14`), `priority` (`0`–`3`), `validity-period`, `sdt` (schedule delivery time), `dlr` (`yes`/`no`), `dlr-url`, `dlr-level` (`1` = SMSC ack, `2` = terminal DLR, `3` = both), `dlr-method` (`GET`/`POST`), `tags` (comma-separated), `custom_tlvs` (JSON object `{"0x1401:OctetString":"v"}` or tuple array `[[5121,"OctetString","v"]]`), `client_ref` (caller/campaign correlation ID; aliases `client-ref`, `campaign_id`, `campaign-id` — recorded in CDR events and queryable via `/admin/logs` & `/admin/analytics/*`).
 
 ### Examples
 ```bash
@@ -54,7 +54,7 @@ curl -s "http://127.0.0.1:1401/rate?username=demo&password=secret&to=62812345678
 
 ## 2. Jasmin REST API (`:1402`)
 
-Drop-in compatible with Jasmin's REST API. Uses HTTP Basic Auth and JSON (`Accept: application/json`). Underscore keys (`dlr_url`, `hex_content`) are normalized automatically.
+Drop-in compatible with Jasmin's REST API. Uses HTTP Basic Auth and JSON (`Accept: application/json`). Underscore keys (`dlr_url`, `hex_content`) are normalized automatically. Both `/secure/send` and `/secure/sendbatch` (in `globals` or per-message) accept `client_ref` (aliases `client-ref`, `campaign_id`, `campaign-id`) for CDR & analytics correlation.
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -77,7 +77,8 @@ curl -s -X POST http://127.0.0.1:1402/secure/send \
     "content": "OTP 482910",
     "dlr": "yes",
     "dlr_level": 2,
-    "dlr_url": "https://hooks.example.com/dlr"
+    "dlr_url": "https://hooks.example.com/dlr",
+    "client_ref": "camp-2026-12"
   }'
 
 # Batch send
@@ -113,7 +114,8 @@ curl -s -X POST http://127.0.0.1:1402/v2/messages \
     "to": "628123456789",
     "from": "SMSG",
     "content": "Modern v2 message",
-    "tags": ["transactional", "otp"]
+    "tags": ["transactional", "otp"],
+    "client_ref": "camp-2026-12"
   }'
 ```
 
@@ -130,7 +132,7 @@ Defined in `proto/smsg/v2/gateway.proto` (`package smsg.v2`, service `SmsgGatewa
 - `SubmitBatch(SubmitBatchRequest) returns (SubmitBatchResponse)`
 - `StreamSubmit(stream SubmitRequest) returns (stream SubmitAck)` — high-throughput bidirectional streaming (up to 256 concurrent in-flight per stream).
 
-Authentication uses gRPC metadata: either `authorization: Basic <base64(user:pass)>` or `x-username` + `x-password`.
+Authentication uses gRPC metadata: either `authorization: Basic <base64(user:pass)>` or `x-username` + `x-password`. `SubmitRequest.client_ref` is echoed back on `SubmitAck` and propagated end-to-end into CDR events (`submit_log`, JSONL, and NATS `smsg.cdr.*`) for log and analytics filtering.
 
 ### `grpcurl` Examples
 ```bash
@@ -157,18 +159,80 @@ grpcurl -plaintext -import-path proto -proto smsg/v2/gateway.proto \
 
 ## 5. Admin REST API (`127.0.0.1:8991`)
 
-All endpoints require `Authorization: Bearer <admin.token>` (unless `admin.insecure_dev_admin = true` for local testing). Every write persists to `ConfigStore` and immediately reloads the compiled `GatewaySnapshot` (and broadcasts `smsg.cluster.config.changed` in cluster mode).
+All `/admin/*` endpoints require `Authorization: Bearer <admin.token>` (unless `admin.insecure_dev_admin = true` for local testing). Every write persists to `ConfigStore` and immediately reloads the compiled `GatewaySnapshot` (and broadcasts `smsg.cluster.config.changed` in cluster mode). The zero-dependency embedded Admin Web UI is served at `GET /ui` (`/` redirects to `/ui`) with full CRUD tabs for Overview/Connectors, Users/Groups, Filters/Routes + Route Tester, Logs & Analytics, and DLQ.
+
+### CORS (`admin.cors_allowed_origins`)
+Browser-based external dashboards can enable CORS via `[admin].cors_allowed_origins` in `smsg.toml` (empty by default, which disables CORS headers):
+
+```toml
+[admin]
+cors_allowed_origins = ["https://admin.example.com"] # or ["*"]
+```
+
+When configured, the Admin router handles `OPTIONS` preflight requests (`204 No Content` for matching origins, `403 Forbidden` for disallowed origins), sets `Access-Control-Allow-Methods: GET, POST, PATCH, PUT, DELETE, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type`, and `Vary: Origin`.
+
+### Endpoints
 
 | Resource | Endpoints |
 |---|---|
 | **Groups** | `GET /admin/groups`, `POST /admin/groups`, `POST /admin/groups/{gid}/enable`, `POST /admin/groups/{gid}/disable`, `DELETE /admin/groups/{gid}` |
-| **Users** | `GET /admin/users`, `POST /admin/users`, `GET /admin/users/{uid}`, `DELETE /admin/users/{uid}`, `POST /admin/users/{uid}/enable`, `POST /admin/users/{uid}/disable`, `POST /admin/users/{uid}/unbind`, `POST /admin/users/{uid}/ban`, `POST /admin/users/{uid}/quotas` |
-| **SMPP Connectors** | `GET /admin/connectors/smpp`, `POST /admin/connectors/smpp`, `POST /admin/connectors/smpp/{cid}/start`, `POST /admin/connectors/smpp/{cid}/stop`, `DELETE /admin/connectors/smpp/{cid}` |
-| **HTTP Connectors** | `GET /admin/connectors/http`, `POST /admin/connectors/http`, `DELETE /admin/connectors/http/{cid}` |
-| **Filters** | `GET /admin/filters`, `POST /admin/filters`, `DELETE /admin/filters/{fid}` |
-| **MT & MO Routes** | `GET/POST /admin/routes/mt`, `DELETE /admin/routes/mt/{order}`, `GET/POST /admin/routes/mo`, `DELETE /admin/routes/mo/{order}`, `POST /admin/routes/test` |
+| **Users** | `GET /admin/users` (optional `?gid=<gid>`), `POST /admin/users`, `GET /admin/users/{uid}`, `PATCH /admin/users/{uid}`, `DELETE /admin/users/{uid}`, `POST /admin/users/{uid}/enable`, `POST /admin/users/{uid}/disable`, `POST /admin/users/{uid}/unbind`, `POST /admin/users/{uid}/ban`, `POST /admin/users/{uid}/quotas` |
+| **SMPP Connectors** | `GET /admin/connectors/smpp`, `POST /admin/connectors/smpp`, `GET /admin/connectors/smpp/{cid}`, `PATCH /admin/connectors/smpp/{cid}`, `POST /admin/connectors/smpp/{cid}/start`, `POST /admin/connectors/smpp/{cid}/stop`, `DELETE /admin/connectors/smpp/{cid}` |
+| **HTTP Connectors** | `GET /admin/connectors/http`, `POST /admin/connectors/http`, `GET /admin/connectors/http/{cid}`, `DELETE /admin/connectors/http/{cid}` |
+| **Filters** | `GET /admin/filters`, `POST /admin/filters`, `GET /admin/filters/{fid}`, `DELETE /admin/filters/{fid}` |
+| **MT & MO Routes** | `GET/POST/DELETE /admin/routes/mt` (`DELETE` flushes all MT routes), `GET/DELETE /admin/routes/mt/{order}`, `GET/POST/DELETE /admin/routes/mo` (`DELETE` flushes all MO routes), `GET/DELETE /admin/routes/mo/{order}`, `POST /admin/routes/test` |
 | **Interceptors** | `GET/POST /admin/interceptors/mt`, `DELETE /admin/interceptors/mt/{order}`, `GET/POST /admin/interceptors/mo`, `DELETE /admin/interceptors/mo/{order}` |
-| **Live Stats** | `GET /admin/stats` |
+| **CDR Logs & Analytics** | `GET /admin/logs`, `GET /admin/analytics/summary`, `GET /admin/analytics/daily` |
+| **Live Stats** | `GET /admin/stats`, `GET /admin/stats/users`, `GET /admin/stats/users/{uid}`, `GET /admin/stats/connectors/{cid}`, `GET /admin/stats/smpps` |
+| **Operations** | `GET /admin/audit`, `GET /admin/cluster`, `GET/DELETE /admin/dlq`, `POST /admin/dlq/{id}/replay` |
+
+### Partial `PATCH` Semantics
+- `PATCH /admin/users/{uid}` updates only the supplied top-level/nested fields (`gid`, `username`, `password`, `enabled`, `mt.{authorizations,value_filters,defaults,quotas}`, `smpps.{bind,ip_allowlist,max_bindings}`) while preserving live in-memory ledger quotas unless `mt.quotas` fields are explicitly sent. Sending explicit `null` for an optional field (e.g. `{"mt": {"quotas": {"submit_sm_count": null}}}`) clears it to unlimited.
+- `PATCH /admin/connectors/smpp/{cid}` updates any subset of `SmppClientConfig` fields (including `host`, `port`, `binds`, `max_window`, `tls`, `submit_throughput`, `auto_detect_ton_npi`, `log_privacy`, `enabled`, timeouts, and TON/NPI defaults) and reloads the live snapshot.
+
+### `QuotaThreshold` Filter
+`FilterDef::QuotaThreshold` matches an MT message when the submitting user's live ledger quotas satisfy every specified upper bound (`<=`):
+
+```json
+{
+  "QuotaThreshold": {
+    "submit_sm_count_lte": 0,
+    "balance_micros_lte": 1000000
+  }
+}
+```
+
+- At least one of `submit_sm_count_lte` or `balance_micros_lte` is required (omitting both is rejected).
+- Unlimited (`null` / `None`) user quotas never match a threshold on that dimension.
+- Evaluated live on MT routes, MT interceptors, `/rate` dry-runs, and `POST /admin/routes/test` (which uses the target user's live ledger quotas or optional `user_balance_micros` / `user_submit_sm_count` overrides in the test request).
+
+### Webhook Interceptor Payload (`user_quotas` & `parts_count`)
+MT HTTP webhook interceptors (`mode: "send"` or `"rate_check"`) receive the user's live quota snapshot and computed multipart count directly in the JSON POST body (omitted for `mode: "mo"`):
+
+```json
+{
+  "mode": "send",
+  "uid": "u1",
+  "gid": "default",
+  "username": "demo",
+  "source_addr": "SMSG",
+  "destination_addr": "628123456789",
+  "short_message_hex": "48656c6c6f",
+  "data_coding": 0,
+  "tags": [],
+  "custom_tlvs": [],
+  "user_quotas": {
+    "balance_micros": 50000000,
+    "submit_sm_count": 100
+  },
+  "parts_count": 1
+}
+```
+
+### CDR Logs & Analytics Query Parameters
+- `GET /admin/logs`: supports `uid`, `gid`, `cid`, `status`, `destination_addr`, `client_ref`, `from`, `to` (RFC3339 or `YYYY-MM-DD`; date-only `to` resolves to `23:59:59.999999Z`), `limit` (`1..500`, default `50`), and `offset` (default `0`). Returns `{"store_enabled": true|false, "total": N, "limit": L, "offset": O, "items": [...]}`.
+- `GET /admin/analytics/summary`: supports `gid`, `uid`, `client_ref`, `from`, `to`. Returns `{"store_enabled", "total_messages", "delivered", "sent", "failed", "total_charge_micros", "total_charge"}`.
+- `GET /admin/analytics/daily`: accepts the same filters and returns `{"store_enabled", "days": [{"date", "total_messages", "delivered", "sent", "failed", "total_charge_micros", "total_charge"}, ...]}`.
 
 ### Examples
 ```bash
@@ -184,11 +248,44 @@ curl -s -X POST http://127.0.0.1:8991/admin/users \
   -H "Content-Type: application/json" \
   -d '{"uid": "u1", "gid": "default", "username": "demo", "password": "secret"}'
 
+# Filter users by group ID
+curl -s "http://127.0.0.1:8991/admin/users?gid=default" \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
+
+# Partially update a user (preserves untouched fields & live quotas)
+curl -s -X PATCH http://127.0.0.1:8991/admin/users/u1 \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"mt": {"quotas": {"http_throughput": 50.0}}, "smpps": {"max_bindings": 4}}'
+
 # Top up user balance (+50.000000 in fixed-point micros)
 curl -s -X POST http://127.0.0.1:8991/admin/users/u1/quotas \
   -H "Authorization: Bearer $SMSG_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"AdjustBalance": 50000000}'
+
+# Inspect or partially patch an SMPP connector (e.g. enable auto_detect_ton_npi)
+curl -s http://127.0.0.1:8991/admin/connectors/smpp/carrier_a \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
+
+curl -s -X PATCH http://127.0.0.1:8991/admin/connectors/smpp/carrier_a \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"submit_throughput": 200.0, "auto_detect_ton_npi": true}'
+
+# Inspect a single HTTP connector, filter, or route
+curl -s http://127.0.0.1:8991/admin/connectors/http/mo_hook \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
+curl -s http://127.0.0.1:8991/admin/filters/quota_low \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
+curl -s http://127.0.0.1:8991/admin/routes/mt/20 \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
+
+# Create a quota-spillover MT route using QuotaThreshold
+curl -s -X POST http://127.0.0.1:8991/admin/routes/mt \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"order": 100, "filters": [{"QuotaThreshold": {"submit_sm_count_lte": 0}}], "kind": {"Static": "spillover_carrier"}, "rate": 15000}'
 
 # Create a weighted MT route (70/30 split with bound-aware dynamic re-normalization)
 curl -s -X POST http://127.0.0.1:8991/admin/routes/mt \
@@ -196,14 +293,34 @@ curl -s -X POST http://127.0.0.1:8991/admin/routes/mt \
   -H "Content-Type: application/json" \
   -d '{"order": 20, "filters": [{"DestinationAddr": "^628"}], "kind": {"Weighted": [{"connector": "carrier_a", "weight": 70}, {"connector": "carrier_b", "weight": 30}]}, "rate": 10000}'
 
+# Flush all MT or MO routes (returns {"flushed": N})
+curl -s -X DELETE http://127.0.0.1:8991/admin/routes/mt \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
+
 # Dry-run route test (returns configured & live effective weight shares for Weighted routes)
 curl -s -X POST http://127.0.0.1:8991/admin/routes/test \
   -H "Authorization: Bearer $SMSG_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"direction": "mt", "destination_addr": "628123456789"}'
+  -d '{"direction": "mt", "uid": "u1", "destination_addr": "628123456789"}'
 
-# Fetch live engine stats
+# Query CDR submit_log and delivery analytics
+curl -s "http://127.0.0.1:8991/admin/logs?uid=u1&client_ref=camp-2026-12&from=2026-12-01&limit=50" \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
+curl -s "http://127.0.0.1:8991/admin/analytics/summary?gid=default&from=2026-12-01&to=2026-12-31" \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
+curl -s "http://127.0.0.1:8991/admin/analytics/daily?uid=u1&from=2026-12-01&to=2026-12-07" \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
+
+# Fetch live engine, per-user, per-connector (with per-session details), and SMPP server stats
 curl -s http://127.0.0.1:8991/admin/stats \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
+curl -s http://127.0.0.1:8991/admin/stats/users \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
+curl -s http://127.0.0.1:8991/admin/stats/users/u1 \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
+curl -s http://127.0.0.1:8991/admin/stats/connectors/carrier_a \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
+curl -s http://127.0.0.1:8991/admin/stats/smpps \
   -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
 ```
 

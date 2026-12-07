@@ -136,9 +136,79 @@ Replace every `EvalPyFilter` with the **HTTP Webhook Interceptor + `TagFilter`**
    > ```
 4. **Route on the tag** with a `TagFilter` (`{"Tag": "otp_priority"}`) in your MT/MO route.
 
+> **Tip:** MT webhook interceptors automatically receive `"user_quotas": {"balance_micros": ..., "submit_sm_count": ...}` and `"parts_count"` in `InterceptorPayload` (for both `send` and `rate_check` modes), so custom webhooks no longer need side-channel calls to look up user balances or remaining SMS counts.
+
+### Replacing Redis/Python Quota-Spillover Interceptors with `QuotaThreshold`
+
+Many Jasmin deployments (such as `smsgw`'s `mt-interceptor.py` querying Redis to tag `rate_limit_reached` and spill traffic onto a fallback carrier) only used Python interceptors because Jasmin filters could not inspect live user quotas.
+
+In `smsg-rs`, replace the Redis + Python interceptor stack with the built-in **`QuotaThreshold`** filter — zero external state, zero HTTP round-trip:
+
+```bash
+# High-order spillover route triggered when the user's remaining submit_sm_count <= 0
+# (or balance_micros <= threshold)
+curl -s -X POST http://127.0.0.1:8991/admin/routes/mt \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "order": 100,
+    "filters": [{"QuotaThreshold": {"submit_sm_count_lte": 0}}],
+    "kind": {"Static": "spillover_carrier"},
+    "rate": 15000
+  }'
+```
+
+You can combine `submit_sm_count_lte` and/or `balance_micros_lte` with other filters (e.g., `Group`, `User`, `DestinationAddr`) in the same route. Unlimited (`null`) quotas never trigger `QuotaThreshold`.
+
 ---
 
-## 4. Compatibility Flags (`[compat]`)
+## 4. Replacing RabbitMQ `sms-logger` / `submit_log` Taps with the CDR Pipeline
+
+Jasmin deployments commonly attach external consumers (such as `sms-logger` / `submit_log` workers) to RabbitMQ `messaging` / `bill_request` exchanges to build delivery logs and billing dashboards. `smsg-rs` provides a native, opt-in CDR pipeline (`[cdr]` in `smsg.toml`):
+
+```toml
+[cdr]
+enabled = true
+store_enabled = true                       # SQLite (standalone) or PostgreSQL (cluster) submit_log
+# jsonl_path = "/var/log/smsg/cdr.jsonl"   # optional append-only JSONL stream
+nats_subject_prefix = "smsg.cdr"           # cluster NATS subjects: smsg.cdr.{submitted,acked,dlr_updated,dead_lettered,mo_received}
+retention_days = 30                        # hourly pruning (0 disables)
+log_body = true                            # redacted as "** <N> byte content **" when [logging].log_privacy = true
+```
+
+- **Query directly via Admin API & `/ui`**: Use `GET /admin/logs` (filterable by `uid`, `gid`, `cid`, `status`, `destination_addr`, `client_ref`, `from`, `to`), `GET /admin/analytics/summary`, and `GET /admin/analytics/daily`, or browse the **Logs** tab in `/ui`. Pass `client_ref` (or `campaign_id`) on HTTP `/send`, REST `/secure/send`, `/v2/messages`, or gRPC `Submit` to correlate campaigns end-to-end.
+- **Stream to external pipelines (cluster mode)**: Subscribe to `smsg.cdr.>` (or `smsg.cdr.submitted`, `smsg.cdr.acked`, `smsg.cdr.dlr_updated`, `smsg.cdr.dead_lettered`, `smsg.cdr.mo_received`) on NATS instead of tapping RabbitMQ exchanges.
+
+---
+
+## 5. Replacing `stunnel` with Native SMPP-over-TLS (`:2776`)
+
+Jasmin's SMPP server has no native TLS listener, so production setups typically wrap `:2775` in a `stunnel` sidecar. `smsg-rs` terminates SMPP-over-TLS natively on `:2776` with automatic certificate hot-reload:
+
+- **Standalone / `smsg.toml`**: Set `tls_bind`, `cert_path`, and `key_path` under `[smpp_server]`.
+- **Kubernetes (Helm)**: Enable `smppTls` in `deploy/helm/smsg-rs/values.yaml` (either pointing at an existing TLS Secret or letting `cert-manager` provision and renew it automatically):
+
+```yaml
+smppTls:
+  enabled: true
+  # Option A: existing kubernetes.io/tls secret
+  secretName: smsg-smpp-tls
+  # Option B: auto-issue via cert-manager (omit secretName or keep both)
+  certManager:
+    enabled: true
+    issuerRef:
+      name: letsencrypt-prod
+      kind: ClusterIssuer
+    dnsNames:
+      - smpp.example.com
+  reloaderAnnotation: true # optional Stakater Reloader annotation
+```
+
+The Helm chart automatically exposes TCP port `2776` (`smpp-tls`), mounts the TLS secret read-only at `/etc/smsg/tls`, and renders `[smpp_server].tls_bind`, `cert_path`, and `key_path`.
+
+---
+
+## 6. Compatibility Flags (`[compat]`)
 
 Review the `[compat]` block in `smsg.toml` before cutover:
 
@@ -162,7 +232,7 @@ billing_smpps = true
 
 ---
 
-## 5. Rolling Cutover Checklist
+## 7. Rolling Cutover Checklist
 
 1. **Stage & validate configuration**:
    - Run `smsg migrate jasmin` and review all warnings (especially `EvalPyFilter` or users missing `user -s` password hashes).
