@@ -93,7 +93,7 @@ If a node cannot renew leases with NATS for `self_fence_secs`, it proactively un
    - Stops accepting new ingress connections and drains in-flight tasks.
    - **Unbinds** every owned SMSC slot first (awaiting `unbind_resp`), then CAS-deletes its `SMSG_LEASES` key—standby peers take over in **~13–120 ms** with `0` `ESME_RALYBND`.
    - Releases unused PostgreSQL credit lease chunks back to `user_quotas`.
-4. Wait for the replaced node to pass `GET :1401/readyz` (`200 OK`) and `GET :1401/ping` (`Jasmin/PONG`), verify slot rebalancing via `smsgctl cluster`, then proceed to the next node.
+4. Wait for the replaced node to pass `GET :1401/readyz` (`200 OK`) and `GET :1401/ping` (`smsg-rs/PONG`), verify slot rebalancing via `smsgctl cluster`, then proceed to the next node.
 
 ---
 

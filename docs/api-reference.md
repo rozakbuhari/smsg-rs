@@ -19,7 +19,7 @@ Drop-in compatible with Jasmin's HTTP API.
 | Endpoint | Method | Description |
 |---|---|---|
 | `/` | `GET` | Returns crate version string |
-| `/ping` | `GET` | Liveness check (`200 OK`, body `Jasmin/PONG`) |
+| `/ping` | `GET` | Liveness check (`200 OK`, body `smsg-rs/PONG`) |
 | `/readyz` | `GET` | Readiness check (`200 OK` when store/PG/NATS backends are ready; `503 Service Unavailable` when degraded — used by Kubernetes `readinessProbe`) |
 | `/metrics` | `GET` | Prometheus text exposition (Jasmin `httpapi_*`/`smppsapi_*`/`smppc_*` + `smsg_*` metrics; block externally on public proxies!) |
 | `/balance` | `GET` | Returns `{"balance": <float\|"ND">, "sms_count": <u64\|"ND">}` |
@@ -59,7 +59,7 @@ Drop-in compatible with Jasmin's REST API. Uses HTTP Basic Auth and JSON (`Accep
 
 | Endpoint | Method | Description |
 |---|---|---|
-| `/ping` | `GET` | `{"data": "Jasmin/PONG"}` |
+| `/ping` | `GET` | `{"data": "smsg-rs/PONG"}` |
 | `/secure/balance` | `GET` | `{"data": {"balance": ..., "sms_count": ...}}` |
 | `/secure/rate` | `GET` | `{"data": {"unit_rate": ..., "submit_sm_count": ...}}` |
 | `/secure/send` | `POST` | Submit single MT SMS (`{"data": "Success \"<uuid>"}` when `compat.jasmin_rest_quirks = true`, else `{"data": "<uuid>"}`) |

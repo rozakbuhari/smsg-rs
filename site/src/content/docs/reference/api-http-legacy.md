@@ -10,7 +10,7 @@ The Legacy HTTP API listens on `0.0.0.0:1401` by default (configurable via `[htt
 | Endpoint | Method | Auth | Response |
 |---|---|---|---|
 | `/` | `GET` | None | `text/plain` crate version string |
-| `/ping` | `GET` | None | `200 OK`, body `Jasmin/PONG` (liveness probe) |
+| `/ping` | `GET` | None | `200 OK`, body `smsg-rs/PONG` (liveness probe) |
 | `/readyz` | `GET` | None | `200 OK` when store/PostgreSQL/NATS backends are healthy; `503 Service Unavailable` when degraded (readiness probe) |
 | `/metrics` | `GET` | None | Prometheus text exposition 0.0.4 (all 49 metric families; disable via `[http].expose_metrics = false` or move to `[http].metrics_bind`, and always block externally at edge proxies) |
 | `/balance` | `GET` | `username` & `password` | JSON `{"balance": <float\|"ND">, "sms_count": <u64\|"ND">}` |

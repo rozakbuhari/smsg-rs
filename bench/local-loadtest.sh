@@ -308,7 +308,7 @@ docker run -d --name "$C_GW" \
   "$IMAGE" >/dev/null
 
 wait_http "smsg-rs gateway" "http://127.0.0.1:${HTTP_PORT}/ping" 30
-log_ok "Gateway healthy (http://127.0.0.1:${HTTP_PORT}/ping -> Jasmin/PONG)."
+log_ok "Gateway healthy (http://127.0.0.1:${HTTP_PORT}/ping -> smsg-rs/PONG)."
 
 # ── Step 3: Provision Group, User, Upstream SMPP Connector & Default Route ───
 log_info "Provisioning group 'loadtest' and ESME user '${ESME_USER}'..."

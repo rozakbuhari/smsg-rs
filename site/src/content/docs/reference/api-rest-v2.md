@@ -16,7 +16,7 @@ Uses **HTTP Basic Authentication** (`-u username:password`) and JSON (`Accept: a
 
 | Endpoint | Method | Description |
 |---|---|---|
-| `/ping` | `GET` | Returns `{"data": "Jasmin/PONG"}` |
+| `/ping` | `GET` | Returns `{"data": "smsg-rs/PONG"}` |
 | `/secure/balance` | `GET` | Returns `{"data": {"balance": ..., "sms_count": ...}}` |
 | `/secure/rate` | `GET` | Dry-run route & rate check: `{"data": {"unit_rate": ..., "submit_sm_count": ...}}` |
 | `/secure/send` | `POST` | Submit a single MT SMS. Returns `{"data": "Success \"<uuid>"}` when `[compat].jasmin_rest_quirks = true` (preserving Jasmin's historical missing trailing quote), or `{"data": "<uuid>"}` when `false`. |

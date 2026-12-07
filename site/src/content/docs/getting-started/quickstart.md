@@ -128,7 +128,7 @@ smsg run -c smsg.local.toml
 :::tip[Verify Health]
 In another terminal, confirm the gateway is alive and ready:
 ```bash
-curl -fsS http://127.0.0.1:1401/ping     # Jasmin/PONG
+curl -fsS http://127.0.0.1:1401/ping     # smsg-rs/PONG
 curl -fsS http://127.0.0.1:1401/readyz   # 200 OK
 ```
 :::

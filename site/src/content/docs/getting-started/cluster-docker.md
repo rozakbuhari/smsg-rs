@@ -40,7 +40,7 @@ Verify both nodes are up and serving through HAProxy:
 
 ```bash
 curl -fsS http://127.0.0.1:1401/ping
-# Jasmin/PONG
+# smsg-rs/PONG
 
 docker compose -f deploy/docker-compose.cluster.yml ps
 ```

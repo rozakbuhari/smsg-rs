@@ -95,7 +95,7 @@ flowchart LR
 ## Features
 
 ### Drop-In Jasmin Compatibility & Modern APIs
-- **Legacy HTTP API (`:1401`):** `/send`, `/rate`, `/balance`, `/ping` (`Jasmin/PONG`), and `/metrics` emitting Jasmin-compatible Prometheus metric names (`httpapi_*`, `smppsapi_*`, `smppc_*`).
+- **Legacy HTTP API (`:1401`):** `/send`, `/rate`, `/balance`, `/ping` (`smsg-rs/PONG`), and `/metrics` emitting Jasmin-compatible Prometheus metric names (`httpapi_*`, `smppsapi_*`, `smppc_*`).
 - **REST API (`:1402`):** `/ping`, `/secure/{balance,rate,send,sendbatch}` (with configurable `compat.jasmin_rest_quirks`) plus modern HTTP/2 `/v2/messages` and `/v2/messages:batch`.
 - **gRPC v2 API (`:50051`):** `tonic` service defined in [proto/smsg/v2/gateway.proto](proto/smsg/v2/gateway.proto) supporting `Ping`, `GetBalance`, `CheckRate`, `Submit`, `SubmitBatch`, and pipelined bidirectional `StreamSubmit`.
 - **SMPP v3.4 / v5.0 Server (`:2775`, TLS `:2776`) & Client Connectors *(excl. cell `broadcast_sm`)*:** Lenient zero-copy `Bytes`-backed codec tolerating real-world carrier quirks (v3.4 `0x34` default and configurable upstream/server v5.0 `0x50` bind negotiation & `0x0600..0x0613` TLVs, USSD `ussd_service_op` / `its_session_info`, Flash Class 0, WAP Push SI, TLV-only & `message_payload` DLRs, hex↔dec ID base conversion, opt-in per-connector `auto_detect_ton_npi`), TX/RX/TRX multi-bind routing, live TLS certificate hot-reload (`POST /admin/tls/reload`, `SIGHUP`, and file-mtime watching across SMPP/HTTP/Admin/gRPC, with Helm `smppTls` & `cert-manager` support), strict state/timer enforcement, and nightly `cargo-fuzz` CI.
@@ -172,7 +172,7 @@ Verify the gateway is up:
 
 ```bash
 curl -fsS http://127.0.0.1:1401/ping
-# Jasmin/PONG
+# smsg-rs/PONG
 ```
 
 ### Active-Active Cluster (Docker Compose)
@@ -186,7 +186,7 @@ export NATS_TOKEN="$(openssl rand -hex 24)"
 docker compose -f deploy/docker-compose.cluster.yml up -d --build
 
 curl -fsS http://127.0.0.1:1401/ping
-# Jasmin/PONG
+# smsg-rs/PONG
 ```
 
 Import [deploy/grafana/smsg-overview.json](deploy/grafana/smsg-overview.json) into Grafana for pre-built gateway, connector, queue, and cluster HA dashboards.

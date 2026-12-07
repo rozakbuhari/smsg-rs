@@ -1,6 +1,6 @@
 use crate::legacy::{
-    apply_mt_json_map, attach_traceparent, extract_traceparent, format_balance_value,
-    format_rate_value, record_gateway_error, scan_form_into_mt_request,
+    PING_RESPONSE, apply_mt_json_map, attach_traceparent, extract_traceparent,
+    format_balance_value, format_rate_value, record_gateway_error, scan_form_into_mt_request,
     validate_mt_request_completeness,
 };
 use crate::proxy::{TrustedProxies, extract_client_ip_from_extensions};
@@ -139,7 +139,7 @@ async fn handle_ping(headers: HeaderMap) -> Response {
     if let Err(resp) = check_accept_json(&headers) {
         return resp;
     }
-    json_resp(StatusCode::OK, serde_json::json!({ "data": "Jasmin/PONG" }))
+    json_resp(StatusCode::OK, serde_json::json!({ "data": PING_RESPONSE }))
 }
 
 async fn handle_secure_balance(

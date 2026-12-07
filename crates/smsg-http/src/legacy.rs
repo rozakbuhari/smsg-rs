@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 pub const RELEASE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const PING_RESPONSE: &str = "smsg-rs/PONG";
 
 #[derive(Clone)]
 struct LegacyState {
@@ -72,7 +73,7 @@ async fn handle_root() -> &'static str {
 }
 
 async fn handle_ping() -> &'static str {
-    "Jasmin/PONG"
+    PING_RESPONSE
 }
 
 async fn handle_readyz(State(state): State<LegacyState>) -> Response {

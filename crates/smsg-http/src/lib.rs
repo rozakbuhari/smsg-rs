@@ -450,7 +450,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
-        assert_eq!(body_str(r).await, "Jasmin/PONG");
+        assert_eq!(body_str(r).await, "smsg-rs/PONG");
 
         let r = app
             .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
@@ -849,6 +849,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // Accept: application/json -> 200 {"data": "smsg-rs/PONG"}
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ping")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(body["data"], "smsg-rs/PONG");
 
         // Missing Basic auth -> 401
         let r = app

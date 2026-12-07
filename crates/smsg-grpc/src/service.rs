@@ -453,7 +453,7 @@ impl SmsgGateway for SmsgGatewayService {
 
     async fn ping(&self, _request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
         Ok(Response::new(PingResponse {
-            message: "Jasmin/PONG".to_owned(),
+            message: "smsg-rs/PONG".to_owned(),
         }))
     }
 

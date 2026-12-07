@@ -208,7 +208,7 @@ sudo systemctl status smsg --no-pager
 ```bash
 # On the EC2 host
 curl -fsS http://127.0.0.1:1401/ping
-# Expected: Jasmin/PONG
+# Expected: smsg-rs/PONG
 
 # Inspect live stats via smsgctl
 sudo sh -c '. /etc/smsg/smsg.env && SMSG_ADMIN_TOKEN="$SMSG_ADMIN_TOKEN" /usr/local/bin/smsgctl stats'
@@ -520,7 +520,7 @@ Because `smsg-rs` unbinds leased SMSC slots **before** deleting their KV lease k
    ```
    Watch `smsgctl cluster` on `smsg-2` — `smsg-2` immediately takes over `smsg-1`'s bind slots (and returns unspent credit leases cleanly).
 3. Install the new `smsg` + `smsgctl` binary version (`SHA256SUMS.txt`-verified) on `smsg-1` and run `smsg config check -c /etc/smsg/smsg.toml`.
-4. Start `smsg-1` (`sudo systemctl start smsg`), verify `curl -fsS http://127.0.0.1:1401/ping` returns `Jasmin/PONG` and multi-bind slots rebalance evenly (`smsgctl cluster`).
+4. Start `smsg-1` (`sudo systemctl start smsg`), verify `curl -fsS http://127.0.0.1:1401/ping` returns `smsg-rs/PONG` and multi-bind slots rebalance evenly (`smsgctl cluster`).
 5. Re-register `smsg-1` with the NLB target groups, wait for Healthy, then repeat on `smsg-2`.
 
 > For immutable ASG deployments, bake `smsg` + `smsgctl` + `smsg.service` into an AMI with Packer and use an **ASG Instance Refresh** with `MinHealthyPercentage = 50` and a 60 s warmup.
