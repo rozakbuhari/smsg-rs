@@ -96,7 +96,12 @@ pub enum SmppClientError {
 pub struct SmppClientStats {
     pub created_at_unix: u64,
     pub last_activity_unix: AtomicU64,
+    pub last_received_pdu_at_unix: AtomicU64,
+    pub last_sent_pdu_at_unix: AtomicU64,
+    pub last_received_elink_at_unix: AtomicU64,
+    pub last_sent_elink_at_unix: AtomicU64,
     pub state: AtomicU8,
+    pub connected_count: AtomicU64,
     pub bound_count: AtomicU64,
     pub disconnected_count: AtomicU64,
     pub submit_sm_request_count: AtomicU64,
@@ -118,7 +123,12 @@ impl SmppClientStats {
         Self {
             created_at_unix: now,
             last_activity_unix: AtomicU64::new(now),
+            last_received_pdu_at_unix: AtomicU64::new(0),
+            last_sent_pdu_at_unix: AtomicU64::new(0),
+            last_received_elink_at_unix: AtomicU64::new(0),
+            last_sent_elink_at_unix: AtomicU64::new(0),
             state: AtomicU8::new(SmppClientState::Disconnected as u8),
+            connected_count: AtomicU64::new(0),
             bound_count: AtomicU64::new(0),
             disconnected_count: AtomicU64::new(0),
             submit_sm_request_count: AtomicU64::new(0),
@@ -143,8 +153,26 @@ impl SmppClientStats {
         self.state.store(s as u8, Ordering::Release);
     }
 
-    fn touch_activity(&self) {
-        self.last_activity_unix.store(unix_now(), Ordering::Relaxed);
+    fn touch_received(&self) {
+        let now = unix_now();
+        self.last_received_pdu_at_unix.store(now, Ordering::Relaxed);
+        self.last_activity_unix.store(now, Ordering::Relaxed);
+    }
+
+    fn touch_sent(&self) {
+        let now = unix_now();
+        self.last_sent_pdu_at_unix.store(now, Ordering::Relaxed);
+        self.last_activity_unix.store(now, Ordering::Relaxed);
+    }
+
+    fn touch_received_elink(&self) {
+        self.last_received_elink_at_unix
+            .store(unix_now(), Ordering::Relaxed);
+    }
+
+    fn touch_sent_elink(&self) {
+        self.last_sent_elink_at_unix
+            .store(unix_now(), Ordering::Relaxed);
     }
 }
 
@@ -592,6 +620,7 @@ impl SmppClientSession {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         self.set_state(SmppClientState::Open);
+        self.stats.connected_count.fetch_add(1, Ordering::Relaxed);
         let mut codec = SmppCodec::default();
         let mut read_buf = BytesMut::with_capacity(8192);
         let mut write_buf = BytesMut::with_capacity(8192);
@@ -628,6 +657,7 @@ impl SmppClientSession {
         codec.encode(&bind_pdu, &mut write_buf)?;
         stream.write_all(&write_buf).await?;
         stream.flush().await?;
+        self.stats.touch_sent();
         write_buf.clear();
 
         let bind_timeout = Duration::from_secs(self.config.bind_timeout_secs.max(1));
@@ -645,7 +675,7 @@ impl SmppClientSession {
             let Some(pdu) = maybe_pdu else {
                 return Err(SmppClientError::Closed);
             };
-            self.stats.touch_activity();
+            self.stats.touch_received();
 
             match pdu.command_id() {
                 CommandId::Outbind => {
@@ -757,7 +787,7 @@ impl SmppClientSession {
             // 1. Drain any complete PDUs already buffered in `read_buf`.
             while let Some(pdu) = codec.decode(read_buf)? {
                 partial_read_deadline = None;
-                self.stats.touch_activity();
+                self.stats.touch_received();
                 inactivity_sleep
                     .as_mut()
                     .reset(Instant::now() + inactivity_dur);
@@ -775,6 +805,7 @@ impl SmppClientSession {
                     if !write_buf.is_empty() {
                         let _ = stream.write_all(write_buf).await;
                         let _ = stream.flush().await;
+                        self.stats.touch_sent();
                         write_buf.clear();
                     }
                     graceful = unbind_sent;
@@ -829,6 +860,7 @@ impl SmppClientSession {
             if !write_buf.is_empty() {
                 stream.write_all(write_buf).await?;
                 stream.flush().await?;
+                self.stats.touch_sent();
                 write_buf.clear();
             }
 
@@ -868,6 +900,7 @@ impl SmppClientSession {
                         let _ = codec.encode(&Pdu::unbind(seq), write_buf);
                         let _ = stream.write_all(write_buf).await;
                         let _ = stream.flush().await;
+                        self.stats.touch_sent();
                         write_buf.clear();
                     }
                     return Ok(true);
@@ -943,6 +976,7 @@ impl SmppClientSession {
                         let _ = codec.encode(&Pdu::unbind(seq), write_buf);
                         let _ = stream.write_all(write_buf).await;
                         let _ = stream.flush().await;
+                        self.stats.touch_sent();
                         write_buf.clear();
                         return Ok(true);
                     }
@@ -959,6 +993,7 @@ impl SmppClientSession {
                                 .is_ok()
                             {
                                 self.stats.elink_count.fetch_add(1, Ordering::Relaxed);
+                                self.stats.touch_sent_elink();
                                 self.stats.in_flight.store(window.len() as u64, Ordering::Relaxed);
                             } else {
                                 write_buf.truncate(buf_start);
@@ -1247,6 +1282,7 @@ fn handle_inbound_pdu(
     match pdu.command_id() {
         CommandId::EnquireLink => {
             stats.elink_count.fetch_add(1, Ordering::Relaxed);
+            stats.touch_received_elink();
             codec.encode(
                 &Pdu::enquire_link_resp(CommandStatus::EsmeRok, seq),
                 write_buf,
@@ -1476,5 +1512,127 @@ mod tests {
             compute_reconnect_delay_secs(5, 10, true),
             MAX_RECONNECT_BACKOFF_SECS
         );
+    }
+
+    #[tokio::test]
+    async fn client_stats_track_connected_vs_bound_and_distinct_timestamps() {
+        use smsg_core::Cid;
+
+        let make_cfg = || SmppClientConfig::new(Cid::new("smsc1").unwrap(), "127.0.0.1", 2775);
+
+        // 1. Failed bind increments connected_count without incrementing bound_count,
+        //    and leaves enquire_link timestamps at 0.
+        let (mut session, handle, _inbound_rx) = SmppClientSession::new(make_cfg(), 16);
+        let (client_stream, mut server_stream) = tokio::io::duplex(4096);
+
+        let server_task = tokio::spawn(async move {
+            let mut codec = SmppCodec::default();
+            let mut rbuf = BytesMut::new();
+            let mut wbuf = BytesMut::new();
+            let pdu = read_next_pdu(
+                &mut server_stream,
+                &mut codec,
+                &mut rbuf,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(pdu.command_id(), CommandId::BindTransceiver);
+            let resp = Pdu::bind_resp(
+                CommandId::BindTransceiverResp,
+                CommandStatus::EsmeRinvpaswd,
+                pdu.sequence_number(),
+                "smsc",
+            );
+            codec.encode(&resp, &mut wbuf).unwrap();
+            server_stream.write_all(&wbuf).await.unwrap();
+            server_stream.flush().await.unwrap();
+        });
+
+        let outcome = session.run_on_stream(client_stream).await;
+        server_task.await.unwrap();
+        assert!(matches!(
+            outcome,
+            Err(SmppClientError::BindFailed(CommandStatus::EsmeRinvpaswd))
+        ));
+
+        let st = handle.stats();
+        assert_eq!(st.connected_count.load(Ordering::Relaxed), 1);
+        assert_eq!(st.bound_count.load(Ordering::Relaxed), 0);
+        assert!(st.last_sent_pdu_at_unix.load(Ordering::Relaxed) > 0);
+        assert!(st.last_received_pdu_at_unix.load(Ordering::Relaxed) > 0);
+        assert_eq!(st.last_received_elink_at_unix.load(Ordering::Relaxed), 0);
+        assert_eq!(st.last_sent_elink_at_unix.load(Ordering::Relaxed), 0);
+
+        // 2. Successful bind + inbound enquire_link updates bound_count and
+        //    last_received_elink_at_unix independently of last_sent_elink_at_unix.
+        let mut cfg2 = make_cfg();
+        cfg2.enquire_link_interval_secs = 600;
+        let (mut session2, handle2, _inbound_rx2) = SmppClientSession::new(cfg2, 16);
+        let (client_stream2, mut server_stream2) = tokio::io::duplex(4096);
+
+        let server_task2 = tokio::spawn(async move {
+            let mut codec = SmppCodec::default();
+            let mut rbuf = BytesMut::new();
+            let mut wbuf = BytesMut::new();
+            let bind = read_next_pdu(
+                &mut server_stream2,
+                &mut codec,
+                &mut rbuf,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let bind_resp = Pdu::bind_resp(
+                CommandId::BindTransceiverResp,
+                CommandStatus::EsmeRok,
+                bind.sequence_number(),
+                "smsc",
+            );
+            codec.encode(&bind_resp, &mut wbuf).unwrap();
+            // Send an inbound enquire_link from SMSC.
+            codec.encode(&Pdu::enquire_link(77), &mut wbuf).unwrap();
+            server_stream2.write_all(&wbuf).await.unwrap();
+            server_stream2.flush().await.unwrap();
+            wbuf.clear();
+
+            // Expect enquire_link_resp from client, then send unbind.
+            let resp = read_next_pdu(
+                &mut server_stream2,
+                &mut codec,
+                &mut rbuf,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(resp.command_id(), CommandId::EnquireLinkResp);
+            assert_eq!(resp.sequence_number(), 77);
+
+            codec.encode(&Pdu::unbind(78), &mut wbuf).unwrap();
+            server_stream2.write_all(&wbuf).await.unwrap();
+            server_stream2.flush().await.unwrap();
+            let _ = read_next_pdu(
+                &mut server_stream2,
+                &mut codec,
+                &mut rbuf,
+                Duration::from_secs(2),
+            )
+            .await;
+        });
+
+        let outcome2 = session2.run_on_stream(client_stream2).await;
+        server_task2.await.unwrap();
+        assert!(outcome2.is_ok());
+
+        let st2 = handle2.stats();
+        assert_eq!(st2.connected_count.load(Ordering::Relaxed), 1);
+        assert_eq!(st2.bound_count.load(Ordering::Relaxed), 1);
+        assert!(st2.last_sent_pdu_at_unix.load(Ordering::Relaxed) > 0);
+        assert!(st2.last_received_pdu_at_unix.load(Ordering::Relaxed) > 0);
+        assert!(st2.last_received_elink_at_unix.load(Ordering::Relaxed) > 0);
+        assert_eq!(st2.last_sent_elink_at_unix.load(Ordering::Relaxed), 0);
     }
 }

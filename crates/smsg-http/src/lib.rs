@@ -472,6 +472,205 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn metrics_prometheus_format_help_type_rss_and_distinct_smppc_fields() {
+        use bytes::Bytes;
+        use smsg_core::{Cid, RoutableMo};
+        use smsg_router::InterceptorRule;
+        use std::collections::{HashMap, HashSet};
+
+        let (_dir, engine, _h) = setup_engine(true, true).await;
+        let app = legacy_router(engine.clone());
+
+        // Trigger a real MO interceptor error for `smsc1` (invalid/blocked URL with fail_open=false)
+        // so `smppc_interceptor_error_count{cid="smsc1"}` increments via `intercept_mo`.
+        let mut mo = RoutableMo {
+            cid: Cid::new("smsc1").unwrap(),
+            source_addr: compact_str::CompactString::const_new("6281234"),
+            destination_addr: compact_str::CompactString::const_new("6285678"),
+            short_message: Bytes::from_static(b"hello mo"),
+            data_coding: 0,
+            esm_class: 0,
+            priority_flag: 0,
+            validity_period: None,
+            source_addr_ton: 1,
+            source_addr_npi: 1,
+            dest_addr_ton: 1,
+            dest_addr_npi: 1,
+            tags: Default::default(),
+            custom_tlvs: Default::default(),
+            datetime: chrono::Utc::now(),
+        };
+        let bad_rule = InterceptorRule {
+            order: 1,
+            filters: vec![],
+            url: "http://127.0.0.1:1/unreachable".to_string(),
+            timeout_ms: 500,
+            fail_open: false,
+        };
+        assert!(
+            engine
+                .interceptor_client
+                .intercept_mo(&bad_rule, &mut mo)
+                .await
+                .is_err()
+        );
+
+        let r = app
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            r.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; version=0.0.4; charset=utf-8")
+        );
+
+        let text = body_str(r).await;
+        let mut seen_help: HashSet<String> = HashSet::new();
+        let mut seen_type: HashMap<String, String> = HashMap::new();
+        let mut samples: HashMap<String, u64> = HashMap::new();
+        let mut pending_help_for: Option<String> = None;
+
+        for (lineno, raw_line) in text.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("# HELP ") {
+                let mut parts = rest.splitn(2, ' ');
+                let name = parts
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| panic!("line {}: missing metric name in HELP", lineno + 1));
+                let desc = parts
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| panic!("line {}: empty HELP text for {name}", lineno + 1));
+                assert!(desc.len() >= 10, "HELP for {name} is too terse: {desc}");
+                assert!(
+                    pending_help_for.is_none(),
+                    "line {}: consecutive # HELP without # TYPE for {name}",
+                    lineno + 1
+                );
+                assert!(
+                    seen_help.insert(name.to_string()),
+                    "duplicate # HELP metadata for {name}"
+                );
+                pending_help_for = Some(name.to_string());
+            } else if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let mut parts = rest.split_whitespace();
+                let name = parts
+                    .next()
+                    .unwrap_or_else(|| panic!("line {}: missing metric name in TYPE", lineno + 1));
+                let kind = parts
+                    .next()
+                    .unwrap_or_else(|| panic!("line {}: missing type kind for {name}", lineno + 1));
+                assert!(
+                    parts.next().is_none(),
+                    "line {}: trailing tokens in TYPE for {name}",
+                    lineno + 1
+                );
+                assert!(
+                    matches!(kind, "counter" | "gauge"),
+                    "line {}: unexpected TYPE kind '{kind}' for {name}",
+                    lineno + 1
+                );
+                assert_eq!(
+                    pending_help_for.take().as_deref(),
+                    Some(name),
+                    "line {}: # TYPE {name} must immediately follow # HELP {name}",
+                    lineno + 1
+                );
+                assert!(
+                    seen_type
+                        .insert(name.to_string(), kind.to_string())
+                        .is_none(),
+                    "duplicate # TYPE metadata for {name}"
+                );
+            } else {
+                assert!(
+                    pending_help_for.is_none(),
+                    "line {}: sample appeared after # HELP without # TYPE",
+                    lineno + 1
+                );
+                let mut parts = line.split_whitespace();
+                let metric_key = parts.next().expect("sample key");
+                let val_str = parts.next().expect("sample value");
+                assert!(parts.next().is_none(), "unexpected extra token on '{line}'");
+                let val: u64 = val_str.parse().unwrap_or_else(|e| {
+                    panic!("invalid numeric value '{val_str}' on '{line}': {e}")
+                });
+                let base_name = metric_key.split('{').next().unwrap();
+                assert!(
+                    seen_help.contains(base_name) && seen_type.contains_key(base_name),
+                    "sample '{metric_key}' emitted without prior # HELP and # TYPE"
+                );
+                samples.insert(metric_key.to_string(), val);
+            }
+        }
+
+        assert!(pending_help_for.is_none(), "dangling # HELP at EOF");
+        // 10 httpapi_* + 14 smppsapi_* + 16 smppc_* + 9 smsg_* = 49 metric families.
+        assert_eq!(seen_help.len(), 49);
+        assert_eq!(seen_type.len(), 49);
+
+        // Timestamps and current gauges are typed as gauge (not counter).
+        assert_eq!(
+            seen_type
+                .get("smppsapi_connected_count")
+                .map(String::as_str),
+            Some("gauge")
+        );
+        assert_eq!(
+            seen_type
+                .get("smppsapi_bound_connections_count")
+                .map(String::as_str),
+            Some("gauge")
+        );
+        assert_eq!(
+            seen_type
+                .get("smppc_last_received_pdu_at")
+                .map(String::as_str),
+            Some("gauge")
+        );
+        assert_eq!(
+            seen_type
+                .get("smsg_process_resident_memory_bytes")
+                .map(String::as_str),
+            Some("gauge")
+        );
+
+        #[cfg(target_os = "linux")]
+        assert!(
+            samples["smsg_process_resident_memory_bytes"] > 0,
+            "smsg_process_resident_memory_bytes must report positive RSS on Linux"
+        );
+
+        // Verify distinct connector metrics (no longer placeholder/aliased).
+        assert!(samples["smppc_connected_count{cid=\"smsc1\"}"] >= 1);
+        assert!(samples["smppc_bound_count{cid=\"smsc1\"}"] >= 1);
+        assert!(samples["smppc_last_sent_pdu_at{cid=\"smsc1\"}"] > 0);
+        assert!(samples["smppc_last_received_pdu_at{cid=\"smsc1\"}"] > 0);
+        assert_eq!(
+            samples["smppc_last_received_elink_at{cid=\"smsc1\"}"], 0,
+            "smppc_last_received_elink_at must not alias last_activity before an enquire_link is received"
+        );
+        assert_eq!(
+            samples["smppc_last_sent_elink_at{cid=\"smsc1\"}"], 0,
+            "smppc_last_sent_elink_at must not alias last_activity before an enquire_link is sent"
+        );
+        assert_eq!(
+            samples["smppc_interceptor_error_count{cid=\"smsc1\"}"], 1,
+            "smppc_interceptor_error_count must reflect real MO interceptor errors"
+        );
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn legacy_balance_and_rate_and_method_restrictions() {
         let (_dir, engine, _h) = setup_engine(true, false).await;
         let app = legacy_router(engine.clone());

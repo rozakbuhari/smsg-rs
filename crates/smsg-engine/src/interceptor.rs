@@ -7,11 +7,15 @@ use bytes::Bytes;
 use chrono::Utc;
 use compact_str::CompactString;
 use ipnet::IpNet;
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use smsg_core::{
-    CustomTlv, GatewayError, MtQuotas, PduParamLocks, RoutableMo, RoutableMt, smpp_status,
+    Cid, CustomTlv, GatewayError, MtQuotas, PduParamLocks, RoutableMo, RoutableMt, smpp_status,
 };
 use smsg_router::InterceptorRule;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tracing::warn;
 use uuid::Uuid;
@@ -217,6 +221,7 @@ pub struct InterceptorClient {
     allow_private: bool,
     allowed_cidrs: Vec<IpNet>,
     webhook_signing_secret: Option<String>,
+    mo_interceptor_errors: Arc<RwLock<HashMap<Cid, AtomicU64>>>,
 }
 
 impl InterceptorClient {
@@ -235,6 +240,7 @@ impl InterceptorClient {
             allow_private,
             allowed_cidrs,
             webhook_signing_secret,
+            mo_interceptor_errors: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -250,6 +256,7 @@ impl InterceptorClient {
             allow_private,
             allowed_cidrs,
             webhook_signing_secret,
+            mo_interceptor_errors: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -266,7 +273,30 @@ impl InterceptorClient {
             allow_private,
             allowed_cidrs,
             webhook_signing_secret,
+            mo_interceptor_errors: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    /// Returns the cumulative number of MO webhook interceptor failures/rejections observed for
+    /// upstream SMPP connector `cid`.
+    pub fn mo_error_count(&self, cid: &Cid) -> u64 {
+        self.mo_interceptor_errors
+            .read()
+            .get(cid)
+            .map(|c| c.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// Records an MO webhook interceptor error or rejection for upstream SMPP connector `cid`.
+    pub fn record_mo_error(&self, cid: &Cid) {
+        if let Some(counter) = self.mo_interceptor_errors.read().get(cid) {
+            counter.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let mut map = self.mo_interceptor_errors.write();
+        map.entry(cid.clone())
+            .or_insert_with(|| AtomicU64::new(0))
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Returns a reference to the shared SSRF-safe HTTP client.
@@ -553,6 +583,20 @@ impl InterceptorClient {
     /// Executes an MO webhook interceptor rule against `routable`, propagating an optional
     /// W3C `traceparent` header.
     pub async fn intercept_mo_with_traceparent(
+        &self,
+        rule: &InterceptorRule,
+        routable: &mut RoutableMo,
+        traceparent: Option<&str>,
+    ) -> Result<InterceptOutcome, GatewayError> {
+        let cid = routable.cid.clone();
+        let res = self.intercept_mo_inner(rule, routable, traceparent).await;
+        if res.is_err() {
+            self.record_mo_error(&cid);
+        }
+        res
+    }
+
+    async fn intercept_mo_inner(
         &self,
         rule: &InterceptorRule,
         routable: &mut RoutableMo,

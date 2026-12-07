@@ -45,7 +45,6 @@ compact_str = { version = "0.9", features = ["serde"] }
 smallvec = { version = "1.15", features = ["serde"] }
 bitflags = { version = "2.9", features = ["serde"] }
 regex = "1.11"
-aho-corasick = "1.1"
 roaring = "0.10"
 radix_trie = "0.2"
 ipnet = { version = "2.11", features = ["serde"] }
@@ -80,7 +79,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 rustls-pemfile = "2"
 fjall = "3"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "tls-rustls-ring-native-roots", "macros", "migrate", "chrono", "uuid"] }
-async-nats = { version = "0.53", default-features = false, features = ["ring", "jetstream", "kv", "nuid"] }
+async-nats = { version = "0.53", default-features = false, features = ["ring", "jetstream", "kv", "nkeys", "nuid"] }
 tonic = { version = "0.14", default-features = false, features = ["transport", "router", "codegen", "tls-ring"] }
 tonic-prost = "0.14"
 prost = "0.14"
