@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
@@ -107,6 +107,9 @@ pub struct EsmeLoadConfig {
     pub tls_insecure_skip_verify: bool,
     /// Interval between live telemetry ticks when an observer channel is attached.
     pub tick_interval: Duration,
+    /// Post-submit grace window to keep TRX binds open while trailing `deliver_sm` DLRs arrive
+    /// (`Duration::ZERO` disables waiting; exits early as soon as `dlrs_received >= total_ok`).
+    pub dlr_drain_timeout: Duration,
 }
 
 impl Default for EsmeLoadConfig {
@@ -146,6 +149,7 @@ impl Default for EsmeLoadConfig {
             tls_ca_path: None,
             tls_insecure_skip_verify: false,
             tick_interval: Duration::from_secs(1),
+            dlr_drain_timeout: Duration::from_secs(3),
         }
     }
 }
@@ -366,6 +370,7 @@ impl AddressGenerator {
 
 struct SharedRunState {
     active_binds: AtomicUsize,
+    submitting_binds: AtomicUsize,
     binds_connected: AtomicUsize,
     binds_failed: AtomicUsize,
     sent: AtomicU64,
@@ -374,6 +379,8 @@ struct SharedRunState {
     dlrs: AtomicU64,
     in_flight: AtomicU64,
     addr_counter: AtomicU64,
+    submit_done_elapsed_us: AtomicU64,
+    dlr_drain_logged: AtomicBool,
     remaining_quota: Option<AtomicU64>,
     err_status_counts: Mutex<BTreeMap<u32, u64>>,
     interval_latencies_us: Mutex<Vec<u64>>,
@@ -384,12 +391,14 @@ struct SharedRunState {
 
 impl SharedRunState {
     fn new(
+        binds: usize,
         max_messages: Option<u64>,
         track_dlr_latency: bool,
         collect_interval_latencies: bool,
     ) -> Self {
         Self {
             active_binds: AtomicUsize::new(0),
+            submitting_binds: AtomicUsize::new(binds),
             binds_connected: AtomicUsize::new(0),
             binds_failed: AtomicUsize::new(0),
             sent: AtomicU64::new(0),
@@ -398,12 +407,22 @@ impl SharedRunState {
             dlrs: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
             addr_counter: AtomicU64::new(0),
+            submit_done_elapsed_us: AtomicU64::new(0),
+            dlr_drain_logged: AtomicBool::new(false),
             remaining_quota: max_messages.map(AtomicU64::new),
             err_status_counts: Mutex::new(BTreeMap::new()),
             interval_latencies_us: Mutex::new(Vec::new()),
             dlr_tracker: track_dlr_latency.then(|| Arc::new(scc::HashMap::new())),
             dlr_latencies_us: Mutex::new(Vec::new()),
             collect_interval_latencies,
+        }
+    }
+
+    fn finish_submitting_bind(&self, epoch: Instant) {
+        if self.submitting_binds.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let elapsed_us = (epoch.elapsed().as_micros() as u64).max(1);
+            self.submit_done_elapsed_us
+                .store(elapsed_us, Ordering::Release);
         }
     }
 
@@ -454,6 +473,35 @@ impl SharedRunState {
         if buf.len() < MAX_SAMPLES_PER_BIND {
             buf.push(lat_us);
         }
+    }
+}
+
+struct SubmitPhaseGuard<'a> {
+    shared: &'a SharedRunState,
+    epoch: Instant,
+    finished: bool,
+}
+
+impl<'a> SubmitPhaseGuard<'a> {
+    fn new(shared: &'a SharedRunState, epoch: Instant) -> Self {
+        Self {
+            shared,
+            epoch,
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.shared.finish_submitting_bind(self.epoch);
+        }
+    }
+}
+
+impl Drop for SubmitPhaseGuard<'_> {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -530,6 +578,7 @@ pub async fn run_esme_load_with_observer(
 
     let registered_delivery = config.effective_registered_delivery();
     let shared = Arc::new(SharedRunState::new(
+        binds,
         config.max_messages,
         registered_delivery != 0,
         observer.is_some(),
@@ -705,7 +754,12 @@ pub async fn run_esme_load_with_observer(
         return Err(err);
     }
 
-    let elapsed_secs = start.elapsed().as_secs_f64().max(1e-9);
+    let submit_done_us = shared.submit_done_elapsed_us.load(Ordering::Acquire);
+    let elapsed_secs = if submit_done_us > 0 {
+        (submit_done_us as f64) / 1_000_000.0
+    } else {
+        start.elapsed().as_secs_f64().max(1e-9)
+    };
     let throughput_mps = (total_ok as f64) / elapsed_secs;
     let lat = compute_latency_stats_ms(&mut all_latencies_us);
 
@@ -784,6 +838,7 @@ async fn run_single_bind(
         tokio_rustls::rustls::pki_types::ServerName<'static>,
     )>,
 ) -> Result<BindStats, EsmeLoadError> {
+    let mut submit_guard = SubmitPhaseGuard::new(&shared, epoch);
     let tcp = match TcpStream::connect(config.target).await {
         Ok(s) => s,
         Err(err) => {
@@ -813,14 +868,32 @@ async fn run_single_bind(
         };
         let (read_half, write_half) = tokio::io::split(tls_stream);
         run_bind_session(
-            bind_idx, read_half, write_half, config, bind_rate, epoch, deadline, shared, cancel,
+            bind_idx,
+            read_half,
+            write_half,
+            config,
+            bind_rate,
+            epoch,
+            deadline,
+            shared.clone(),
+            &mut submit_guard,
+            cancel,
             observer,
         )
         .await
     } else {
         let (read_half, write_half) = tcp.into_split();
         run_bind_session(
-            bind_idx, read_half, write_half, config, bind_rate, epoch, deadline, shared, cancel,
+            bind_idx,
+            read_half,
+            write_half,
+            config,
+            bind_rate,
+            epoch,
+            deadline,
+            shared.clone(),
+            &mut submit_guard,
+            cancel,
             observer,
         )
         .await
@@ -837,6 +910,7 @@ async fn run_bind_session<R, W>(
     epoch: Instant,
     deadline: Instant,
     shared: Arc<SharedRunState>,
+    submit_guard: &mut SubmitPhaseGuard<'_>,
     cancel: CancellationToken,
     observer: Option<mpsc::Sender<EsmeStreamEvent>>,
 ) -> Result<BindStats, EsmeLoadError>
@@ -1203,6 +1277,46 @@ where
     let drain_deadline = Instant::now() + drain_window;
     while permits.available_permits() < window && Instant::now() < drain_deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Signal that this bind finished submitting & draining submit_sm_resp.
+    submit_guard.finish();
+
+    // Keep TRX binds open briefly so trailing deliver_sm DLRs from the SMSC can arrive
+    // before we send Unbind (eliminates spurious "no bound RX/TRX session" server warnings).
+    if registered_delivery != 0
+        && config.bind_mode == EsmeBindMode::Transceiver
+        && !config.dlr_drain_timeout.is_zero()
+        && !cancel.is_cancelled()
+    {
+        let dlr_deadline = Instant::now() + config.dlr_drain_timeout;
+        loop {
+            if cancel.is_cancelled() || Instant::now() >= dlr_deadline {
+                break;
+            }
+            if shared.submitting_binds.load(Ordering::Acquire) == 0 {
+                let ok_now = shared.ok.load(Ordering::Relaxed);
+                let dlrs_now = shared.dlrs.load(Ordering::Relaxed);
+                if dlrs_now >= ok_now {
+                    break;
+                }
+                if !shared.dlr_drain_logged.swap(true, Ordering::Relaxed) {
+                    let pending = ok_now.saturating_sub(dlrs_now);
+                    emit_log(
+                        &observer,
+                        "info",
+                        format!(
+                            "Submits complete; waiting up to {:.1}s for {pending} trailing DLR(s)...",
+                            config.dlr_drain_timeout.as_secs_f64()
+                        ),
+                    );
+                }
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
     }
 
     // Graceful unbind so reader terminates cleanly.

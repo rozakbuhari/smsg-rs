@@ -225,6 +225,9 @@ struct EsmeSimArgs {
     tls_ca_path: Option<String>,
     #[arg(long = "tls-insecure-skip-verify", default_value_t = false)]
     tls_insecure_skip_verify: bool,
+    /// Post-submit grace window in seconds to keep TRX binds open for trailing DLRs (0 = skip).
+    #[arg(long = "dlr-drain-secs", default_value_t = 3)]
+    dlr_drain_secs: u64,
     /// Print 1-second live progress summaries to stderr during the test.
     #[arg(long, default_value_t = false)]
     live: bool,
@@ -886,6 +889,7 @@ async fn cmd_sim(sim: SimCommands) -> Result<()> {
                     tls_ca_path: args.tls_ca_path,
                     tls_insecure_skip_verify: args.tls_insecure_skip_verify,
                     tick_interval: Duration::from_secs(1),
+                    dlr_drain_timeout: Duration::from_secs(args.dlr_drain_secs),
                 },
                 cancel,
                 obs_tx,
