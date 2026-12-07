@@ -1,0 +1,89 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in smsg-rs
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please redact any real phone numbers, SMS message bodies, passwords, API tokens, or carrier credentials before submitting.
+        If this is a security vulnerability, stop and open a [Private Security Advisory](https://github.com/rozakbuhari/smsg-rs/security/advisories/new) instead.
+
+  - type: input
+    id: version
+    attributes:
+      label: smsg-rs Version
+      description: Output of `smsg --version` (or commit SHA if built from source)
+      placeholder: "e.g. smsg 0.5.3 (or commit abc1234)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deployment_mode
+    attributes:
+      label: Deployment Mode
+      options:
+        - Standalone (fjall WAL + SQLite)
+        - Active-Active Cluster (NATS JetStream + PostgreSQL)
+        - Simulator / Load Generator (smsg sim)
+        - CLI / Migration (smsgctl / smsg migrate)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Area
+      options:
+        - Legacy HTTP API (:1401)
+        - REST / Modern HTTP v2 API (:1402)
+        - gRPC v2 API (:50051)
+        - SMPP Server (:2775 / TLS :2776)
+        - Upstream SMPP Client Connector
+        - Admin API (:8991) / Embedded Web UI (/ui)
+        - Routing, Filters, or Webhook Interceptors
+        - Billing Ledger or Quotas
+        - DLR / MO Dispatch or Reassembly
+        - Storage / Cluster HA / Leasing
+        - Deployment (Docker / Compose / Helm / systemd)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS, Architecture & Infrastructure
+      description: OS/kernel, CPU arch (amd64/arm64), and NATS/PostgreSQL versions if running in cluster mode
+      placeholder: "e.g. Ubuntu 24.04 arm64, NATS 2.11.1 (R3), PostgreSQL 17"
+    validations:
+      required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Clearly describe what happened and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal config snippet, curl/smsgctl/smsg sim commands, or sequence of events that triggers the issue.
+      placeholder: |
+        1. Start smsg with ...
+        2. Send request ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Logs & Config Snippet
+      description: Relevant log lines (`RUST_LOG=info` or `debug`) and sanitized `smsg.toml` excerpt (no secrets or PII).
+      render: text
+    validations:
+      required: false
