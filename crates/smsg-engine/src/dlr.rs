@@ -1,25 +1,151 @@
 use crate::cdr::{CdrEvent, CdrEventKind, CdrPipeline};
 use crate::cluster_ha::ClusterEsmeRouter;
 use crate::config::EngineConfig;
-use crate::throwers::{HttpDlrPayload, throw_http_dlr};
+use crate::throwers::{HttpDlrPayload, throw_http_dlr_with_client, throw_http_dlr_with_tlvs};
+use bytes::Bytes;
 use chrono::Utc;
 use compact_str::CompactString;
-use smsg_core::{Cid, DlrLevel, DlrMsgIdBase};
+use parking_lot::Mutex;
+use smsg_core::{Cid, CustomTlv, DlrLevel, DlrMsgIdBase, TlvValueType};
 use smsg_smpp::{
-    DataSm, DeliverError, DeliverSm, InboundPdu, SmppServerRegistry, Tlv, find_tlv, tlv_tag,
+    DataSm, DeliverError, DeliverSm, InboundPdu, MAX_SHORT_MESSAGE_LEN, SmppServerRegistry, Tlv,
+    find_tlv, tlv_tag,
 };
 use smsg_sms::{
-    ESM_CLASS_DELIVERY_RECEIPT, OutboundReceiptParams, build_outbound_receipt,
-    default_dlr_dlvrd_for_stat, default_dlr_err_for_stat, is_final_dlr_state, normalize_smsc_id,
-    parse_dlr,
+    DlrPduMode, OutboundReceiptParams, build_outbound_receipt, default_dlr_dlvrd_for_stat,
+    default_dlr_err_for_stat, is_final_dlr_state, normalize_parsed_dlr_id, parse_dlr_with_coding,
 };
 use smsg_store::{DlrKey, DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore};
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, Semaphore};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-/// Returns `true` if an inbound `deliver_sm` or `data_sm` carries an SMSC Delivery Receipt.
+/// Maximum concurrent outbound DLR webhook / SMPP delivery tasks per engine.
+pub const DEFAULT_DLR_CONCURRENCY: usize = 512;
+const DLR_TLV_STASH_MAX_ENTRIES: usize = 10_000;
+const DLR_TLV_STASH_TTL: Duration = Duration::from_secs(300);
+const ESM_CLASS_INTERMEDIATE_NOTIFICATION: u8 = 0x20;
+
+/// Lightweight active-task counter allowing graceful shutdown to await in-flight
+/// egress, DLR, and MO tasks with a bounded timeout.
+#[derive(Clone, Default)]
+pub(crate) struct TaskDrainTracker {
+    active: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+pub(crate) struct TaskDrainGuard {
+    active: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for TaskDrainGuard {
+    fn drop(&mut self) {
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+impl TaskDrainTracker {
+    pub(crate) fn track(&self) -> TaskDrainGuard {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        TaskDrainGuard {
+            active: Arc::clone(&self.active),
+            notify: Arc::clone(&self.notify),
+        }
+    }
+
+    pub(crate) fn active_count(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn drain(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let notified = self.notify.notified();
+            if self.active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                warn!(
+                    remaining = self.active.load(Ordering::Acquire),
+                    "timed out waiting for in-flight tasks to drain"
+                );
+                return;
+            }
+        }
+    }
+}
+
+type StashedDlrEntry = (Instant, Vec<CustomTlv>, bool);
+
+/// Bounded in-memory stash preserving inbound DLR custom/vendor TLVs across early-receipt
+/// correlation (when `deliver_sm` arrives before `submit_sm_resp` registers the DLR key).
+#[derive(Clone, Default)]
+pub(crate) struct DlrTlvStash {
+    entries: Arc<Mutex<HashMap<DlrKey, StashedDlrEntry>>>,
+}
+
+impl DlrTlvStash {
+    pub(crate) fn insert(&self, key: DlrKey, tlvs: Vec<CustomTlv>, is_intermediate: bool) {
+        if tlvs.is_empty() && !is_intermediate {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self.entries.lock();
+        if guard.len() >= DLR_TLV_STASH_MAX_ENTRIES {
+            guard.retain(|_, (ts, _, _)| now.duration_since(*ts) < DLR_TLV_STASH_TTL);
+            if guard.len() >= DLR_TLV_STASH_MAX_ENTRIES
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (ts, _, _))| *ts)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(key, (now, tlvs, is_intermediate));
+    }
+
+    pub(crate) fn take(&self, key: &DlrKey) -> (Vec<CustomTlv>, bool) {
+        self.entries
+            .lock()
+            .remove(key)
+            .map(|(_, tlvs, is_inter)| (tlvs, is_inter))
+            .unwrap_or_default()
+    }
+}
+
+/// Shared runtime resources for bounded, tracked outbound DLR dispatch.
+#[derive(Clone)]
+pub(crate) struct DlrDispatchCtx {
+    pub(crate) http_client: reqwest::Client,
+    pub(crate) semaphore: Arc<Semaphore>,
+    pub(crate) tracker: TaskDrainTracker,
+    pub(crate) tlv_stash: DlrTlvStash,
+}
+
+impl DlrDispatchCtx {
+    pub(crate) fn new(http_client: reqwest::Client, tracker: TaskDrainTracker) -> Self {
+        Self {
+            http_client,
+            semaphore: Arc::new(Semaphore::new(DEFAULT_DLR_CONCURRENCY)),
+            tracker,
+            tlv_stash: DlrTlvStash::default(),
+        }
+    }
+}
+
+/// Returns `true` if an inbound `deliver_sm` or `data_sm` carries an SMSC Delivery Receipt
+/// or Intermediate Delivery Notification (`esm_class & 0x3C == 0x20`).
 pub fn is_inbound_dlr(inbound: &InboundPdu) -> bool {
     match inbound {
         InboundPdu::DeliverSm { pdu, .. } => {
@@ -28,11 +154,43 @@ pub fn is_inbound_dlr(inbound: &InboundPdu) -> bool {
                     && find_tlv(&pdu.tlvs, tlv_tag::MESSAGE_STATE).is_some())
         }
         InboundPdu::DataSm { pdu, .. } => {
-            (pdu.esm_class & ESM_CLASS_DELIVERY_RECEIPT) != 0
+            pdu.is_delivery_receipt()
                 || (find_tlv(&pdu.tlvs, tlv_tag::RECEIPTED_MESSAGE_ID).is_some()
                     && find_tlv(&pdu.tlvs, tlv_tag::MESSAGE_STATE).is_some())
         }
     }
+}
+
+/// Returns `true` if `stat` represents a failure terminal delivery state (for SMPP
+/// `registered_delivery & 0x03 == 0x02` failure-only receipts).
+#[inline]
+pub fn is_failure_dlr_state(stat: &str) -> bool {
+    stat.eq_ignore_ascii_case("UNDELIV")
+        || stat.eq_ignore_ascii_case("EXPIRED")
+        || stat.eq_ignore_ascii_case("REJECTD")
+        || stat.eq_ignore_ascii_case("DELETED")
+}
+
+/// Extracts carrier/vendor custom TLVs from an inbound DLR PDU, excluding standard
+/// payload/correlation TLVs that are handled explicitly (`message_payload`,
+/// `receipted_message_id`, `message_state`, `payload_type`).
+pub fn extract_dlr_custom_tlvs(tlvs: &[Tlv]) -> Vec<CustomTlv> {
+    tlvs.iter()
+        .filter(|t| {
+            !matches!(
+                t.tag,
+                tlv_tag::MESSAGE_PAYLOAD
+                    | tlv_tag::RECEIPTED_MESSAGE_ID
+                    | tlv_tag::MESSAGE_STATE
+                    | tlv_tag::PAYLOAD_TYPE
+            )
+        })
+        .map(|t| CustomTlv {
+            tag: t.tag,
+            value_type: TlvValueType::OctetString,
+            value: t.value.clone(),
+        })
+        .collect()
 }
 
 /// Parses an inbound SMSC DLR from either `deliver_sm` or `data_sm`, normalizes the
@@ -49,9 +207,43 @@ pub async fn handle_inbound_dlr<D: DlrStore>(
     cdr: &Arc<CdrPipeline>,
     config: &EngineConfig,
 ) {
-    let parsed = match inbound {
-        InboundPdu::DeliverSm { pdu, .. } => parse_deliver_sm_dlr(pdu),
-        InboundPdu::DataSm { pdu, .. } => parse_data_sm_dlr(pdu),
+    handle_inbound_dlr_with_ctx(
+        cid,
+        dlr_msgid_base,
+        inbound,
+        dlr_store,
+        smpp_registry,
+        cluster_esme_router,
+        cdr,
+        config,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_inbound_dlr_with_ctx<D: DlrStore>(
+    cid: &Cid,
+    dlr_msgid_base: DlrMsgIdBase,
+    inbound: &InboundPdu,
+    dlr_store: &Arc<D>,
+    smpp_registry: &Arc<SmppServerRegistry>,
+    cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
+    cdr: &Arc<CdrPipeline>,
+    config: &EngineConfig,
+    dispatch_ctx: Option<&DlrDispatchCtx>,
+) {
+    let (parsed, extra_tlvs, is_intermediate) = match inbound {
+        InboundPdu::DeliverSm { pdu, .. } => (
+            parse_deliver_sm_dlr(pdu),
+            extract_dlr_custom_tlvs(&pdu.tlvs),
+            pdu.is_intermediate_notification(),
+        ),
+        InboundPdu::DataSm { pdu, .. } => (
+            parse_data_sm_dlr(pdu),
+            extract_dlr_custom_tlvs(&pdu.tlvs),
+            pdu.is_intermediate_notification(),
+        ),
     };
 
     let Some(parsed) = parsed else {
@@ -59,7 +251,7 @@ pub async fn handle_inbound_dlr<D: DlrStore>(
         return;
     };
 
-    let canonical_id = normalize_smsc_id(&parsed.id, dlr_msgid_base);
+    let canonical_id = normalize_parsed_dlr_id(&parsed, dlr_msgid_base);
     let receipt = DlrReceiptRecord {
         id_smsc: parsed.id,
         sub: parsed.sub,
@@ -69,23 +261,38 @@ pub async fn handle_inbound_dlr<D: DlrStore>(
         stat: parsed.stat.clone(),
         err: parsed.err,
         text: parsed.text,
-        is_final: is_final_dlr_state(&parsed.stat),
+        is_final: !is_intermediate && is_final_dlr_state(&parsed.stat),
     };
 
     let key = DlrKey::new(cid.clone(), canonical_id.clone());
-    match dlr_store.on_receipt(key, receipt.clone()).await {
+    match dlr_store.on_receipt(key.clone(), receipt.clone()).await {
         Ok(Some(reg)) => {
             debug!(
                 cid = %cid,
                 smsc_id = %canonical_id,
                 parent_msg_id = %reg.parent_msg_id,
                 stat = %receipt.stat,
+                is_intermediate,
+                extra_tlvs = extra_tlvs.len(),
                 "correlated inbound DLR receipt"
             );
-            emit_dlr_cdr(cdr, cid, &reg, &receipt);
-            dispatch_dlr_receipt(&reg, &receipt, smpp_registry, cluster_esme_router, config).await;
+            emit_dlr_cdr_with_tlvs(cdr, cid, &reg, &receipt, &extra_tlvs);
+            dispatch_dlr_receipt_with_ctx(
+                &reg,
+                &receipt,
+                &extra_tlvs,
+                is_intermediate,
+                smpp_registry,
+                cluster_esme_router,
+                config,
+                dispatch_ctx,
+            )
+            .await;
         }
         Ok(None) => {
+            if let Some(ctx) = dispatch_ctx {
+                ctx.tlv_stash.insert(key, extra_tlvs, is_intermediate);
+            }
             debug!(
                 cid = %cid,
                 smsc_id = %canonical_id,
@@ -103,11 +310,12 @@ fn parse_deliver_sm_dlr(pdu: &DeliverSm) -> Option<smsg_sms::ParsedDlr> {
     let payload_tlv = find_tlv(&pdu.tlvs, tlv_tag::MESSAGE_PAYLOAD).map(|t| t.value.as_ref());
     let receipted_id = find_tlv(&pdu.tlvs, tlv_tag::RECEIPTED_MESSAGE_ID).map(Tlv::as_c_str_lossy);
     let msg_state = find_tlv(&pdu.tlvs, tlv_tag::MESSAGE_STATE).and_then(Tlv::as_u8);
-    parse_dlr(
+    parse_dlr_with_coding(
         &pdu.short_message,
         payload_tlv,
         receipted_id.as_deref(),
         msg_state,
+        pdu.data_coding,
     )
 }
 
@@ -115,7 +323,13 @@ fn parse_data_sm_dlr(pdu: &DataSm) -> Option<smsg_sms::ParsedDlr> {
     let payload_tlv = find_tlv(&pdu.tlvs, tlv_tag::MESSAGE_PAYLOAD).map(|t| t.value.as_ref());
     let receipted_id = find_tlv(&pdu.tlvs, tlv_tag::RECEIPTED_MESSAGE_ID).map(Tlv::as_c_str_lossy);
     let msg_state = find_tlv(&pdu.tlvs, tlv_tag::MESSAGE_STATE).and_then(Tlv::as_u8);
-    parse_dlr(b"", payload_tlv, receipted_id.as_deref(), msg_state)
+    parse_dlr_with_coding(
+        b"",
+        payload_tlv,
+        receipted_id.as_deref(),
+        msg_state,
+        pdu.data_coding,
+    )
 }
 
 /// Dispatches a Level 1 (`submit_sm_resp`) DLR notification for HTTP Level 1/3 origins
@@ -131,6 +345,32 @@ pub async fn dispatch_level1_dlr(
     smpp_registry: &Arc<SmppServerRegistry>,
     cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     config: &EngineConfig,
+) {
+    dispatch_level1_dlr_with_ctx(
+        parent_msg_id,
+        smsc_msg_id,
+        message_status,
+        is_success,
+        origin,
+        smpp_registry,
+        cluster_esme_router,
+        config,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch_level1_dlr_with_ctx(
+    parent_msg_id: Uuid,
+    smsc_msg_id: &str,
+    message_status: &str,
+    is_success: bool,
+    origin: &DlrOrigin,
+    smpp_registry: &Arc<SmppServerRegistry>,
+    cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
+    config: &EngineConfig,
+    dispatch_ctx: Option<&DlrDispatchCtx>,
 ) {
     match origin {
         DlrOrigin::Http {
@@ -156,13 +396,16 @@ pub async fn dispatch_level1_dlr(
                 err: None,
                 text: None,
             };
-            let url_owned = url.clone();
-            let method_copy = *method;
-            let tp_owned = traceparent.clone();
-            let cfg = config.clone();
-            tokio::spawn(async move {
-                throw_http_dlr(&url_owned, method_copy, &payload, tp_owned.as_deref(), &cfg).await;
-            });
+            spawn_http_dlr_task(
+                url.clone(),
+                *method,
+                payload,
+                Vec::new(),
+                traceparent.clone(),
+                config.clone(),
+                dispatch_ctx,
+            )
+            .await;
         }
         DlrOrigin::Smpps { .. } => {
             let synthetic_stat = if is_success && config.smpp_receipt_on_success_submit_sm_resp {
@@ -196,19 +439,40 @@ pub async fn dispatch_level1_dlr(
                     expiry_secs: 0,
                     cdr_meta: None,
                 };
-                dispatch_dlr_receipt(&reg, &synthetic, smpp_registry, cluster_esme_router, config)
-                    .await;
+                dispatch_dlr_receipt_with_ctx(
+                    &reg,
+                    &synthetic,
+                    &[],
+                    false,
+                    smpp_registry,
+                    cluster_esme_router,
+                    config,
+                    dispatch_ctx,
+                )
+                .await;
             }
         }
     }
 }
 
 /// Emits a [`CdrEventKind::DlrUpdated`] event for a correlated carrier delivery receipt.
+#[allow(dead_code)]
 pub(crate) fn emit_dlr_cdr(
     cdr: &CdrPipeline,
     cid: &Cid,
     reg: &DlrRegistration,
     receipt: &DlrReceiptRecord,
+) {
+    emit_dlr_cdr_with_tlvs(cdr, cid, reg, receipt, &[]);
+}
+
+/// Emits a [`CdrEventKind::DlrUpdated`] event preserving inbound DLR custom/vendor TLVs.
+pub(crate) fn emit_dlr_cdr_with_tlvs(
+    cdr: &CdrPipeline,
+    cid: &Cid,
+    reg: &DlrRegistration,
+    receipt: &DlrReceiptRecord,
+    extra_tlvs: &[CustomTlv],
 ) {
     if !cdr.is_enabled() {
         return;
@@ -252,6 +516,7 @@ pub(crate) fn emit_dlr_cdr(
         dlr_err: (!receipt.err.is_empty()).then(|| receipt.err.clone()),
         trials: 0,
         tags: meta.map(|m| m.tags.to_vec()).unwrap_or_default(),
+        custom_tlvs: extra_tlvs.to_vec(),
     });
 }
 
@@ -262,6 +527,30 @@ pub async fn dispatch_dlr_receipt(
     smpp_registry: &Arc<SmppServerRegistry>,
     cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     config: &EngineConfig,
+) {
+    dispatch_dlr_receipt_with_ctx(
+        reg,
+        receipt,
+        &[],
+        false,
+        smpp_registry,
+        cluster_esme_router,
+        config,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch_dlr_receipt_with_ctx(
+    reg: &DlrRegistration,
+    receipt: &DlrReceiptRecord,
+    extra_tlvs: &[CustomTlv],
+    is_intermediate: bool,
+    smpp_registry: &Arc<SmppServerRegistry>,
+    cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
+    config: &EngineConfig,
+    dispatch_ctx: Option<&DlrDispatchCtx>,
 ) {
     match &reg.origin {
         DlrOrigin::Http {
@@ -288,13 +577,16 @@ pub async fn dispatch_dlr_receipt(
                 err: Some(receipt.err.clone()),
                 text: Some(receipt.text.clone()),
             };
-            let url_owned = url.clone();
-            let method_copy = *method;
-            let tp_owned = traceparent.clone();
-            let cfg = config.clone();
-            tokio::spawn(async move {
-                throw_http_dlr(&url_owned, method_copy, &payload, tp_owned.as_deref(), &cfg).await;
-            });
+            spawn_http_dlr_task(
+                url.clone(),
+                *method,
+                payload,
+                extra_tlvs.to_vec(),
+                traceparent.clone(),
+                config.clone(),
+                dispatch_ctx,
+            )
+            .await;
         }
         DlrOrigin::Smpps {
             system_id,
@@ -307,14 +599,22 @@ pub async fn dispatch_dlr_receipt(
             registered_delivery,
             ..
         } => {
-            // Respect SMPP registered_delivery bits 0..1:
-            // 0x00 = no receipt; 0x01 = success & failure; 0x02 = failure only.
+            // Respect SMPP v3.4 §5.2.17 registered_delivery bits:
+            // - bits 0..1: 0x00 = none, 0x01 = success & failure, 0x02 = failure terminal states only
+            // - bit 4 (0x10): intermediate delivery notifications requested
             let rd_mode = registered_delivery & 0x03;
-            if rd_mode == 0 {
-                return;
-            }
-            if rd_mode == 0x02 && receipt.stat.eq_ignore_ascii_case("DELIVRD") {
-                return;
+            let want_intermediate = (registered_delivery & 0x10) != 0;
+            if is_intermediate {
+                if !want_intermediate {
+                    return;
+                }
+            } else {
+                if rd_mode == 0 {
+                    return;
+                }
+                if rd_mode == 0x02 && !is_failure_dlr_state(receipt.stat.as_str()) {
+                    return;
+                }
             }
 
             let msg_id_str = reg.parent_msg_id.to_string();
@@ -363,6 +663,12 @@ pub async fn dispatch_dlr_receipt(
                 mode: config.dlr_pdu_mode,
             });
 
+            let esm_class = if is_intermediate {
+                ESM_CLASS_INTERMEDIATE_NOTIFICATION
+            } else {
+                outbound.esm_class
+            };
+
             let mut tlvs = vec![
                 Tlv::c_octet_string(
                     tlv_tag::RECEIPTED_MESSAGE_ID,
@@ -370,59 +676,192 @@ pub async fn dispatch_dlr_receipt(
                 ),
                 Tlv::u8(tlv_tag::MESSAGE_STATE, outbound.message_state),
             ];
-            if outbound.short_message.is_none() {
-                // In DataSm mode we still deliver over the server's deliver_sm channel with TLVs.
-                tlvs.push(Tlv::u8(tlv_tag::PAYLOAD_TYPE, 0));
+            for custom in extra_tlvs {
+                if !tlvs.iter().any(|t| t.tag == custom.tag)
+                    && let Ok(wire) = Tlv::from_custom(custom)
+                {
+                    tlvs.push(wire);
+                }
             }
-
-            let pdu = DeliverSm {
-                service_type: CompactString::default(),
-                source_addr_ton: outbound.source_addr_ton,
-                source_addr_npi: outbound.source_addr_npi,
-                source_addr: outbound.source_addr,
-                dest_addr_ton: outbound.dest_addr_ton,
-                dest_addr_npi: outbound.dest_addr_npi,
-                destination_addr: outbound.dest_addr,
-                esm_class: outbound.esm_class,
-                protocol_id: 0,
-                priority_flag: 0,
-                schedule_delivery_time: CompactString::default(),
-                validity_period: CompactString::default(),
-                registered_delivery: 0,
-                replace_if_present_flag: 0,
-                data_coding: 0,
-                sm_default_msg_id: 0,
-                short_message: outbound.short_message.unwrap_or_default(),
-                tlvs,
-            };
 
             let reg_clone = smpp_registry.clone();
             let router_clone = cluster_esme_router.cloned();
             let sys_id = system_id.clone();
-            tokio::spawn(async move {
-                match reg_clone
-                    .deliver_to_user(sys_id.as_str(), pdu.clone(), Duration::from_secs(30))
+
+            let permit = match dispatch_ctx {
+                Some(ctx) => match ctx.semaphore.clone().try_acquire_owned() {
+                    Ok(p) => Some(p),
+                    Err(_) => match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        ctx.semaphore.clone().acquire_owned(),
+                    )
                     .await
-                {
-                    Ok(status) => {
-                        debug!(system_id = %sys_id, ?status, "delivered SMPP receipt to ESME");
-                    }
-                    Err(DeliverError::NoBoundReceiver(_)) if router_clone.is_some() => {
-                        let router = router_clone.expect("checked is_some");
-                        match router.publish_deliver_sm(sys_id.as_str(), &pdu).await {
-                            Ok(()) => {
-                                debug!(system_id = %sys_id, "forwarded SMPP receipt via ClusterEsmeRouter");
-                            }
-                            Err(err) => {
-                                warn!(system_id = %sys_id, error = %err, "failed to forward SMPP receipt via ClusterEsmeRouter");
+                    {
+                        Ok(Ok(p)) => Some(p),
+                        _ => {
+                            warn!(system_id = %sys_id, "DLR dispatch concurrency limit saturated; dropping SMPP receipt");
+                            return;
+                        }
+                    },
+                },
+                None => None,
+            };
+            let track_guard = dispatch_ctx.map(|ctx| ctx.tracker.track());
+
+            if config.dlr_pdu_mode == DlrPduMode::DataSm {
+                let data_pdu = DataSm {
+                    service_type: CompactString::default(),
+                    source_addr_ton: outbound.source_addr_ton,
+                    source_addr_npi: outbound.source_addr_npi,
+                    source_addr: outbound.source_addr,
+                    dest_addr_ton: outbound.dest_addr_ton,
+                    dest_addr_npi: outbound.dest_addr_npi,
+                    destination_addr: outbound.dest_addr,
+                    esm_class,
+                    registered_delivery: 0,
+                    data_coding: 0,
+                    tlvs,
+                };
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _guard = track_guard;
+                    match reg_clone
+                        .deliver_data_sm(sys_id.as_str(), data_pdu.clone(), Duration::from_secs(30))
+                        .await
+                    {
+                        Ok(status) => {
+                            debug!(system_id = %sys_id, ?status, "delivered SMPP DataSm receipt to ESME");
+                        }
+                        Err(DeliverError::NoBoundReceiver(_)) if router_clone.is_some() => {
+                            let router = router_clone.expect("checked is_some");
+                            match router.publish_data_sm(sys_id.as_str(), &data_pdu).await {
+                                Ok(()) => {
+                                    debug!(system_id = %sys_id, "forwarded SMPP DataSm receipt via ClusterEsmeRouter");
+                                }
+                                Err(err) => {
+                                    warn!(system_id = %sys_id, error = %err, "failed to forward SMPP DataSm receipt via ClusterEsmeRouter");
+                                }
                             }
                         }
+                        Err(err) => {
+                            warn!(system_id = %sys_id, error = %err, "failed to deliver SMPP DataSm receipt to ESME");
+                        }
                     }
-                    Err(err) => {
-                        warn!(system_id = %sys_id, error = %err, "failed to deliver SMPP receipt to ESME");
+                });
+            } else {
+                let raw_body = outbound.short_message.unwrap_or_default();
+                let short_message = if raw_body.len() > MAX_SHORT_MESSAGE_LEN {
+                    tlvs.retain(|t| t.tag != tlv_tag::MESSAGE_PAYLOAD);
+                    tlvs.push(Tlv::octet_string(tlv_tag::MESSAGE_PAYLOAD, raw_body));
+                    Bytes::new()
+                } else {
+                    raw_body
+                };
+                let pdu = DeliverSm {
+                    service_type: CompactString::default(),
+                    source_addr_ton: outbound.source_addr_ton,
+                    source_addr_npi: outbound.source_addr_npi,
+                    source_addr: outbound.source_addr,
+                    dest_addr_ton: outbound.dest_addr_ton,
+                    dest_addr_npi: outbound.dest_addr_npi,
+                    destination_addr: outbound.dest_addr,
+                    esm_class,
+                    protocol_id: 0,
+                    priority_flag: 0,
+                    schedule_delivery_time: CompactString::default(),
+                    validity_period: CompactString::default(),
+                    registered_delivery: 0,
+                    replace_if_present_flag: 0,
+                    data_coding: 0,
+                    sm_default_msg_id: 0,
+                    short_message,
+                    tlvs,
+                };
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _guard = track_guard;
+                    match reg_clone
+                        .deliver_to_user(sys_id.as_str(), pdu.clone(), Duration::from_secs(30))
+                        .await
+                    {
+                        Ok(status) => {
+                            debug!(system_id = %sys_id, ?status, "delivered SMPP receipt to ESME");
+                        }
+                        Err(DeliverError::NoBoundReceiver(_)) if router_clone.is_some() => {
+                            let router = router_clone.expect("checked is_some");
+                            match router.publish_deliver_sm(sys_id.as_str(), &pdu).await {
+                                Ok(()) => {
+                                    debug!(system_id = %sys_id, "forwarded SMPP receipt via ClusterEsmeRouter");
+                                }
+                                Err(err) => {
+                                    warn!(system_id = %sys_id, error = %err, "failed to forward SMPP receipt via ClusterEsmeRouter");
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            warn!(system_id = %sys_id, error = %err, "failed to deliver SMPP receipt to ESME");
+                        }
                     }
-                }
-            });
+                });
+            }
         }
     }
+}
+
+async fn spawn_http_dlr_task(
+    url_owned: String,
+    method_copy: smsg_core::HttpMethod,
+    payload: HttpDlrPayload,
+    extra_tlvs: Vec<CustomTlv>,
+    tp_owned: Option<String>,
+    cfg: EngineConfig,
+    dispatch_ctx: Option<&DlrDispatchCtx>,
+) {
+    let permit = match dispatch_ctx {
+        Some(ctx) => match ctx.semaphore.clone().try_acquire_owned() {
+            Ok(p) => Some(p),
+            Err(_) => match tokio::time::timeout(
+                Duration::from_secs(5),
+                ctx.semaphore.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(p)) => Some(p),
+                _ => {
+                    warn!(url = %url_owned, "DLR dispatch concurrency limit saturated; dropping HTTP DLR callback");
+                    return;
+                }
+            },
+        },
+        None => None,
+    };
+    let track_guard = dispatch_ctx.map(|ctx| ctx.tracker.track());
+    let shared_client = dispatch_ctx.map(|ctx| ctx.http_client.clone());
+
+    tokio::spawn(async move {
+        let _permit = permit;
+        let _guard = track_guard;
+        if let Some(client) = shared_client {
+            throw_http_dlr_with_client(
+                &client,
+                &url_owned,
+                method_copy,
+                &payload,
+                &extra_tlvs,
+                tp_owned.as_deref(),
+                &cfg,
+            )
+            .await;
+        } else {
+            throw_http_dlr_with_tlvs(
+                &url_owned,
+                method_copy,
+                &payload,
+                &extra_tlvs,
+                tp_owned.as_deref(),
+                &cfg,
+            )
+            .await;
+        }
+    });
 }

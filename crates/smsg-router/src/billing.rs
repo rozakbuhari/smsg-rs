@@ -12,18 +12,46 @@ pub struct SubmitSmBill {
 
 impl SubmitSmBill {
     /// Total balance required to accept this message: `(early_per_part + late_per_part) * parts`.
+    ///
+    /// Equal to [`Self::total_charge`].
     #[inline]
     pub fn total_required_balance(&self) -> Money {
+        self.total_charge()
+    }
+
+    /// Total monetary charge across all parts: `(early_per_part + late_per_part) * parts`.
+    #[inline]
+    pub fn total_charge(&self) -> Money {
         let per_part = self.early_per_part + self.late_per_part;
         per_part
             .checked_mul_parts(self.parts)
             .unwrap_or(Money::from_micros(i64::MAX))
     }
 
-    /// Amount charged upfront upon submission: `early_per_part * parts`.
+    /// Amount charged upfront upon submission across all parts: `early_per_part * parts`.
+    ///
+    /// Equal to [`Self::early_charge`].
     #[inline]
     pub fn upfront_charge(&self) -> Money {
+        self.early_charge()
+    }
+
+    /// Total early (upfront) monetary charge across all parts: `early_per_part * parts`.
+    #[inline]
+    pub fn early_charge(&self) -> Money {
         self.early_per_part
+            .checked_mul_parts(self.parts)
+            .unwrap_or(Money::from_micros(i64::MAX))
+    }
+
+    /// Total deferred (late) monetary charge across all parts: `late_per_part * parts`.
+    ///
+    /// Ledger implementations should escrow this amount alongside [`Self::early_charge`]
+    /// at reservation time (`early_charge + late_charge == total_charge`) so concurrent
+    /// submissions cannot overdraft under split billing (`early_decrement_percent < 100`).
+    #[inline]
+    pub fn late_charge(&self) -> Money {
+        self.late_per_part
             .checked_mul_parts(self.parts)
             .unwrap_or(Money::from_micros(i64::MAX))
     }

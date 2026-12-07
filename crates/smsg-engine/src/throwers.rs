@@ -1,12 +1,17 @@
 use crate::config::EngineConfig;
 use crate::security::{
-    TRACEPARENT_HEADER, WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER, build_ssrf_safe_client,
-    sign_webhook_payload, validate_webhook_url,
+    DEFAULT_WEBHOOK_ACK_MAX_BYTES, MAX_LOG_BODY_EXCERPT_BYTES, TRACEPARENT_HEADER,
+    WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER, read_bounded_body_truncating,
+    sanitize_log_excerpt, sign_webhook_payload, try_build_ssrf_safe_client, validate_webhook_url,
 };
 use chrono::Utc;
 use compact_str::CompactString;
+use ipnet::IpNet;
+use parking_lot::Mutex;
 use smsg_core::{Cid, CustomTlv, DlrLevel, HttpMethod};
 use smsg_sms::decode_text;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -14,6 +19,37 @@ use uuid::Uuid;
 pub const DLR_THROWER_USER_AGENT: &str = "Jasmin gateway/1.0 DLRThrower";
 pub const MO_THROWER_USER_AGENT: &str = "Jasmin gateway/1.0 deliverSmThrower";
 pub const JASMIN_ACK_BODY: &str = "ACK/Jasmin";
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CachedClientKey {
+    allow_private: bool,
+    allowed_cidrs: Vec<IpNet>,
+    timeout_secs: u64,
+}
+
+fn shared_thrower_client(
+    allow_private: bool,
+    allowed_cidrs: &[IpNet],
+    timeout: Duration,
+) -> Result<reqwest::Client, smsg_core::GatewayError> {
+    static CACHE: OnceLock<Mutex<HashMap<CachedClientKey, reqwest::Client>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = CachedClientKey {
+        allow_private,
+        allowed_cidrs: allowed_cidrs.to_vec(),
+        timeout_secs: timeout.as_secs().max(1),
+    };
+    if let Some(existing) = cache.lock().get(&key).cloned() {
+        return Ok(existing);
+    }
+    let client = try_build_ssrf_safe_client(allow_private, allowed_cidrs, timeout)?;
+    let mut guard = cache.lock();
+    if guard.len() >= 64 {
+        guard.clear();
+    }
+    guard.insert(key, client.clone());
+    Ok(client)
+}
 
 /// Payload for an HTTP DLR callback (Levels 1, 2, or 3).
 #[derive(Debug, Clone)]
@@ -48,8 +84,8 @@ pub struct HttpMoPayload {
 
 /// Dispatches an HTTP DLR webhook (GET or POST) enforcing SSRF validation,
 /// `User-Agent: Jasmin gateway/1.0 DLRThrower`, HTTP `< 400` + trimmed body `== "ACK/Jasmin"`,
-/// non-retry on `404`, bounded retries, optional HMAC-SHA256 signing, and optional W3C
-/// `traceparent` propagation.
+/// non-retry on permanent `4xx` (except `408`/`429`), bounded response reads (4 KiB),
+/// bounded retries, optional HMAC-SHA256 signing, and optional W3C `traceparent` propagation.
 pub async fn throw_http_dlr(
     url: &str,
     method: HttpMethod,
@@ -57,13 +93,53 @@ pub async fn throw_http_dlr(
     traceparent: Option<&str>,
     config: &EngineConfig,
 ) -> bool {
+    throw_http_dlr_with_tlvs(url, method, payload, &[], traceparent, config).await
+}
+
+/// Dispatches an HTTP DLR webhook using a cached SSRF-safe client, optionally attaching
+/// preserved inbound carrier/vendor TLVs (`custom_tlvs`).
+pub async fn throw_http_dlr_with_tlvs(
+    url: &str,
+    method: HttpMethod,
+    payload: &HttpDlrPayload,
+    custom_tlvs: &[CustomTlv],
+    traceparent: Option<&str>,
+    config: &EngineConfig,
+) -> bool {
     let timeout = Duration::from_secs(config.dlr_http_timeout_secs.max(1));
-    let client = build_ssrf_safe_client(
+    let client = match shared_thrower_client(
         config.allow_private_webhooks,
         &config.allowed_webhook_cidrs,
         timeout,
-    );
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            warn!(url = %url, error = %err, "failed to acquire SSRF-safe HTTP client for DLR webhook");
+            return false;
+        }
+    };
+    throw_http_dlr_with_client(
+        &client,
+        url,
+        method,
+        payload,
+        custom_tlvs,
+        traceparent,
+        config,
+    )
+    .await
+}
 
+/// Dispatches an HTTP DLR webhook reusing a caller-supplied SSRF-safe [`reqwest::Client`].
+pub async fn throw_http_dlr_with_client(
+    client: &reqwest::Client,
+    url: &str,
+    method: HttpMethod,
+    payload: &HttpDlrPayload,
+    custom_tlvs: &[CustomTlv],
+    traceparent: Option<&str>,
+    config: &EngineConfig,
+) -> bool {
     let level_str = match payload.level {
         DlrLevel::SmscOnly => "1",
         DlrLevel::TerminalOnly => "2",
@@ -95,9 +171,16 @@ pub async fn throw_http_dlr(
     if let Some(ref text) = payload.text {
         params.push(("text", text.to_string()));
     }
+    if !custom_tlvs.is_empty()
+        && let Ok(json) = serde_json::to_string(custom_tlvs)
+    {
+        params.push(("custom_tlvs", json));
+    }
 
+    let timeout = Duration::from_secs(config.dlr_http_timeout_secs.max(1));
     throw_with_retries(
-        &client,
+        client,
+        timeout,
         url,
         method,
         DLR_THROWER_USER_AGENT,
@@ -114,8 +197,9 @@ pub async fn throw_http_dlr(
 
 /// Dispatches an HTTP MO webhook (`deliverSmThrower`, GET or POST) with exact Jasmin
 /// parameter names (`id`, `from`, `to`, `origin-connector`, `content`, `binary`, `priority`,
-/// `coding`, `validity`, `custom_tlvs`), SSRF validation, `ACK/Jasmin` check, `404` non-retry,
-/// bounded retries, optional HMAC-SHA256 signing, and optional W3C `traceparent` propagation.
+/// `coding`, `validity`, `custom_tlvs`), SSRF validation, `ACK/Jasmin` check, permanent `4xx`
+/// non-retry, bounded retries, optional HMAC-SHA256 signing, and optional W3C `traceparent`
+/// propagation.
 pub async fn throw_http_mo(
     url: &str,
     method: HttpMethod,
@@ -124,13 +208,35 @@ pub async fn throw_http_mo(
     config: &EngineConfig,
 ) -> bool {
     let timeout = Duration::from_secs(config.mo_http_timeout_secs.max(1));
-    let client = build_ssrf_safe_client(
+    let client = match shared_thrower_client(
         config.allow_private_webhooks,
         &config.allowed_webhook_cidrs,
         timeout,
-    );
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            warn!(url = %url, error = %err, "failed to acquire SSRF-safe HTTP client for MO webhook");
+            return false;
+        }
+    };
+    throw_http_mo_with_client(&client, url, method, payload, None, traceparent, config).await
+}
 
-    let decoded_content = decode_text(&payload.raw_content, payload.coding);
+/// Dispatches an HTTP MO webhook reusing a caller-supplied SSRF-safe [`reqwest::Client`],
+/// optionally overriding the decoded text `content` (e.g. when NLI shift tables were decoded).
+pub async fn throw_http_mo_with_client(
+    client: &reqwest::Client,
+    url: &str,
+    method: HttpMethod,
+    payload: &HttpMoPayload,
+    decoded_content_override: Option<&str>,
+    traceparent: Option<&str>,
+    config: &EngineConfig,
+) -> bool {
+    let decoded_content = match decoded_content_override {
+        Some(text) => text.to_owned(),
+        None => decode_text(&payload.raw_content, payload.coding),
+    };
     let binary_hex = hex::encode(&payload.raw_content);
 
     let mut params: Vec<(&str, String)> = vec![
@@ -161,8 +267,10 @@ pub async fn throw_http_mo(
         params.push(("custom_tlvs", json));
     }
 
+    let timeout = Duration::from_secs(config.mo_http_timeout_secs.max(1));
     throw_with_retries(
-        &client,
+        client,
+        timeout,
         url,
         method,
         MO_THROWER_USER_AGENT,
@@ -185,9 +293,16 @@ fn serialize_form_params(params: &[(&str, String)]) -> String {
     ser.finish()
 }
 
+#[inline]
+fn is_permanent_4xx(status: reqwest::StatusCode) -> bool {
+    let code = status.as_u16();
+    (400..=499).contains(&code) && code != 408 && code != 429
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn throw_with_retries(
     client: &reqwest::Client,
+    request_timeout: Duration,
     raw_url: &str,
     method: HttpMethod,
     user_agent: &str,
@@ -225,6 +340,7 @@ async fn throw_with_retries(
                 let query_bytes = target_url.query().unwrap_or("").as_bytes().to_vec();
                 let req = client
                     .get(target_url)
+                    .timeout(request_timeout)
                     .header(reqwest::header::USER_AGENT, user_agent);
                 (req, query_bytes)
             }
@@ -232,6 +348,7 @@ async fn throw_with_retries(
                 let body_bytes = serialize_form_params(params).into_bytes();
                 let req = client
                     .post(validated_url)
+                    .timeout(request_timeout)
                     .header(reqwest::header::USER_AGENT, user_agent)
                     .header(
                         reqwest::header::CONTENT_TYPE,
@@ -256,12 +373,41 @@ async fn throw_with_retries(
         match req.send().await {
             Ok(resp) => {
                 let status = resp.status();
-                if status == reqwest::StatusCode::NOT_FOUND {
-                    warn!(url = %raw_url, "webhook returned 404 Not Found; not retrying");
+                let (body_bytes, truncated) =
+                    match read_bounded_body_truncating(resp, DEFAULT_WEBHOOK_ACK_MAX_BYTES).await {
+                        Ok(res) => res,
+                        Err(err) => {
+                            warn!(
+                                url = %raw_url,
+                                attempt,
+                                total_attempts,
+                                %status,
+                                error = %err,
+                                "failed to read webhook response body"
+                            );
+                            if is_permanent_4xx(status) {
+                                return false;
+                            }
+                            if attempt < total_attempts && !retry_delay.is_zero() {
+                                tokio::time::sleep(retry_delay).await;
+                            }
+                            continue;
+                        }
+                    };
+                let excerpt = sanitize_log_excerpt(&body_bytes, MAX_LOG_BODY_EXCERPT_BYTES);
+                if is_permanent_4xx(status) {
+                    warn!(
+                        url = %raw_url,
+                        %status,
+                        body = %excerpt,
+                        "webhook returned permanent 4xx; not retrying"
+                    );
                     return false;
                 }
-                let body = resp.text().await.unwrap_or_default();
-                if status.as_u16() < 400 && body.trim() == JASMIN_ACK_BODY {
+                if !truncated
+                    && status.as_u16() < 400
+                    && String::from_utf8_lossy(&body_bytes).trim() == JASMIN_ACK_BODY
+                {
                     debug!(url = %raw_url, attempt, "webhook acknowledged with ACK/Jasmin");
                     return true;
                 }
@@ -270,7 +416,8 @@ async fn throw_with_retries(
                     attempt,
                     total_attempts,
                     %status,
-                    body = %body.trim(),
+                    truncated,
+                    body = %excerpt,
                     "webhook did not return <400 with ACK/Jasmin"
                 );
             }

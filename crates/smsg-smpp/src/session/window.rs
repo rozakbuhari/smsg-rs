@@ -45,10 +45,17 @@ impl<T> Window<T> {
         }
     }
 
-    /// Allocates the next unsigned 32-bit SMPP sequence number (`1..=u32::MAX`, never `0`).
+    /// Maximum valid SMPP v3.4/v5.0 sequence number (`0x7FFF_FFFF`).
+    pub const MAX_SEQUENCE_NUMBER: u32 = 0x7FFF_FFFF;
+
+    /// Allocates the next SMPP sequence number (`1..=0x7FFF_FFFF`, never `0` or `>= 0x8000_0000`).
     pub fn next_sequence(&mut self) -> u32 {
         let seq = self.next_seq;
-        self.next_seq = if seq == u32::MAX { 1 } else { seq + 1 };
+        self.next_seq = if seq >= Self::MAX_SEQUENCE_NUMBER || seq == 0 {
+            1
+        } else {
+            seq + 1
+        };
         seq
     }
 
@@ -95,8 +102,20 @@ impl<T> Window<T> {
 
     /// Completes an in-flight entry by `sequence_number`, cancelling its timeout in `O(1)`.
     pub fn complete(&mut self, seq: u32) -> Option<T> {
+        self.complete_if(seq, |_| true)
+    }
+
+    /// Completes an in-flight entry by `sequence_number` only if `predicate` returns `true`
+    /// for its payload. If `predicate` returns `false`, the entry remains in the window untouched.
+    pub fn complete_if<F>(&mut self, seq: u32, predicate: F) -> Option<T>
+    where
+        F: FnOnce(&T) -> bool,
+    {
         let slot = self.find_slot(seq)?;
         let slab_key = self.seq_ring[slot] as usize;
+        if !predicate(&self.slab[slab_key].payload) {
+            return None;
+        }
         self.remove_slot(slot);
         let in_flight = self.slab.remove(slab_key);
         self.timeouts.remove(&in_flight.delay_key);
@@ -105,18 +124,19 @@ impl<T> Window<T> {
 
     /// Polls the timeout wheel for the next expired in-flight entry.
     pub fn poll_expired(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u32, T)>> {
-        match self.timeouts.poll_expired(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(expired)) => {
-                let slab_key = expired.into_inner();
-                if let Some(in_flight) = self.slab.try_remove(slab_key) {
-                    if let Some(slot) = self.find_slot_by_key(in_flight.seq, slab_key) {
-                        self.remove_slot(slot);
+        loop {
+            match self.timeouts.poll_expired(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Ready(Some(expired)) => {
+                    let slab_key = expired.into_inner();
+                    if let Some(in_flight) = self.slab.try_remove(slab_key) {
+                        if let Some(slot) = self.find_slot_by_key(in_flight.seq, slab_key) {
+                            self.remove_slot(slot);
+                        }
+                        return Poll::Ready(Some((in_flight.seq, in_flight.payload)));
                     }
-                    Poll::Ready(Some((in_flight.seq, in_flight.payload)))
-                } else {
-                    Poll::Pending
+                    // Entry was already completed; loop to re-poll timeouts and uphold Waker contract.
                 }
             }
         }
@@ -186,5 +206,61 @@ impl<T> Window<T> {
             cur = (cur + 1) & self.mask;
         }
         self.seq_ring[hole] = EMPTY_SLOT;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::poll_fn;
+
+    #[test]
+    fn next_sequence_wraps_at_0x7fff_ffff_and_never_emits_zero_or_high_bit() {
+        let mut win: Window<u8> = Window::new(4);
+        win.next_seq = Window::<u8>::MAX_SEQUENCE_NUMBER - 1;
+        assert_eq!(win.next_sequence(), 0x7FFF_FFFE);
+        assert_eq!(win.next_sequence(), 0x7FFF_FFFF);
+        assert_eq!(win.next_sequence(), 1);
+        assert_eq!(win.next_sequence(), 2);
+    }
+
+    #[tokio::test]
+    async fn complete_if_leaves_unmatched_entry_intact() {
+        let mut win: Window<&'static str> = Window::new(4);
+        win.insert(10, "submit", Duration::from_secs(10)).unwrap();
+        assert_eq!(win.complete_if(10, |v| *v == "enquire"), None);
+        assert_eq!(win.len(), 1);
+        assert_eq!(win.complete_if(10, |v| *v == "submit"), Some("submit"));
+        assert!(win.is_empty());
+    }
+
+    #[tokio::test]
+    async fn poll_expired_loops_past_stale_slab_key_and_wakes_for_next_entry() {
+        tokio::time::pause();
+        let mut win: Window<u32> = Window::new(4);
+        win.insert(1, 100, Duration::from_millis(10)).unwrap();
+        win.insert(2, 200, Duration::from_millis(25)).unwrap();
+
+        // Manually remove entry 1 from slab/ring while leaving its DelayQueue entry stale.
+        let slot1 = win.find_slot(1).unwrap();
+        let key1 = win.seq_ring[slot1] as usize;
+        win.remove_slot(slot1);
+        let _ = win.slab.remove(key1);
+
+        // Advance past entry 1 (stale) but before entry 2 -> poll_expired must loop and register waker.
+        tokio::time::advance(Duration::from_millis(15)).await;
+        let fut = poll_fn(|cx| win.poll_expired(cx));
+        tokio::pin!(fut);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), &mut fut)
+                .await
+                .is_err()
+        );
+
+        // Advance past entry 2 -> poll_expired wakes and returns entry 2 cleanly.
+        tokio::time::advance(Duration::from_millis(15)).await;
+        let expired = fut.await;
+        assert_eq!(expired, Some((2, 200)));
+        assert!(win.is_empty());
     }
 }

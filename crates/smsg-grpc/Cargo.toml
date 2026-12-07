@@ -10,7 +10,9 @@ base64.workspace = true
 bytes.workspace = true
 compact_str.workspace = true
 futures-util.workspace = true
+ipnet.workspace = true
 prost.workspace = true
+rustls.workspace = true
 smallvec.workspace = true
 smsg-core.workspace = true
 smsg-engine.workspace = true
@@ -27,6 +29,7 @@ protox.workspace = true
 tonic-prost-build.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 serde_json.workspace = true
 smsg-router.workspace = true
 smsg-store.workspace = true

@@ -1,0 +1,62 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "smsg-rs.fullname" . }}
+  labels:
+    {{- include "smsg-rs.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "smsg-rs.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.ports.httpLegacy }}
+        - protocol: TCP
+          port: {{ .Values.ports.httpRest }}
+        - protocol: TCP
+          port: {{ .Values.ports.smpp }}
+        {{- if .Values.smppTls.enabled }}
+        - protocol: TCP
+          port: {{ .Values.ports.smppTls }}
+        {{- end }}
+        - protocol: TCP
+          port: {{ .Values.ports.grpc }}
+      {{- with .Values.networkPolicy.ingressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.ports.admin }}
+      from:
+        {{- if .Values.networkPolicy.adminIngressFrom }}
+        {{- toYaml .Values.networkPolicy.adminIngressFrom | nindent 8 }}
+        {{- else }}
+        # Default to same-namespace pods only when adminIngressFrom is unset.
+        - podSelector: {}
+        {{- end }}
+    {{- with .Values.networkPolicy.metricsIngressFrom }}
+    - ports:
+        - protocol: TCP
+          port: {{ $.Values.ports.httpLegacy }}
+      from:
+        {{- toYaml . | nindent 8 }}
+    {{- end }}
+  egress:
+    {{- if .Values.networkPolicy.egress }}
+    {{- toYaml .Values.networkPolicy.egress | nindent 4 }}
+    {{- else }}
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+    {{- end }}
+{{- end }}

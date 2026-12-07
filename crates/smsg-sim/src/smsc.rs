@@ -493,6 +493,7 @@ async fn handle_connection(
     let mut codec = SmppCodec::default();
     let mut rng = FastRng::new();
     let mut registered_receiver = false;
+    let mut bound_cmd: Option<CommandId> = None;
     let mut bind_guard = BindSlotGuard {
         shared: &shared,
         held: false,
@@ -544,6 +545,7 @@ async fn handle_connection(
                             return Ok(());
                         }
                         bind_guard.held = true;
+                        bound_cmd = Some(pdu.header.command_id);
                     }
                     shared.stats.binds.fetch_add(1, Ordering::Relaxed);
                     if matches!(
@@ -600,6 +602,17 @@ async fn handle_connection(
                     // Client acknowledgement; nothing to emit.
                 }
                 CommandId::SubmitSm => {
+                    let can_submit = matches!(
+                        bound_cmd,
+                        Some(CommandId::BindTransmitter | CommandId::BindTransceiver)
+                    );
+                    if !bind_guard.held || !can_submit {
+                        let resp = Pdu::submit_sm_resp(CommandStatus::EsmeRinvbndsts, req_seq, "");
+                        if out_tx.send(resp).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     let PduBody::SubmitSm(submit) = pdu.body else {
                         continue;
                     };
@@ -740,8 +753,13 @@ async fn handle_connection(
                 }
                 _ => {
                     if let Some(resp_cmd) = pdu.header.command_id.response_id() {
+                        let status = if bind_guard.held {
+                            CommandStatus::EsmeRok
+                        } else {
+                            CommandStatus::EsmeRinvbndsts
+                        };
                         let resp = Pdu {
-                            header: PduHeader::new(resp_cmd, CommandStatus::EsmeRok, req_seq),
+                            header: PduHeader::new(resp_cmd, status, req_seq),
                             body: PduBody::Empty,
                         };
                         let _ = out_tx.send(resp).await;

@@ -31,10 +31,8 @@ spec:
       targetPort: smpp-tls
       protocol: TCP
     {{- end }}
-    - name: admin
-      port: {{ .Values.ports.admin }}
-      targetPort: admin
-      protocol: TCP
+    # Admin API/UI (:8991) is intentionally served on a separate ClusterIP-only
+    # Service (templates/service-admin.yaml) so LoadBalancer/NodePort never exposes it.
     - name: grpc
       port: {{ .Values.ports.grpc }}
       targetPort: grpc

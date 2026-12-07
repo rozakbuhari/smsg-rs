@@ -171,9 +171,15 @@ impl DeliverSm {
         }
     }
 
-    /// Returns true if the `esm_class` SMSC Delivery Receipt bit (0x04) is set.
+    /// Returns true if `esm_class` indicates an SMSC Delivery Receipt (`0x04`)
+    /// or an Intermediate Delivery Notification (`esm_class & 0x3C == 0x20`).
     pub fn is_delivery_receipt(&self) -> bool {
-        (self.esm_class & 0x04) != 0
+        (self.esm_class & 0x04) != 0 || self.is_intermediate_notification()
+    }
+
+    /// Returns true if `esm_class` indicates an Intermediate Delivery Notification (`0x20`).
+    pub fn is_intermediate_notification(&self) -> bool {
+        (self.esm_class & 0x3C) == 0x20
     }
 }
 
@@ -203,6 +209,17 @@ impl DataSm {
         find_tlv(&self.tlvs, tlv_tag::MESSAGE_PAYLOAD)
             .map(|t| t.value.as_ref())
             .unwrap_or(&[])
+    }
+
+    /// Returns true if `esm_class` indicates an SMSC Delivery Receipt (`0x04`)
+    /// or an Intermediate Delivery Notification (`esm_class & 0x3C == 0x20`).
+    pub fn is_delivery_receipt(&self) -> bool {
+        (self.esm_class & 0x04) != 0 || self.is_intermediate_notification()
+    }
+
+    /// Returns true if `esm_class` indicates an Intermediate Delivery Notification (`0x20`).
+    pub fn is_intermediate_notification(&self) -> bool {
+        (self.esm_class & 0x3C) == 0x20
     }
 }
 

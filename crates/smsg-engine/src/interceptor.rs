@@ -1,6 +1,7 @@
 use crate::security::{
-    TRACEPARENT_HEADER, WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER, build_ssrf_safe_client,
-    sign_webhook_payload, validate_webhook_url,
+    DEFAULT_INTERCEPTOR_MAX_BYTES, MAX_LOG_BODY_EXCERPT_BYTES, TRACEPARENT_HEADER,
+    WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER, build_ssrf_safe_client, read_bounded_body,
+    sanitize_log_excerpt, sign_webhook_payload, try_build_ssrf_safe_client, validate_webhook_url,
 };
 use bytes::Bytes;
 use chrono::Utc;
@@ -175,6 +176,22 @@ pub struct InterceptorResponse {
     #[serde(default)]
     pub set_data_coding: Option<u8>,
     #[serde(default)]
+    pub set_service_type: Option<CompactString>,
+    #[serde(default)]
+    pub set_source_addr_ton: Option<u8>,
+    #[serde(default)]
+    pub set_source_addr_npi: Option<u8>,
+    #[serde(default)]
+    pub set_dest_addr_ton: Option<u8>,
+    #[serde(default)]
+    pub set_dest_addr_npi: Option<u8>,
+    #[serde(default)]
+    pub set_priority_flag: Option<u8>,
+    #[serde(default)]
+    pub set_validity_period: Option<CompactString>,
+    #[serde(default)]
+    pub set_esm_class: Option<u8>,
+    #[serde(default)]
     pub add_tags: Vec<CompactString>,
     #[serde(default)]
     pub remove_tags: Vec<CompactString>,
@@ -219,6 +236,42 @@ impl InterceptorClient {
             allowed_cidrs,
             webhook_signing_secret,
         }
+    }
+
+    /// Fallible constructor sharing a pre-built SSRF-safe [`reqwest::Client`].
+    pub fn from_client(
+        client: reqwest::Client,
+        allow_private: bool,
+        allowed_cidrs: Vec<IpNet>,
+        webhook_signing_secret: Option<String>,
+    ) -> Self {
+        Self {
+            client,
+            allow_private,
+            allowed_cidrs,
+            webhook_signing_secret,
+        }
+    }
+
+    /// Fallible constructor building an SSRF-safe [`reqwest::Client`] with [`crate::security::SsrfSafeResolver`].
+    pub fn try_new_with_signing(
+        allow_private: bool,
+        allowed_cidrs: Vec<IpNet>,
+        webhook_signing_secret: Option<String>,
+    ) -> Result<Self, GatewayError> {
+        let client =
+            try_build_ssrf_safe_client(allow_private, &allowed_cidrs, Duration::from_secs(30))?;
+        Ok(Self {
+            client,
+            allow_private,
+            allowed_cidrs,
+            webhook_signing_secret,
+        })
+    }
+
+    /// Returns a reference to the shared SSRF-safe HTTP client.
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.client
     }
 
     async fn invoke(
@@ -294,11 +347,23 @@ impl InterceptorClient {
             )));
         }
 
-        let parsed: InterceptorResponse = match resp.json().await {
-            Ok(v) => v,
+        let body_bytes = match read_bounded_body(resp, DEFAULT_INTERCEPTOR_MAX_BYTES).await {
+            Ok(b) => b,
             Err(err) => {
                 if rule.fail_open {
-                    warn!(url = %rule.url, error = %err, "interceptor invalid JSON response (fail_open)");
+                    warn!(url = %rule.url, error = %err, "interceptor response exceeded size limit or failed to read (fail_open)");
+                    return Ok(None);
+                }
+                return Err(GatewayError::InterceptorFailed(err.to_string()));
+            }
+        };
+
+        let parsed: InterceptorResponse = match serde_json::from_slice(&body_bytes) {
+            Ok(v) => v,
+            Err(err) => {
+                let excerpt = sanitize_log_excerpt(&body_bytes, MAX_LOG_BODY_EXCERPT_BYTES);
+                if rule.fail_open {
+                    warn!(url = %rule.url, error = %err, body = %excerpt, "interceptor invalid JSON response (fail_open)");
                     return Ok(None);
                 }
                 return Err(GatewayError::InterceptorFailed(format!(
@@ -355,10 +420,24 @@ impl InterceptorClient {
 
         let mut mutated_body_or_coding = false;
 
-        if let Some(src) = resp.set_source_addr {
+        if let Some(src) = resp.set_source_addr
+            && !routable.locks.contains(PduParamLocks::SOURCE_ADDR)
+        {
+            if src.as_bytes().contains(&0) {
+                return Err(GatewayError::InterceptorFailed(
+                    "interceptor set_source_addr contains NUL byte".into(),
+                ));
+            }
             routable.source_addr = src;
         }
-        if let Some(dst) = resp.set_destination_addr {
+        if let Some(dst) = resp.set_destination_addr
+            && !routable.locks.contains(PduParamLocks::DESTINATION_ADDR)
+        {
+            if dst.as_bytes().contains(&0) {
+                return Err(GatewayError::InterceptorFailed(
+                    "interceptor set_destination_addr contains NUL byte".into(),
+                ));
+            }
             routable.destination_addr = dst;
         }
         if let Some(hex_body) = resp.set_short_message_hex {
@@ -372,6 +451,67 @@ impl InterceptorClient {
         }
         if let Some(dc) = resp.set_data_coding {
             routable.data_coding = dc;
+            mutated_body_or_coding = true;
+        }
+        if let Some(st) = resp.set_service_type
+            && !routable.locks.contains(PduParamLocks::SERVICE_TYPE)
+        {
+            if st.as_bytes().contains(&0) {
+                return Err(GatewayError::InterceptorFailed(
+                    "interceptor set_service_type contains NUL byte".into(),
+                ));
+            }
+            routable.service_type = st;
+            routable.locks.insert(PduParamLocks::SERVICE_TYPE);
+        }
+        if let Some(ton) = resp.set_source_addr_ton
+            && !routable.locks.contains(PduParamLocks::SOURCE_ADDR_TON)
+        {
+            routable.source_addr_ton = ton;
+            routable.locks.insert(PduParamLocks::SOURCE_ADDR_TON);
+        }
+        if let Some(npi) = resp.set_source_addr_npi
+            && !routable.locks.contains(PduParamLocks::SOURCE_ADDR_NPI)
+        {
+            routable.source_addr_npi = npi;
+            routable.locks.insert(PduParamLocks::SOURCE_ADDR_NPI);
+        }
+        if let Some(ton) = resp.set_dest_addr_ton
+            && !routable.locks.contains(PduParamLocks::DEST_ADDR_TON)
+        {
+            routable.dest_addr_ton = ton;
+            routable.locks.insert(PduParamLocks::DEST_ADDR_TON);
+        }
+        if let Some(npi) = resp.set_dest_addr_npi
+            && !routable.locks.contains(PduParamLocks::DEST_ADDR_NPI)
+        {
+            routable.dest_addr_npi = npi;
+            routable.locks.insert(PduParamLocks::DEST_ADDR_NPI);
+        }
+        if let Some(prio) = resp.set_priority_flag
+            && !routable.locks.contains(PduParamLocks::PRIORITY_FLAG)
+        {
+            if prio > 3 {
+                return Err(GatewayError::InterceptorFailed(format!(
+                    "interceptor set_priority_flag {prio} out of range 0..=3"
+                )));
+            }
+            routable.priority_flag = prio;
+            routable.locks.insert(PduParamLocks::PRIORITY_FLAG);
+        }
+        if let Some(vp) = resp.set_validity_period
+            && !routable.locks.contains(PduParamLocks::VALIDITY_PERIOD)
+        {
+            if vp.as_bytes().contains(&0) {
+                return Err(GatewayError::InterceptorFailed(
+                    "interceptor set_validity_period contains NUL byte".into(),
+                ));
+            }
+            routable.validity_period = (!vp.is_empty()).then_some(vp);
+            routable.locks.insert(PduParamLocks::VALIDITY_PERIOD);
+        }
+        if let Some(esm) = resp.set_esm_class {
+            routable.esm_class = esm;
             mutated_body_or_coding = true;
         }
         for tag in resp.add_tags {
@@ -444,6 +584,33 @@ impl InterceptorClient {
         }
         if let Some(dc) = resp.set_data_coding {
             routable.data_coding = dc;
+            mutated_body_or_coding = true;
+        }
+        if let Some(ton) = resp.set_source_addr_ton {
+            routable.source_addr_ton = ton;
+        }
+        if let Some(npi) = resp.set_source_addr_npi {
+            routable.source_addr_npi = npi;
+        }
+        if let Some(ton) = resp.set_dest_addr_ton {
+            routable.dest_addr_ton = ton;
+        }
+        if let Some(npi) = resp.set_dest_addr_npi {
+            routable.dest_addr_npi = npi;
+        }
+        if let Some(prio) = resp.set_priority_flag {
+            if prio > 3 {
+                return Err(GatewayError::InterceptorFailed(format!(
+                    "interceptor set_priority_flag {prio} out of range 0..=3"
+                )));
+            }
+            routable.priority_flag = prio;
+        }
+        if let Some(vp) = resp.set_validity_period {
+            routable.validity_period = (!vp.is_empty()).then_some(vp);
+        }
+        if let Some(esm) = resp.set_esm_class {
+            routable.esm_class = esm;
             mutated_body_or_coding = true;
         }
         for tag in resp.add_tags {

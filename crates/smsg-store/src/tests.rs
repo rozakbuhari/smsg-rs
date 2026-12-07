@@ -147,6 +147,86 @@ async fn rotating_wal_drops_completed_segments_without_tombstones() {
 }
 
 #[tokio::test]
+async fn rotating_wal_concurrent_batch_does_not_reap_uncommitted_segments() {
+    let dir = tempdir().unwrap();
+    let cfg = WalConfig {
+        segment_max_entries: 4,
+        ..WalConfig::default()
+    };
+    let key = PartitionKey::new(Cid::new("smpp_01").unwrap(), 0);
+
+    {
+        let (log, _) = StandaloneMessageLog::open(dir.path(), cfg.clone(), 0).unwrap();
+        let log = std::sync::Arc::new(log);
+
+        // Submit 20 concurrent ingresses so multiple commands share a single group-commit batch
+        // and trigger segment rotation mid-batch while `live_entries` is still deferred.
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..20 {
+            let log = log.clone();
+            set.spawn(async move {
+                log.append_ingress(sample_envelope("smpp_01", 0))
+                    .await
+                    .unwrap()
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            res.unwrap();
+        }
+
+        assert_eq!(log.pending_count(&key), 20);
+        assert!(
+            log.active_segment_count() >= 5,
+            "expected >= 5 segments after 20 concurrent ingresses with segment_max_entries=4, got {}",
+            log.active_segment_count()
+        );
+        log.shutdown().await.unwrap();
+    }
+
+    // Reopen from disk and verify none of the rotated-out segments were prematurely dropped.
+    let (log2, report) = StandaloneMessageLog::open(dir.path(), cfg, 0).unwrap();
+    assert_eq!(
+        report.recovered_pending, 20,
+        "all 20 messages across mid-batch rotated segments must survive recovery"
+    );
+
+    // Concurrently settle all 20 messages and verify all drained segments are reaped before
+    // `settle_egress` returns.
+    let leased = log2.lease(&key, 20, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(leased.len(), 20);
+    let log2 = std::sync::Arc::new(log2);
+    let mut set = tokio::task::JoinSet::new();
+    for item in leased {
+        let log2 = log2.clone();
+        set.spawn(async move {
+            log2.settle_egress(EgressDisposition {
+                record_id: item.record_id,
+                parent_msg_id: item.part.parent_msg_id,
+                part_no: item.part.part_no,
+                outcome: EgressOutcome::Ack {
+                    smsc_msg_id: Some(CompactString::new("ack")),
+                    status: 0,
+                },
+                settle_late_bill: None,
+            })
+            .await
+            .unwrap();
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        res.unwrap();
+    }
+
+    assert_eq!(log2.pending_count(&key), 0);
+    assert_eq!(
+        log2.active_segment_count(),
+        1,
+        "only the active segment should remain after concurrent settles complete"
+    );
+    log2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn wal_crash_recovery_restores_pending_retries_and_uncheckpointed_billing() {
     let dir = tempdir().unwrap();
     let cfg = WalConfig {
@@ -235,6 +315,7 @@ async fn wal_crash_recovery_restores_pending_retries_and_uncheckpointed_billing(
     assert_eq!(leased_retry[0].attempts, 1);
 
     log2.shutdown().await.unwrap();
+    drop(log2);
 }
 
 #[tokio::test]
@@ -1008,4 +1089,954 @@ async fn sqlite_cdr_store_lifecycle_retries_filters_analytics_and_prune() {
         .unwrap();
     assert_eq!(remaining.total, 1);
     assert_eq!(remaining.items[0].msg_id, m3);
+}
+
+#[tokio::test]
+async fn standalone_apply_quota_change_does_not_lose_other_users_uncheckpointed_charges() {
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("ledger.db");
+    let wal_dir = dir.path().join("wal");
+
+    let uid_a = Uid::new("user_a").unwrap();
+    let uid_b = Uid::new("user_b").unwrap();
+
+    {
+        let ledger = Arc::new(StandaloneLedger::open(&db_path).await.unwrap());
+        let (log, _) = StandaloneMessageLog::open(&wal_dir, WalConfig::default(), 0).unwrap();
+        let log = Arc::new(log);
+        let log_ref = log.clone();
+        ledger.attach_wal_seq_provider(Arc::new(move || log_ref.last_wal_seq()));
+
+        ledger
+            .ensure_user(
+                &uid_a,
+                &MtQuotas {
+                    balance: Some(Money::from_micros(10_000_000)),
+                    submit_sm_count: Some(10),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        ledger
+            .ensure_user(
+                &uid_b,
+                &MtQuotas {
+                    balance: Some(Money::from_micros(10_000_000)),
+                    submit_sm_count: Some(10),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // User A submits a message (2.0 early charge) and appends to WAL without checkpointing.
+        let spec_a = ChargeSpec {
+            required_balance: Money::from_micros(2_000_000),
+            early_charge: Money::from_micros(2_000_000),
+            late_charge: Money::ZERO,
+            sms_count: 1,
+            parts: 1,
+        };
+        let res_a = match ledger.try_charge_fast(&uid_a, &spec_a) {
+            FastCharge::Reserved(r) => r,
+            other => panic!("expected Reserved, got {other:?}"),
+        };
+        let parent_a = Uuid::now_v7();
+        log.append_ingress(IngressEnvelope {
+            parent_msg_id: parent_a,
+            parts: smallvec![sample_part("smpp_01", 0, parent_a, 1)],
+            charge: Some(res_a.token),
+            dlr_origin: None,
+        })
+        .await
+        .unwrap();
+        assert!(log.last_wal_seq() >= 1);
+
+        // Admin modifies User B's quota: this MUST also flush User A's dirty balance atomically
+        // instead of advancing `checkpoint_wal_seq` past User A's uncheckpointed WAL charges.
+        let updated_b = ledger
+            .apply_quota_change(
+                &uid_b,
+                QuotaOp::AdjustBalance(Money::from_micros(5_000_000)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated_b.balance, Some(Money::from_micros(15_000_000)));
+
+        log.shutdown().await.unwrap();
+    }
+
+    // Reopen from disk simulating crash immediately after User B's quota mutation.
+    let ledger2 = StandaloneLedger::open(&db_path).await.unwrap();
+    let watermarks = ledger2.user_checkpoint_watermarks();
+    let (log2, report) = StandaloneMessageLog::open_with_watermarks(
+        &wal_dir,
+        WalConfig::default(),
+        ledger2.checkpoint_wal_seq(),
+        &watermarks,
+    )
+    .unwrap();
+
+    // User A's charge was persisted atomically with User B's update and is NOT skipped or replayed twice.
+    assert_eq!(
+        ledger2.get_quotas(&uid_a).unwrap().balance,
+        Some(Money::from_micros(8_000_000))
+    );
+    assert_eq!(ledger2.get_quotas(&uid_a).unwrap().submit_sm_count, Some(9));
+    assert_eq!(
+        ledger2.get_quotas(&uid_b).unwrap().balance,
+        Some(Money::from_micros(15_000_000))
+    );
+    assert!(report.uncheckpointed_early_charges.is_empty());
+
+    log2.shutdown().await.unwrap();
+    drop(log2);
+
+    // Also verify `from_pool` uses MIN(wal_seq) rather than MAX(wal_seq) if rows are ever skewed.
+    let pool = open_sqlite_pool(&db_path).await.unwrap();
+    sqlx::query("UPDATE user_quotas SET wal_seq = 0, lease_seq = 0 WHERE uid = ?1")
+        .bind(uid_a.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE user_quotas SET wal_seq = 99 WHERE uid = ?1")
+        .bind(uid_b.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ledger3 = StandaloneLedger::from_pool(pool).await.unwrap();
+    assert_eq!(
+        ledger3.checkpoint_wal_seq(),
+        0,
+        "global checkpoint_wal_seq must be MIN(wal_seq) so User A's charges <= User B's wal_seq are never skipped"
+    );
+    let (_log3, report3) = StandaloneMessageLog::open_with_watermarks(
+        &wal_dir,
+        WalConfig::default(),
+        ledger3.checkpoint_wal_seq(),
+        &ledger3.user_checkpoint_watermarks(),
+    )
+    .unwrap();
+    assert_eq!(report3.uncheckpointed_early_charges.len(), 1);
+    assert_eq!(report3.uncheckpointed_early_charges[0].1.uid, uid_a);
+    _log3.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn standalone_split_billing_escrow_prevents_concurrent_overdraft_and_supports_refund() {
+    use crate::RefundEvent;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("escrow.db");
+    let uid = Uid::new("split_user").unwrap();
+
+    let ledger = StandaloneLedger::open(&db_path).await.unwrap();
+    ledger
+        .ensure_user(
+            &uid,
+            &MtQuotas {
+                balance: Some(Money::from_micros(1_500_000)), // $1.50
+                early_decrement_percent: Some(50),
+                submit_sm_count: Some(5),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let spec = ChargeSpec {
+        required_balance: Money::from_micros(1_000_000), // $1.00 total
+        early_charge: Money::from_micros(500_000),       // $0.50 early
+        late_charge: Money::from_micros(500_000),        // $0.50 late
+        sms_count: 1,
+        parts: 1,
+    };
+
+    // Submit 1 succeeds: balance drops by early ($0.50 -> $1.00) and escrows late ($0.50).
+    let res1 = match ledger.try_charge_fast(&uid, &spec) {
+        FastCharge::Reserved(r) => r,
+        other => panic!("expected Reserved, got {other:?}"),
+    };
+    assert_eq!(
+        ledger.get_quotas(&uid).unwrap().balance,
+        Some(Money::from_micros(1_000_000))
+    );
+    assert_eq!(
+        ledger.escrowed_balance(&uid),
+        Some(Money::from_micros(500_000))
+    );
+
+    // Concurrent Submit 2 MUST be denied because spendable = $1.00 - $0.50 escrow = $0.50 < $1.00!
+    assert!(matches!(
+        ledger.try_charge_fast(&uid, &spec),
+        FastCharge::Denied(_)
+    ));
+
+    // Aborting Submit 1 refunds early AND releases escrow, allowing Submit 2 to succeed.
+    ledger.abort_charge(res1).await.unwrap();
+    assert_eq!(
+        ledger.get_quotas(&uid).unwrap().balance,
+        Some(Money::from_micros(1_500_000))
+    );
+    assert_eq!(ledger.escrowed_balance(&uid), Some(Money::ZERO));
+    assert_eq!(ledger.get_quotas(&uid).unwrap().submit_sm_count, Some(5));
+
+    let _res2 = match ledger.try_charge_fast(&uid, &spec) {
+        FastCharge::Reserved(r) => r,
+        other => panic!("expected Reserved after abort, got {other:?}"),
+    };
+    assert_eq!(
+        ledger.escrowed_balance(&uid),
+        Some(Money::from_micros(500_000))
+    );
+
+    // Permanent failure refund_charge refunds early + releases escrow + restores sms_count idempotently.
+    let failed_msg = Uuid::now_v7();
+    let refund = RefundEvent {
+        parent_msg_id: failed_msg,
+        part_no: 1,
+        uid: uid.clone(),
+        early_refund: Money::from_micros(500_000),
+        late_escrow_release: Money::from_micros(500_000),
+        sms_count: 1,
+    };
+    assert!(ledger.refund_charge(refund.clone()).await.unwrap());
+    assert!(!ledger.refund_charge(refund).await.unwrap());
+    // Mutually exclusive with settle on the same (parent_msg_id, part_no).
+    assert!(
+        !ledger
+            .settle(BillingEvent {
+                parent_msg_id: failed_msg,
+                part_no: 1,
+                uid: uid.clone(),
+                amount: Money::from_micros(500_000),
+            })
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        ledger.get_quotas(&uid).unwrap().balance,
+        Some(Money::from_micros(1_500_000))
+    );
+    assert_eq!(ledger.escrowed_balance(&uid), Some(Money::ZERO));
+    assert_eq!(ledger.get_quotas(&uid).unwrap().submit_sm_count, Some(5));
+
+    // Multipart escrow: 3 parts @ $0.50 each (early $0.10/part = $0.30, late $0.40/part = $1.20).
+    let multi_spec = ChargeSpec {
+        required_balance: Money::from_micros(1_500_000),
+        early_charge: Money::from_micros(300_000),
+        late_charge: Money::from_micros(400_000),
+        sms_count: 3,
+        parts: 3,
+    };
+    let _res_multi = match ledger.try_charge_fast(&uid, &multi_spec) {
+        FastCharge::Reserved(r) => r,
+        other => panic!("expected Reserved for 3-part SMS, got {other:?}"),
+    };
+    assert_eq!(
+        ledger.escrowed_balance(&uid),
+        Some(Money::from_micros(1_200_000))
+    );
+    let multi_parent = Uuid::now_v7();
+    for part_no in 1..=3u8 {
+        assert!(
+            ledger
+                .settle(BillingEvent {
+                    parent_msg_id: multi_parent,
+                    part_no,
+                    uid: uid.clone(),
+                    amount: Money::from_micros(400_000),
+                })
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(ledger.get_quotas(&uid).unwrap().balance, Some(Money::ZERO));
+    assert_eq!(ledger.escrowed_balance(&uid), Some(Money::ZERO));
+    assert_eq!(ledger.get_quotas(&uid).unwrap().submit_sm_count, Some(2));
+}
+
+#[tokio::test]
+async fn standalone_checkpoint_wal_race_and_crash_safe_settled_dedup() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("race.db");
+    let wal_dir = dir.path().join("wal");
+    let uid = Uid::new("race_user").unwrap();
+    let settled_msg = Uuid::now_v7();
+
+    let raced_token;
+    let uncheckpointed_token;
+
+    {
+        let ledger = StandaloneLedger::open(&db_path).await.unwrap();
+        let (log, _) = StandaloneMessageLog::open(&wal_dir, WalConfig::default(), 0).unwrap();
+
+        ledger
+            .ensure_user(
+                &uid,
+                &MtQuotas {
+                    balance: Some(Money::from_micros(10_000_000)),
+                    submit_sm_count: Some(10),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Simulate checkpoint-vs-WAL race:
+        // 1. Ingress deducts in memory (lease_seq = 1) BEFORE WAL append (last_wal_seq = 0).
+        let spec = ChargeSpec {
+            required_balance: Money::from_micros(2_000_000),
+            early_charge: Money::from_micros(2_000_000),
+            late_charge: Money::ZERO,
+            sms_count: 1,
+            parts: 1,
+        };
+        let res1 = match ledger.try_charge_fast(&uid, &spec) {
+            FastCharge::Reserved(r) => r,
+            other => panic!("expected Reserved, got {other:?}"),
+        };
+        raced_token = res1.token.clone();
+
+        // 2. Late settlement occurs in memory BEFORE WAL Ack persists.
+        assert!(
+            ledger
+                .settle(BillingEvent {
+                    parent_msg_id: settled_msg,
+                    part_no: 1,
+                    uid: uid.clone(),
+                    amount: Money::from_micros(800_000),
+                })
+                .await
+                .unwrap()
+        );
+
+        // 3. Checkpoint runs while WAL seq is still 0 (capturing res1 AND settled_msg in SQLite!).
+        ledger.checkpoint_to_sqlite(0).await.unwrap();
+
+        // 4. Now WAL writes res1 as seq = 1 (> checkpoint_wal_seq = 0).
+        let p1 = Uuid::now_v7();
+        log.append_ingress(IngressEnvelope {
+            parent_msg_id: p1,
+            parts: smallvec![sample_part("smpp_01", 0, p1, 1)],
+            charge: Some(res1.token),
+            dlr_origin: None,
+        })
+        .await
+        .unwrap();
+
+        // 5. A second charge (lease_seq = 2) happens AFTER checkpoint and writes WAL seq = 2.
+        let res2 = match ledger.try_charge_fast(&uid, &spec) {
+            FastCharge::Reserved(r) => r,
+            other => panic!("expected Reserved, got {other:?}"),
+        };
+        uncheckpointed_token = res2.token.clone();
+        let p2 = Uuid::now_v7();
+        log.append_ingress(IngressEnvelope {
+            parent_msg_id: p2,
+            parts: smallvec![sample_part("smpp_01", 0, p2, 1)],
+            charge: Some(res2.token),
+            dlr_origin: None,
+        })
+        .await
+        .unwrap();
+
+        log.shutdown().await.unwrap();
+    }
+
+    // Reopen after crash:
+    let ledger2 = StandaloneLedger::open(&db_path).await.unwrap();
+    // Pre-replay SQLite balance reflects res1 (-2.0) and settled_msg (-0.8) = 7.2.
+    assert_eq!(
+        ledger2.get_quotas(&uid).unwrap().balance,
+        Some(Money::from_micros(7_200_000))
+    );
+
+    // 1. WAL recovery with per-user watermarks MUST skip res1 (seq=1, lease_seq=1) and ONLY
+    //    return res2 (seq=2, lease_seq=2)!
+    let (log2, report) = StandaloneMessageLog::open_with_watermarks(
+        &wal_dir,
+        WalConfig::default(),
+        ledger2.checkpoint_wal_seq(),
+        &ledger2.user_checkpoint_watermarks(),
+    )
+    .unwrap();
+    assert_eq!(report.uncheckpointed_early_charges.len(), 1);
+    assert_eq!(
+        report.uncheckpointed_early_charges[0].1.lease_seq,
+        uncheckpointed_token.lease_seq
+    );
+
+    // 2. Even if both charges are passed to `replay_early_charges`, res1 is skipped and ONLY res2 applies!
+    let replayed = ledger2
+        .replay_early_charges(&[(1, raced_token), (2, uncheckpointed_token)])
+        .await
+        .unwrap();
+    assert_eq!(replayed, 1);
+    assert_eq!(
+        ledger2.get_quotas(&uid).unwrap().balance,
+        Some(Money::from_micros(5_200_000))
+    );
+    assert_eq!(ledger2.get_quotas(&uid).unwrap().submit_sm_count, Some(8));
+
+    // 3. Crash-safe `settled_dedup`: re-delivering settled_msg after restart MUST NOT double-charge!
+    assert!(
+        !ledger2
+            .settle(BillingEvent {
+                parent_msg_id: settled_msg,
+                part_no: 1,
+                uid: uid.clone(),
+                amount: Money::from_micros(800_000),
+            })
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        ledger2.get_quotas(&uid).unwrap().balance,
+        Some(Money::from_micros(5_200_000))
+    );
+
+    log2.shutdown().await.unwrap();
+    drop(log2);
+}
+
+#[tokio::test]
+async fn standalone_dlr_smsc_id_reuse_per_reg_expiry_and_eviction_no_resurrection() {
+    let dir = tempdir().unwrap();
+    let store = StandaloneDlrStore::open(dir.path(), DlrConfig::default()).unwrap();
+    let cid = Cid::new("smpp_01").unwrap();
+
+    // 1. Carrier SMSC message ID reuse within 72h: `on_submit_resp` overwrites `Dispatched`.
+    let reuse_key = DlrKey::new(cid.clone(), "REUSED-42");
+    let msg1 = Uuid::now_v7();
+    let reg1 = DlrRegistration {
+        parent_msg_id: msg1,
+        origin: sample_dlr_origin("smpp_01"),
+        expiry_secs: 3600,
+        cdr_meta: None,
+    };
+    assert!(
+        store
+            .on_submit_resp(reuse_key.clone(), reg1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let r1 = store
+        .on_receipt(
+            reuse_key.clone(),
+            sample_receipt("REUSED-42", "DELIVRD", true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.map(|r| r.parent_msg_id), Some(msg1));
+
+    // Duplicate receipt for msg1 is still suppressed.
+    assert!(
+        store
+            .on_receipt(
+                reuse_key.clone(),
+                sample_receipt("REUSED-42", "DELIVRD", true)
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Carrier reuses "REUSED-42" for a brand-new message `msg2`.
+    let msg2 = Uuid::now_v7();
+    let reg2 = DlrRegistration {
+        parent_msg_id: msg2,
+        origin: sample_dlr_origin("smpp_01"),
+        expiry_secs: 3600,
+        cdr_meta: None,
+    };
+    assert!(
+        store
+            .on_submit_resp(reuse_key.clone(), reg2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let r2 = store
+        .on_receipt(
+            reuse_key.clone(),
+            sample_receipt("REUSED-42", "DELIVRD", true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r2.map(|r| r.parent_msg_id),
+        Some(msg2),
+        "reused SMSC message ID must correlate with the new registration"
+    );
+
+    // 2. Per-registration `expiry_secs` enforcement (and 72h default fallback when 0).
+    let base_ts: i64 = 1_750_000_000;
+    let short_key = DlrKey::new(cid.clone(), "SHORT-TTL");
+    let short_msg = Uuid::now_v7();
+    let short_reg = DlrRegistration {
+        parent_msg_id: short_msg,
+        origin: sample_dlr_origin("smpp_01"),
+        expiry_secs: 60,
+        cdr_meta: None,
+    };
+    store
+        .on_submit_resp_at_time(short_key.clone(), short_reg, base_ts)
+        .unwrap();
+    // Before 60s expiry: intermediate receipt correlates.
+    assert_eq!(
+        store
+            .on_receipt_at_time(
+                short_key.clone(),
+                sample_receipt("SHORT-TTL", "ACCEPTD", false),
+                base_ts + 30,
+            )
+            .unwrap()
+            .map(|r| r.parent_msg_id),
+        Some(short_msg)
+    );
+    // After 60s expiry (even within same hour bucket): receipt is rejected as expired.
+    assert!(
+        store
+            .on_receipt_at_time(
+                short_key.clone(),
+                sample_receipt("SHORT-TTL", "DELIVRD", true),
+                base_ts + 61,
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    // `expiry_secs == 0` falls back to 72h default.
+    let def_key = DlrKey::new(cid.clone(), "DEFAULT-TTL");
+    let def_msg = Uuid::now_v7();
+    let def_reg = DlrRegistration {
+        parent_msg_id: def_msg,
+        origin: sample_dlr_origin("smpp_01"),
+        expiry_secs: 0,
+        cdr_meta: None,
+    };
+    store
+        .on_submit_resp_at_time(def_key.clone(), def_reg, base_ts)
+        .unwrap();
+    assert_eq!(
+        store
+            .on_receipt_at_time(
+                def_key,
+                sample_receipt("DEFAULT-TTL", "DELIVRD", true),
+                base_ts + 3600,
+            )
+            .unwrap()
+            .map(|r| r.parent_msg_id),
+        Some(def_msg)
+    );
+
+    // 3. `evict_hours_before` invalidates `moka` cache entries and prevents resurrecting dropped buckets.
+    let old_key = DlrKey::new(cid, "OLD-EVICT-100");
+    let old_reg = DlrRegistration {
+        parent_msg_id: Uuid::now_v7(),
+        origin: sample_dlr_origin("smpp_01"),
+        expiry_secs: 3600,
+        cdr_meta: None,
+    };
+    store
+        .on_submit_resp_at_hour(old_key.clone(), old_reg, 100)
+        .unwrap();
+    let evicted = store.evict_hours_before(200).unwrap();
+    assert_eq!(evicted, 1);
+    let count_after_evict = store.active_hour_keyspace_count();
+    // Stale moka entry must NOT match, and writing a receipt must NOT recreate `dlr_100`.
+    assert!(
+        store
+            .on_receipt(old_key, sample_receipt("OLD-EVICT-100", "DELIVRD", true))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store.active_hour_keyspace_count(),
+        count_after_evict,
+        "dropped hourly keyspace must not be resurrected"
+    );
+}
+
+#[tokio::test]
+async fn standalone_replay_dlq_zeros_early_charge_and_refreshes_timestamps() {
+    use crate::ChargeToken;
+
+    let dir = tempdir().unwrap();
+    let cid = Cid::new("smpp_01").unwrap();
+    let key = PartitionKey::new(cid.clone(), 0);
+    let parent = Uuid::now_v7();
+
+    let mut part = sample_part("smpp_01", 0, parent, 1);
+    let two_hours_ago = Utc::now() - ChronoDuration::hours(2);
+    part.created_at = two_hours_ago;
+    part.expires_at = Some(two_hours_ago + ChronoDuration::hours(1)); // Already expired 1 hour ago!
+
+    let cp_after_dlq;
+    {
+        let (log, _) = StandaloneMessageLog::open(dir.path(), WalConfig::default(), 0).unwrap();
+        log.append_ingress(IngressEnvelope {
+            parent_msg_id: parent,
+            parts: smallvec![part],
+            charge: Some(ChargeToken {
+                uid: Uid::new("u1").unwrap(),
+                lease_id: Uuid::now_v7(),
+                lease_seq: 1,
+                early: Money::from_micros(500_000),
+                late: Money::from_micros(500_000),
+                parts: 1,
+            }),
+            dlr_origin: Some(sample_dlr_origin("smpp_01")),
+        })
+        .await
+        .unwrap();
+
+        let leased = log.lease(&key, 1, Duration::from_secs(30)).await.unwrap();
+        log.settle_egress(EgressDisposition {
+            record_id: leased[0].record_id,
+            parent_msg_id: parent,
+            part_no: 1,
+            outcome: EgressOutcome::DeadLetter {
+                reason: CompactString::new("validity_expired"),
+            },
+            settle_late_bill: None,
+        })
+        .await
+        .unwrap();
+
+        cp_after_dlq = log.last_wal_seq();
+        let dlq_entries = log.list_dlq(None, 10).await.unwrap();
+        assert_eq!(dlq_entries.len(), 1);
+
+        assert!(log.replay_dlq(&dlq_entries[0].id).await.unwrap());
+        log.shutdown().await.unwrap();
+    }
+
+    // Reopen from disk as if crashed right after `replay_dlq` before next checkpoint.
+    let (log2, report) =
+        StandaloneMessageLog::open(dir.path(), WalConfig::default(), cp_after_dlq).unwrap();
+    assert!(
+        report.uncheckpointed_early_charges.is_empty(),
+        "replayed DLQ message must NOT emit uncheckpointed early charges on crash recovery"
+    );
+
+    let replayed = log2.lease(&key, 1, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(replayed.len(), 1);
+    let now = Utc::now();
+    assert!(
+        (now - replayed[0].part.created_at).num_seconds().abs() < 10,
+        "created_at must be refreshed on replay_dlq"
+    );
+    let exp = replayed[0]
+        .part
+        .expires_at
+        .expect("expires_at should be preserved and shifted forward");
+    assert!(
+        exp > now + ChronoDuration::minutes(55),
+        "expires_at should be shifted forward by original 1h TTL, got {exp}"
+    );
+    let c = replayed[0]
+        .charge
+        .as_ref()
+        .expect("charge metadata retained");
+    assert_eq!(c.early, Money::ZERO);
+    assert_eq!(c.parts, 0);
+    assert_eq!(c.late, Money::from_micros(500_000));
+
+    log2.shutdown().await.unwrap();
+    drop(log2);
+}
+
+#[tokio::test]
+async fn standalone_delay_queue_cancels_on_settle_and_enforces_max_queue_depth() {
+    use crate::StoreError;
+
+    let dir = tempdir().unwrap();
+    let cfg = WalConfig {
+        max_queue_depth: 5,
+        ..WalConfig::default()
+    };
+    let (log, _) = StandaloneMessageLog::open(dir.path(), cfg, 0).unwrap();
+    let key = PartitionKey::new(Cid::new("smpp_01").unwrap(), 0);
+
+    // 1. Enqueue up to max_queue_depth = 5 succeeds; 6th returns StoreError::QueueFull.
+    for _ in 0..5 {
+        log.append_ingress(sample_envelope("smpp_01", 0))
+            .await
+            .unwrap();
+    }
+    let err = log
+        .append_ingress(sample_envelope("smpp_01", 0))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::QueueFull { current: 5, max: 5 }),
+        "expected QueueFull, got {err:?}"
+    );
+
+    // 2. Lease all 5 with long 60s TTL -> DelayQueue holds 5 active timers.
+    let leased = log.lease(&key, 5, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(leased.len(), 5);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(log.active_delay_timer_count(), 5);
+
+    // Extend lease on item 0: old timer is replaced, total remains 5 (no leak!).
+    assert!(
+        log.extend_lease(leased[0].record_id, Duration::from_secs(120))
+            .await
+            .unwrap()
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(log.active_delay_timer_count(), 5);
+
+    // 3. Settle all 5 -> DelayQueue timers are actively cancelled down to 0!
+    for item in leased {
+        log.settle_egress(EgressDisposition {
+            record_id: item.record_id,
+            parent_msg_id: item.part.parent_msg_id,
+            part_no: item.part.part_no,
+            outcome: EgressOutcome::Ack {
+                smsc_msg_id: Some(CompactString::new("ok")),
+                status: 0,
+            },
+            settle_late_bill: None,
+        })
+        .await
+        .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        log.active_delay_timer_count(),
+        0,
+        "settling all in-flight parts must cancel all DelayQueue timers"
+    );
+
+    // Queue space freed -> new ingress succeeds again.
+    log.append_ingress(sample_envelope("smpp_01", 0))
+        .await
+        .unwrap();
+
+    log.shutdown().await.unwrap();
+}
+
+#[test]
+fn cluster_local_lease_expiry_fencing_escrow_and_live_quotas() {
+    use crate::cluster::ledger::{LocalUserLease, local_lease_deadline};
+    use std::time::Instant;
+
+    let uid = Uid::new("cluster_u1").unwrap();
+    let lease = LocalUserLease::new(MtQuotas {
+        balance: Some(Money::from_micros(10_000_000)), // $10.00 total
+        early_decrement_percent: Some(50),
+        submit_sm_count: Some(10),
+        ..Default::default()
+    });
+
+    // Install a $1.50 local lease expiring in 30s.
+    let now = Instant::now();
+    let exp = now + Duration::from_secs(30);
+    {
+        let mut st = lease.state.lock();
+        st.lease_id = Some(Uuid::now_v7());
+        st.expires_at = Some(exp);
+        st.remaining_balance = 1_500_000;
+        st.remaining_sms = 5;
+    }
+
+    let spec = ChargeSpec {
+        required_balance: Money::from_micros(1_000_000),
+        early_charge: Money::from_micros(500_000),
+        late_charge: Money::from_micros(500_000),
+        sms_count: 1,
+        parts: 1,
+    };
+
+    // 1. Expired lease MUST return FastCharge::NeedsAsync (fencing local spend before PG reap).
+    assert!(matches!(
+        lease.try_reserve_local_at(&uid, &spec, exp + Duration::from_millis(1)),
+        FastCharge::NeedsAsync
+    ));
+
+    // 2. Non-expired lease reserves $1.00 ($0.50 early + $0.50 escrow), leaving $0.50 remaining.
+    assert!(matches!(
+        lease.try_reserve_local_at(&uid, &spec, now),
+        FastCharge::Reserved(_)
+    ));
+    {
+        let st = lease.state.lock();
+        assert_eq!(st.remaining_balance, 500_000);
+        assert_eq!(st.spent_balance_unflushed, 500_000);
+        assert_eq!(st.escrow_balance_unflushed, 500_000);
+        assert_eq!(st.remaining_sms, 4);
+        assert_eq!(st.spent_sms_unflushed, 1);
+    }
+
+    // 3. Second concurrent reserve ($1.00 required, only $0.50 remaining) forces slow path (no overdraft!).
+    assert!(matches!(
+        lease.try_reserve_local_at(&uid, &spec, now),
+        FastCharge::NeedsAsync
+    ));
+
+    // 4. `effective_quotas()` reflects real-time balance & sms minus local unflushed spend!
+    let live = lease.effective_quotas();
+    assert_eq!(live.balance, Some(Money::from_micros(9_500_000)));
+    assert_eq!(live.submit_sm_count, Some(9));
+
+    // 5. Fenced lease immediately forces slow path.
+    lease.state.lock().fenced = true;
+    let small_spec = ChargeSpec {
+        required_balance: Money::from_micros(100_000),
+        early_charge: Money::from_micros(100_000),
+        late_charge: Money::ZERO,
+        sms_count: 1,
+        parts: 1,
+    };
+    assert!(matches!(
+        lease.try_reserve_local_at(&uid, &small_spec, now),
+        FastCharge::NeedsAsync
+    ));
+
+    // 6. Safety margin on `local_lease_deadline`: expires strictly before full TTL.
+    let deadline = local_lease_deadline(Duration::from_secs(60));
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    assert!(remaining <= Duration::from_secs(56));
+    assert!(remaining >= Duration::from_secs(50));
+}
+
+#[tokio::test]
+async fn cluster_attempts_offset_and_nats_client_config_validation() {
+    use crate::cluster::log::compute_cluster_attempts;
+    use crate::cluster::redact_nats_url;
+    use crate::{NatsClientConfig, build_nats_connect_options};
+
+    // 1. Cluster attempt counter matches standalone (0 on first delivery, 1 on first retry).
+    assert_eq!(compute_cluster_attempts(1, 0), 0);
+    assert_eq!(compute_cluster_attempts(2, 0), 1);
+    assert_eq!(compute_cluster_attempts(1, 2), 2);
+    assert_eq!(compute_cluster_attempts(3, 1), 3);
+
+    // 2. NATS URL userinfo redaction & Debug redaction of secrets.
+    assert_eq!(
+        redact_nats_url("nats://admin:s3cr3t@nats.internal:4222"),
+        "nats://***@nats.internal:4222"
+    );
+    assert_eq!(
+        redact_nats_url("tls://nats.internal:4222"),
+        "tls://nats.internal:4222"
+    );
+    let secret_cfg = NatsClientConfig {
+        token: Some("tok-super-secret".into()),
+        username: Some("nats_user".into()),
+        password: Some("pw-super-secret".into()),
+        creds_path: None,
+        tls_enabled: true,
+        tls_ca_cert: None,
+    };
+    let dbg = format!("{secret_cfg:?}");
+    assert!(!dbg.contains("tok-super-secret"));
+    assert!(!dbg.contains("pw-super-secret"));
+    assert!(dbg.contains("[REDACTED]"));
+
+    // 3. `build_nats_connect_options` validation.
+    build_nats_connect_options(&NatsClientConfig::default())
+        .await
+        .expect("default options valid");
+    build_nats_connect_options(&NatsClientConfig {
+        token: Some("valid-token".into()),
+        tls_enabled: true,
+        ..Default::default()
+    })
+    .await
+    .expect("token + TLS options valid");
+    build_nats_connect_options(&NatsClientConfig {
+        username: Some("u".into()),
+        password: Some("p".into()),
+        ..Default::default()
+    })
+    .await
+    .expect("user/password options valid");
+
+    // Empty token rejected.
+    assert!(
+        build_nats_connect_options(&NatsClientConfig {
+            token: Some(String::new()),
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+    // Partial username without password rejected.
+    assert!(
+        build_nats_connect_options(&NatsClientConfig {
+            username: Some("only_user".into()),
+            password: None,
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+    // Nonexistent CA cert rejected.
+    assert!(
+        build_nats_connect_options(&NatsClientConfig {
+            tls_ca_cert: Some("/nonexistent/path/to/ca.pem".into()),
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn standalone_sqlite_schema_migrates_legacy_user_quotas_without_lease_seq() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("legacy.db");
+
+    // Create a legacy `user_quotas` table without `lease_seq` or `settled_bills`.
+    let opts = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE user_quotas (
+            uid TEXT PRIMARY KEY NOT NULL,
+            balance_micros INTEGER,
+            sms_count INTEGER,
+            early_percent INTEGER,
+            http_throughput REAL,
+            smpps_throughput REAL,
+            wal_seq INTEGER NOT NULL DEFAULT 0
+        )",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_quotas (uid, balance_micros, sms_count, wal_seq)
+         VALUES ('legacy_u', 4000000, 12, 7)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Opening StandaloneLedger migrates the table seamlessly and loads existing quotas.
+    let ledger = StandaloneLedger::from_pool(pool).await.unwrap();
+    assert_eq!(ledger.checkpoint_wal_seq(), 7);
+    let uid = Uid::new("legacy_u").unwrap();
+    let q = ledger.get_quotas(&uid).unwrap();
+    assert_eq!(q.balance, Some(Money::from_micros(4_000_000)));
+    assert_eq!(q.submit_sm_count, Some(12));
+    ledger.checkpoint_to_sqlite(10).await.unwrap();
+    assert_eq!(ledger.checkpoint_wal_seq(), 10);
 }

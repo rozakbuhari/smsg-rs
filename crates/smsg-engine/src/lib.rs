@@ -18,7 +18,7 @@ pub mod throwers;
 
 pub use audit::{AuditEvent, AuditLogger};
 pub use cdr::{CdrEvent, CdrEventKind, CdrPipeline, format_status_code};
-pub use cluster_ha::{ClusterEsmeRouter, ConnectorLeaseController};
+pub use cluster_ha::{ClusterEsmeRouter, ClusterMoReassembler, ConnectorLeaseController};
 pub use config::{CdrConfig, EngineConfig};
 pub use egress::{ConnectorManager, submit_error_retrial_policy};
 pub use ingress::{
@@ -31,34 +31,38 @@ pub use interceptor::{
 };
 pub use privacy::redact_content;
 pub use security::{
-    TRACEPARENT_HEADER, WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER, build_ssrf_safe_client,
-    is_ip_blocked, normalize_ip, sign_webhook_payload, validate_webhook_url,
-    verify_webhook_signature,
+    DEFAULT_INTERCEPTOR_MAX_BYTES, DEFAULT_WEBHOOK_ACK_MAX_BYTES, MAX_LOG_BODY_EXCERPT_BYTES,
+    SsrfSafeResolver, TRACEPARENT_HEADER, WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER,
+    build_ssrf_safe_client, is_ip_blocked, normalize_ip, read_bounded_body,
+    read_bounded_body_truncating, sanitize_log_excerpt, sign_webhook_payload,
+    try_build_ssrf_safe_client, validate_webhook_url, verify_webhook_signature,
 };
 pub use smpp_handler::EngineSmppServerHandler;
 pub use throwers::{
     DLR_THROWER_USER_AGENT, HttpDlrPayload, HttpMoPayload, JASMIN_ACK_BODY, MO_THROWER_USER_AGENT,
-    throw_http_dlr, throw_http_mo,
+    throw_http_dlr, throw_http_dlr_with_client, throw_http_dlr_with_tlvs, throw_http_mo,
+    throw_http_mo_with_client,
 };
 
 use futures_util::StreamExt;
-use smsg_core::{AuthCache, GatewayError};
+use smsg_core::{AuthCache, GatewayError, Uid};
 use smsg_router::{
     CompiledTable, GatewaySnapshot, InterceptorRule, MoRoute, MtRoute, SnapshotStore,
 };
 use smsg_smpp::{SmppServerRegistry, SmppServerStats};
 use smsg_sms::MoReassembler;
 use smsg_store::{
-    AnyCdrStore, AnyConfigStore, AnyDlrStore, AnyLedger, AnyMessageLog, CdrStore, ChargeSpec,
-    ClusterCdrStore, ConfigStore, DlrConfig, DlrStore, InterceptorDirection, Ledger,
-    StandaloneCdrStore, StandaloneConfigStore, StandaloneDlrStore, StandaloneLedger,
-    StandaloneMessageLog, WalConfig, open_sqlite_pool,
+    AnyCdrStore, AnyConfigStore, AnyDlrStore, AnyLedger, AnyMessageLog, CdrStore, ClusterCdrStore,
+    ConfigStore, DlrConfig, DlrStore, InterceptorDirection, NatsClientConfig, StandaloneCdrStore,
+    StandaloneConfigStore, StandaloneDlrStore, StandaloneLedger, StandaloneMessageLog, WalConfig,
+    open_sqlite_pool,
 };
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -84,6 +88,8 @@ pub struct GatewayEngine {
     pub cluster_mode: bool,
     pub lease_controller: Option<Arc<ConnectorLeaseController>>,
     pub cluster_esme_router: Option<Arc<ClusterEsmeRouter>>,
+    nats_client: Option<async_nats::Client>,
+    reload_lock: AsyncMutex<()>,
     rate_limiters: Arc<UserRateLimiters>,
     cancel: CancellationToken,
 }
@@ -177,12 +183,14 @@ impl GatewayEngine {
             cluster_mode: false,
             lease_controller: None,
             cluster_esme_router: None,
+            nats_client: None,
+            reload_lock: AsyncMutex::new(()),
             rate_limiters,
             cancel,
         });
 
         // Spawn lightweight background housekeeping (MO reassembly TTL, DLR hourly eviction,
-        // ledger checkpointing, and optional CDR retention pruning).
+        // consistent ledger checkpointing, and optional CDR retention pruning).
         let bg_cancel = engine.cancel.clone();
         let bg_reassembler = engine.mo_reassembler.clone();
         let bg_dlr = engine.dlr_store.clone();
@@ -200,11 +208,8 @@ impl GatewayEngine {
                         ticks = ticks.wrapping_add(1);
                         let _ = bg_reassembler.evict_expired();
                         let _ = bg_dlr.evict_expired_hours().await;
-                        let wal_seq = bg_log.last_wal_seq();
-                        if wal_seq > bg_ledger.checkpoint_wal_seq()
-                            && bg_ledger.checkpoint(wal_seq).await.is_ok()
-                        {
-                            bg_log.advance_checkpoint(wal_seq);
+                        if let Err(err) = checkpoint_ledger_consistent(&bg_ledger, &bg_log).await {
+                            warn!(error = %err, "background consistent ledger checkpoint failed");
                         }
                         // Prune expired CDR rows once per hour (120 * 30s) when configured.
                         if ticks.is_multiple_of(120)
@@ -261,36 +266,23 @@ impl GatewayEngine {
         );
 
         let wal_path = dir.join("wal");
-        let (message_log, recovery) = StandaloneMessageLog::open(
+        let watermarks = ledger.user_checkpoint_watermarks();
+        let (message_log, recovery) = StandaloneMessageLog::open_with_watermarks(
             &wal_path,
             WalConfig::default(),
             ledger.checkpoint_wal_seq(),
+            &watermarks,
         )
         .map_err(|e| GatewayError::Internal(format!("failed to open WAL: {e}")))?;
         let message_log = Arc::new(message_log);
 
         if !recovery.uncheckpointed_early_charges.is_empty() {
-            let mut early_replayed = 0usize;
-            for (_, charge) in &recovery.uncheckpointed_early_charges {
-                let spec = ChargeSpec {
-                    required_balance: charge.early,
-                    early_charge: charge.early,
-                    late_charge: charge.late,
-                    sms_count: u64::from(charge.parts),
-                    parts: charge.parts,
-                };
-                match ledger.charge_slow(&charge.uid, &spec).await {
-                    Ok(Ok(_)) => early_replayed += 1,
-                    Ok(Err(err)) => {
-                        warn!(uid = %charge.uid, error = %err, "failed to replay early charge");
-                    }
-                    Err(err) => {
-                        return Err(GatewayError::Internal(format!(
-                            "failed to replay early charge: {err}"
-                        )));
-                    }
-                }
-            }
+            let early_replayed = ledger
+                .replay_early_charges(&recovery.uncheckpointed_early_charges)
+                .await
+                .map_err(|e| {
+                    GatewayError::Internal(format!("failed to replay early charges: {e}"))
+                })?;
             info!(early_replayed, "replayed uncheckpointed WAL early charges");
         }
 
@@ -324,13 +316,24 @@ impl GatewayEngine {
     }
 
     /// Opens an active-active Cluster Mode [`GatewayEngine`] backed by NATS JetStream and
-    /// PostgreSQL, attaching [`ConnectorLeaseController`], [`ClusterEsmeRouter`], live NATS
-    /// config change broadcasts, and periodic PostgreSQL credit lease renewal/reaping.
+    /// PostgreSQL, attaching [`ConnectorLeaseController`], [`ClusterEsmeRouter`],
+    /// [`ClusterMoReassembler`], live NATS config change broadcasts, and periodic PostgreSQL
+    /// credit lease renewal/reaping.
     pub async fn open_cluster(
         cluster_cfg: smsg_store::ClusterStoreConfig,
         config: EngineConfig,
     ) -> Result<Arc<Self>, GatewayError> {
-        let stores = smsg_store::connect_cluster_stores(&cluster_cfg)
+        Self::open_cluster_with_nats(cluster_cfg, &NatsClientConfig::default(), config).await
+    }
+
+    /// Opens an active-active Cluster Mode [`GatewayEngine`] with explicit NATS authentication
+    /// and TLS settings.
+    pub async fn open_cluster_with_nats(
+        cluster_cfg: smsg_store::ClusterStoreConfig,
+        nats_cfg: &NatsClientConfig,
+        config: EngineConfig,
+    ) -> Result<Arc<Self>, GatewayError> {
+        let stores = smsg_store::connect_cluster_stores_with_nats(&cluster_cfg, nats_cfg)
             .await
             .map_err(|e| {
                 GatewayError::Internal(format!("failed to connect cluster stores: {e}"))
@@ -362,11 +365,11 @@ impl GatewayEngine {
             cdr_store,
             Some(stores.nats.clone()),
         ));
-        let interceptor_client = Arc::new(InterceptorClient::new_with_signing(
+        let interceptor_client = Arc::new(InterceptorClient::try_new_with_signing(
             config.allow_private_webhooks,
             config.allowed_webhook_cidrs.clone(),
             config.webhook_signing_secret.clone(),
-        ));
+        )?);
         let mo_reassembler = Arc::new(MoReassembler::default());
         let rate_limiters = Arc::new(UserRateLimiters::default());
         let cancel = CancellationToken::new();
@@ -383,14 +386,20 @@ impl GatewayEngine {
             config.clone(),
         ));
 
-        let esme_router = ClusterEsmeRouter::new(
+        let esme_router = ClusterEsmeRouter::new_with_node_id(
             stores.jetstream.clone(),
+            cluster_cfg.node_id.clone(),
             cluster_cfg.stream_replicas,
+            cluster_cfg.lease_ttl_secs,
             snapshots.clone(),
             smpp_registry.clone(),
             cancel.clone(),
         )
         .await?;
+
+        let cluster_mo_reassembler =
+            ClusterMoReassembler::new(stores.jetstream.clone(), cluster_cfg.stream_replicas)
+                .await?;
 
         let lease_controller = ConnectorLeaseController::new(
             stores.jetstream.clone(),
@@ -402,9 +411,11 @@ impl GatewayEngine {
         .await?;
 
         connectors.set_cluster_esme_router(esme_router.clone());
+        connectors.set_cluster_mo_reassembler(cluster_mo_reassembler);
         {
             let lc_ref = lease_controller.clone();
-            connectors.set_cluster_bound_checker(Arc::new(move |cid| lc_ref.is_cid_held(cid)));
+            connectors
+                .set_cluster_bound_checker(Arc::new(move |cid| lc_ref.is_cid_submittable(cid)));
         }
 
         let engine = Arc::new(Self {
@@ -426,6 +437,8 @@ impl GatewayEngine {
             cluster_mode: true,
             lease_controller: Some(lease_controller.clone()),
             cluster_esme_router: Some(esme_router.clone()),
+            nats_client: Some(stores.nats.clone()),
+            reload_lock: AsyncMutex::new(()),
             rate_limiters,
             cancel,
         });
@@ -436,13 +449,16 @@ impl GatewayEngine {
         lease_controller.start();
         esme_router.start();
 
-        // Spawn NATS config-change subscriber (+ lightweight version poll fallback)
-        // so remote mutations reload this node's snapshot promptly and self-heal if a
-        // core NATS pub/sub notification is ever dropped during reconnect/startup.
-        let mut config_sub =
-            stores.config_store.subscribe_changes().await.map_err(|e| {
-                GatewayError::Internal(format!("subscribe config changes failed: {e}"))
-            })?;
+        // Spawn NATS config-change subscriber (+ resilient 500 ms PostgreSQL version poll fallback).
+        // If NATS pub/sub closes, PostgreSQL polling continues uninterrupted and periodically
+        // re-subscribes so cluster config reloads never stall.
+        let mut config_sub = match stores.config_store.subscribe_changes().await {
+            Ok(sub) => Some(sub),
+            Err(err) => {
+                warn!(error = %err, "initial subscribe_changes failed; running with PostgreSQL poll fallback");
+                None
+            }
+        };
         let cfg_store_bg = stores.config_store.clone();
         let mut last_cfg_version = cfg_store_bg.current_version().await.unwrap_or(0);
         let cfg_engine = Arc::downgrade(&engine);
@@ -452,12 +468,17 @@ impl GatewayEngine {
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Consume the immediate first tick so we start polling 500 ms later.
             poll.tick().await;
+            let mut poll_ticks: u64 = 0;
             loop {
                 tokio::select! {
                     _ = cfg_cancel.cancelled() => break,
-                    maybe_msg = config_sub.next() => {
+                    maybe_msg = async {
+                        config_sub.as_mut().expect("guarded by is_some").next().await
+                    }, if config_sub.is_some() => {
                         let Some(_msg) = maybe_msg else {
-                            break;
+                            warn!("NATS config change subscription closed; continuing with PostgreSQL version poll fallback");
+                            config_sub = None;
+                            continue;
                         };
                         let Some(engine) = cfg_engine.upgrade() else {
                             break;
@@ -470,9 +491,17 @@ impl GatewayEngine {
                         }
                     }
                     _ = poll.tick() => {
+                        poll_ticks = poll_ticks.wrapping_add(1);
                         let Some(engine) = cfg_engine.upgrade() else {
                             break;
                         };
+                        if config_sub.is_none()
+                            && poll_ticks.is_multiple_of(10)
+                            && let Ok(sub) = cfg_store_bg.subscribe_changes().await
+                        {
+                            info!("re-established NATS config change subscription");
+                            config_sub = Some(sub);
+                        }
                         if let Ok(v) = cfg_store_bg.current_version().await
                             && v > last_cfg_version
                         {
@@ -540,10 +569,14 @@ impl GatewayEngine {
         Ok(engine)
     }
 
-    /// Rebuilds the immutable [`GatewaySnapshot`] from `StandaloneConfigStore`, swaps it
-    /// atomically into [`SnapshotStore`], kicks any active SMPP Server sessions whose user
-    /// or group was disabled/deleted, and reconciles upstream SMPP client connector pools.
+    /// Rebuilds the immutable [`GatewaySnapshot`] from `config_store` (serialized via
+    /// `reload_lock`), syncs user quotas with the ledger, swaps the snapshot atomically into
+    /// [`SnapshotStore`], kicks active SMPP Server sessions on disable/delete/password-rotation/
+    /// bind-revocation/IP-allowlist-tightening, unbans re-enabled users, and reconciles
+    /// upstream SMPP client connector pools.
     pub async fn reload_snapshot(&self) -> Result<Arc<GatewaySnapshot>, GatewayError> {
+        let _reload_guard = self.reload_lock.lock().await;
+
         let groups_vec = self
             .config_store
             .list_groups()
@@ -598,8 +631,8 @@ impl GatewayEngine {
                     user.uid
                 ))
             })?;
-            if let Err(err) = self.ledger.ensure_user(&user.uid, &user.mt.quotas).await {
-                warn!(uid = %user.uid, error = %err, "failed to ensure user in ledger");
+            if let Err(err) = self.ledger.sync_user(&user.uid, &user.mt.quotas).await {
+                warn!(uid = %user.uid, error = %err, "failed to sync user in ledger");
             }
             compiled_value_filters.insert(user.uid.clone(), compiled);
             users_by_username.insert(user.username.clone(), user.uid.clone());
@@ -654,8 +687,17 @@ impl GatewayEngine {
             .map_err(|e| GatewayError::Validation(format!("mo_interceptors compile error: {e}")))?;
 
         let prev = self.snapshots.load_full();
+        let next_version = match self.config_store.config_version().await {
+            Ok(Some(cluster_ver)) => cluster_ver,
+            Ok(None) => prev.version.saturating_add(1),
+            Err(err) => {
+                warn!(error = %err, "failed to query cluster config_version; falling back to local increment");
+                prev.version.saturating_add(1)
+            }
+        };
+
         let next = Arc::new(GatewaySnapshot {
-            version: prev.version.saturating_add(1),
+            version: next_version,
             groups,
             users_by_uid,
             users_by_username,
@@ -670,20 +712,51 @@ impl GatewayEngine {
 
         let old = self.snapshots.swap(next.clone());
 
-        // Kick active ESME sessions for any user that was deleted, disabled, or whose group was disabled.
+        // Clear any stale local ban on users that are enabled in the authoritative snapshot
+        // (e.g. banned on Node A, then re-enabled via Node B).
+        for (uid, new_user) in &next.users_by_uid {
+            if new_user.enabled
+                && next.is_group_enabled(&new_user.gid)
+                && self.smpp_registry.is_banned(uid.as_str())
+            {
+                self.smpp_registry.unban_user(uid.as_str());
+                info!(uid = %uid, username = %new_user.username, "cleared local SMPP ban for re-enabled user");
+            }
+        }
+
+        // Kick active ESME sessions on delete, disable, password rotation (`auth_epoch` change),
+        // `smpps.bind == false`, or `smpps.ip_allowlist` tightening.
         for (uid, old_user) in &old.users_by_uid {
-            let still_active = next
-                .users_by_uid
-                .get(uid)
-                .is_some_and(|u| u.enabled && next.is_group_enabled(&u.gid));
-            if !still_active {
+            let revoke_reason: Option<&'static str> = match next.users_by_uid.get(uid) {
+                None => Some("deleted"),
+                Some(new_user) if !new_user.enabled || !next.is_group_enabled(&new_user.gid) => {
+                    Some("disabled")
+                }
+                Some(new_user) if new_user.auth_epoch != old_user.auth_epoch => {
+                    Some("auth_epoch_rotated")
+                }
+                Some(new_user) if !new_user.smpps.bind => Some("smpps_bind_revoked"),
+                Some(new_user) => {
+                    let allowlist_tightened = (old_user.smpps.ip_allowlist.is_empty()
+                        && !new_user.smpps.ip_allowlist.is_empty())
+                        || old_user
+                            .smpps
+                            .ip_allowlist
+                            .iter()
+                            .any(|cidr| !new_user.smpps.ip_allowlist.contains(cidr));
+                    allowlist_tightened.then_some("ip_allowlist_revoked")
+                }
+            };
+
+            if let Some(reason) = revoke_reason {
                 let kicked = self.smpp_registry.unbind_user(uid.as_str(), false);
                 if kicked > 0 {
                     info!(
                         uid = %uid,
                         username = %old_user.username,
                         kicked,
-                        "unbound active ESME sessions for disabled/deleted user or group"
+                        reason,
+                        "unbound active ESME sessions"
                     );
                 }
             }
@@ -697,6 +770,43 @@ impl GatewayEngine {
         }
 
         Ok(next)
+    }
+
+    /// Returns the engine's shared SSRF-safe HTTP client (backed by [`SsrfSafeResolver`])
+    /// for reuse by HTTP/REST batch callbacks and webhook callers.
+    pub fn webhook_http_client(&self) -> &reqwest::Client {
+        self.interceptor_client.http_client()
+    }
+
+    /// Authorizes an HTTP/gRPC bulk/batch submission by authenticating credentials and
+    /// enforcing `user.mt.authorizations.http_bulk`.
+    pub async fn authorize_http_bulk(
+        &self,
+        username: &str,
+        password: &str,
+        peer_ip: Option<IpAddr>,
+    ) -> Result<Uid, GatewayError> {
+        let ctx = self.ingress_ctx();
+        ingress::execute_authorize_http_bulk(&ctx, username, password, peer_ip).await
+    }
+
+    /// Evaluates deep dependency readiness for `/readyz` probes (shutdown state, config store
+    /// connectivity, and NATS connection state in cluster mode).
+    pub async fn readiness_check(&self) -> Result<(), String> {
+        if self.cancel.is_cancelled() {
+            return Err("engine is shutting down".to_owned());
+        }
+        if let Some(ref nats) = self.nats_client {
+            let state = nats.connection_state();
+            if state != async_nats::connection::State::Connected {
+                return Err(format!("NATS not connected (state={state:?})"));
+            }
+        }
+        self.config_store
+            .list_groups()
+            .await
+            .map_err(|e| format!("config store unhealthy: {e}"))?;
+        Ok(())
     }
 
     /// Executes the 9-step Jasmin-compatible MT submission pipeline.
@@ -731,20 +841,21 @@ impl GatewayEngine {
         Arc::new(EngineSmppServerHandler::new(self.clone()))
     }
 
-    /// Gracefully stops background workers, unbinds upstream SMPP connectors,
-    /// checkpoints dirty ledger quotas to SQLite, and flushes/shuts down the WAL.
+    /// Gracefully stops background workers, drains in-flight submits/DLRs/MOs, unbinds
+    /// upstream SMPP connectors, checkpoints dirty ledger quotas consistently, and flushes/shuts
+    /// down the WAL.
     pub async fn shutdown(&self) {
         if let Some(ref lease_controller) = self.lease_controller {
             lease_controller.release_all_leases().await;
         }
+        if let Some(ref esme_router) = self.cluster_esme_router {
+            esme_router.shutdown().await;
+        }
         self.cancel.cancel();
         self.connectors.shutdown_all().await;
         self.cdr.shutdown().await;
-        let wal_seq = self.message_log.last_wal_seq();
-        if let Err(err) = self.ledger.checkpoint(wal_seq).await {
+        if let Err(err) = checkpoint_ledger_consistent(&self.ledger, &self.message_log).await {
             warn!(error = %err, "failed to checkpoint ledger on shutdown");
-        } else {
-            self.message_log.advance_checkpoint(wal_seq);
         }
         if let Err(err) = self.ledger.release_all_leases().await {
             warn!(error = %err, "failed to release cluster credit leases on shutdown");
@@ -774,5 +885,19 @@ impl Drop for GatewayEngine {
     fn drop(&mut self) {
         self.cancel.cancel();
         self.connectors.abort_all_sync();
+    }
+}
+
+async fn checkpoint_ledger_consistent(
+    ledger: &AnyLedger,
+    log: &AnyMessageLog,
+) -> Result<(), smsg_store::StoreError> {
+    match ledger {
+        AnyLedger::Standalone(sl) => {
+            let target_seq = sl.checkpoint_consistent(|| log.last_wal_seq()).await?;
+            log.advance_checkpoint(target_seq);
+            Ok(())
+        }
+        AnyLedger::Cluster(cl) => cl.flush_and_renew_leases().await,
     }
 }

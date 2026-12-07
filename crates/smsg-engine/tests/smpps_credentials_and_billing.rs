@@ -379,12 +379,15 @@ async fn smpps_two_phase_billing_ok_failure_and_insufficient_quotas() {
 
     let uid_fail = Uid::new_unchecked("u_bill_fail");
     let q_fail = engine.ledger.get_quotas(&uid_fail).unwrap();
+    // With default `refund_on_permanent_failure = true` (`jookies/jasmin#603`), permanent
+    // upstream rejection refunds the upfront 10% early charge, releases the 90% late escrow,
+    // and restores `submit_sm_count`.
     assert_eq!(
         q_fail.balance,
-        Some(Money::from_f64_rounded(1.9)),
-        "10% early charge kept, 90% late charge NOT settled on upstream failure"
+        Some(Money::from_f64_rounded(2.0)),
+        "10% early charge refunded and 90% late escrow released on permanent upstream failure"
     );
-    assert_eq!(q_fail.submit_sm_count, Some(9));
+    assert_eq!(q_fail.submit_sm_count, Some(10));
 
     smpps_cancel.cancel();
     engine.shutdown().await;

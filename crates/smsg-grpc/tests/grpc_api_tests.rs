@@ -1,34 +1,82 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use futures_util::Stream;
 use smsg_core::{Cid, Gid, Group, Money, PasswordHash, SmppClientConfig, Uid, User};
 use smsg_engine::{CdrConfig, EngineConfig, GatewayEngine};
 use smsg_grpc::proto::smsg_gateway_client::SmsgGatewayClient;
 use smsg_grpc::proto::{
     BalanceRequest, PingRequest, RateRequest, SubmitBatchRequest, SubmitRequest,
 };
-use smsg_grpc::{bind_reuseport_listener, serve_grpc_listener};
+use smsg_grpc::{
+    GrpcServerConfig, GrpcTlsConfig, bind_reuseport_listener, serve_grpc_listener,
+    serve_grpc_listener_with_config,
+};
 use smsg_router::{FilterDef, MtRoute, MtRouteKind};
 use smsg_store::{CdrStore, ConfigStore, MtRouteRecord, SubmitLogQuery};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::metadata::MetadataValue;
+use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
 use tonic::{Code, Request};
 
-/// Minimal mock SMPP v3.4 SMSC responder so the engine's upstream connector binds cleanly.
-async fn spawn_mock_smsc() -> (u16, CancellationToken) {
+#[derive(Debug, Clone)]
+struct CapturedSubmitSm {
+    validity_period: String,
+    data_coding: u8,
+    short_message: Vec<u8>,
+}
+
+fn read_cstr(buf: &[u8], offset: &mut usize) -> Option<String> {
+    let rel = buf.get(*offset..)?.iter().position(|&b| b == 0)?;
+    let s = String::from_utf8_lossy(&buf[*offset..*offset + rel]).into_owned();
+    *offset += rel + 1;
+    Some(s)
+}
+
+fn parse_submit_sm_body(body: &[u8]) -> Option<CapturedSubmitSm> {
+    let mut off = 0usize;
+    let _service_type = read_cstr(body, &mut off)?;
+    off += 2; // source_addr_ton, source_addr_npi
+    let _source_addr = read_cstr(body, &mut off)?;
+    off += 2; // dest_addr_ton, dest_addr_npi
+    let _dest_addr = read_cstr(body, &mut off)?;
+    off += 3; // esm_class, protocol_id, priority_flag
+    let _schedule_delivery_time = read_cstr(body, &mut off)?;
+    let validity_period = read_cstr(body, &mut off)?;
+    let _registered_delivery = *body.get(off)?;
+    let _replace_if_present = *body.get(off + 1)?;
+    let data_coding = *body.get(off + 2)?;
+    let _sm_default_msg_id = *body.get(off + 3)?;
+    let sm_length = *body.get(off + 4)? as usize;
+    off += 5;
+    let short_message = body.get(off..off + sm_length)?.to_vec();
+    Some(CapturedSubmitSm {
+        validity_period,
+        data_coding,
+        short_message,
+    })
+}
+
+/// Minimal mock SMPP v3.4 SMSC responder that also records received `SubmitSm` PDUs.
+async fn spawn_mock_smsc() -> (u16, CancellationToken, Arc<Mutex<Vec<CapturedSubmitSm>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind smsc");
     let port = listener.local_addr().unwrap().port();
     let cancel = CancellationToken::new();
     let accept_cancel = cancel.clone();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_bg = Arc::clone(&captured);
 
     tokio::spawn(async move {
         loop {
@@ -37,6 +85,7 @@ async fn spawn_mock_smsc() -> (u16, CancellationToken) {
                 res = listener.accept() => {
                     let Ok((mut stream, _)) = res else { break };
                     let _ = stream.set_nodelay(true);
+                    let cap = Arc::clone(&captured_bg);
                     tokio::spawn(async move {
                         let mut len_buf = [0u8; 4];
                         let mut msg_seq = 1u64;
@@ -67,7 +116,10 @@ async fn spawn_mock_smsc() -> (u16, CancellationToken) {
                                     out.extend_from_slice(body);
                                 }
                                 0x0000_0004 => {
-                                    // SubmitSm -> SubmitSmResp
+                                    // SubmitSm -> capture body and return SubmitSmResp
+                                    if let Some(parsed) = parse_submit_sm_body(&rest[12..]) {
+                                        cap.lock().await.push(parsed);
+                                    }
                                     let id = format!("{msg_seq:x}\0");
                                     msg_seq += 1;
                                     out.extend_from_slice(&((16 + id.len()) as u32).to_be_bytes());
@@ -104,7 +156,7 @@ async fn spawn_mock_smsc() -> (u16, CancellationToken) {
         }
     });
 
-    (port, cancel)
+    (port, cancel, captured)
 }
 
 struct TestHarness {
@@ -113,22 +165,30 @@ struct TestHarness {
     addr: SocketAddr,
     grpc_cancel: CancellationToken,
     smsc_cancel: CancellationToken,
+    captured_submits: Arc<Mutex<Vec<CapturedSubmitSm>>>,
 }
 
 impl TestHarness {
     async fn start() -> Self {
-        Self::start_with_config(EngineConfig::default()).await
+        Self::start_with_configs(EngineConfig::default(), None).await
     }
 
     async fn start_with_config(cfg: EngineConfig) -> Self {
-        let (smsc_port, smsc_cancel) = spawn_mock_smsc().await;
+        Self::start_with_configs(cfg, None).await
+    }
+
+    async fn start_with_grpc_config(grpc_cfg: GrpcServerConfig) -> Self {
+        Self::start_with_configs(EngineConfig::default(), Some(grpc_cfg)).await
+    }
+
+    async fn start_with_configs(cfg: EngineConfig, grpc_cfg: Option<GrpcServerConfig>) -> Self {
+        let (smsc_port, smsc_cancel, captured_submits) = spawn_mock_smsc().await;
         let dir = TempDir::new().expect("tempdir");
         let engine = GatewayEngine::open(dir.path(), cfg)
             .await
             .expect("open engine");
 
         let gid = Gid::new("grp1").unwrap();
-        let uid = Uid::new("usr1").unwrap();
         let cid = Cid::new("smpp01").unwrap();
 
         engine
@@ -137,15 +197,43 @@ impl TestHarness {
             .await
             .unwrap();
 
-        let mut user = User::new(
-            uid.clone(),
-            gid,
+        // `alice`: full bulk + hex permissions.
+        let mut alice = User::new(
+            Uid::new("usr1").unwrap(),
+            gid.clone(),
             "alice",
             PasswordHash::from_legacy_md5_plain("secret123"),
         );
-        user.mt.quotas.balance = Some(Money::from_f64_rounded(1000.0));
-        user.mt.quotas.submit_sm_count = Some(10_000);
-        engine.config_store.upsert_user(&user).await.unwrap();
+        alice.mt.authorizations.http_bulk = true;
+        alice.mt.authorizations.set_hex_content = true;
+        alice.mt.quotas.balance = Some(Money::from_f64_rounded(1000.0));
+        alice.mt.quotas.submit_sm_count = Some(10_000);
+        engine.config_store.upsert_user(&alice).await.unwrap();
+
+        // `nobulk`: default `http_bulk = false`.
+        let mut nobulk = User::new(
+            Uid::new("usr2").unwrap(),
+            gid.clone(),
+            "nobulk",
+            PasswordHash::from_legacy_md5_plain("secret123"),
+        );
+        nobulk.mt.authorizations.http_bulk = false;
+        nobulk.mt.quotas.balance = Some(Money::from_f64_rounded(1000.0));
+        nobulk.mt.quotas.submit_sm_count = Some(10_000);
+        engine.config_store.upsert_user(&nobulk).await.unwrap();
+
+        // `nohex`: `set_hex_content = false`.
+        let mut nohex = User::new(
+            Uid::new("usr3").unwrap(),
+            gid,
+            "nohex",
+            PasswordHash::from_legacy_md5_plain("secret123"),
+        );
+        nohex.mt.authorizations.http_bulk = true;
+        nohex.mt.authorizations.set_hex_content = false;
+        nohex.mt.quotas.balance = Some(Money::from_f64_rounded(1000.0));
+        nohex.mt.quotas.submit_sm_count = Some(10_000);
+        engine.config_store.upsert_user(&nohex).await.unwrap();
 
         let mut smpp_cfg = SmppClientConfig::new(cid.clone(), "127.0.0.1", smsc_port);
         smpp_cfg.enabled = true;
@@ -191,7 +279,15 @@ impl TestHarness {
         let srv_engine = Arc::clone(&engine);
         let srv_cancel = grpc_cancel.clone();
         tokio::spawn(async move {
-            let _ = serve_grpc_listener(listener, srv_engine, srv_cancel).await;
+            let res = match grpc_cfg {
+                Some(cfg) => {
+                    serve_grpc_listener_with_config(listener, srv_engine, cfg, srv_cancel).await
+                }
+                None => serve_grpc_listener(listener, srv_engine, srv_cancel).await,
+            };
+            if let Err(err) = res {
+                panic!("gRPC server exited with error: {err}");
+            }
         });
 
         Self {
@@ -200,6 +296,7 @@ impl TestHarness {
             addr,
             grpc_cancel,
             smsc_cancel,
+            captured_submits,
         }
     }
 
@@ -232,6 +329,26 @@ fn with_header_auth<T>(msg: T, user: &str, pass: &str) -> Request<T> {
     req.metadata_mut()
         .insert("x-password", MetadataValue::try_from(pass).unwrap());
     req
+}
+
+/// Client-side request stream that counts how many items are yielded.
+struct CountingStream {
+    items: std::vec::IntoIter<SubmitRequest>,
+    yielded: Arc<AtomicUsize>,
+}
+
+impl Stream for CountingStream {
+    type Item = SubmitRequest;
+
+    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.items.next() {
+            Some(item) => {
+                self.yielded.fetch_add(1, Ordering::SeqCst);
+                Poll::Ready(Some(item))
+            }
+            None => Poll::Ready(None),
+        }
+    }
 }
 
 #[tokio::test]
@@ -482,4 +599,627 @@ async fn grpc_submit_propagates_client_ref_into_cdr_and_submit_log() {
     );
 
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_enforces_http_bulk_upfront_on_submit_batch_and_stream_submit() {
+    let harness = TestHarness::start().await;
+    let mut client = harness.client().await;
+
+    // `nobulk` can still call single Submit (`http_send = true`).
+    let single = client
+        .submit(with_basic_auth(
+            SubmitRequest {
+                to: "628111222333".to_owned(),
+                content: Some("single ok".to_owned()),
+                ..Default::default()
+            },
+            "nobulk",
+            "secret123",
+        ))
+        .await
+        .expect("nobulk single submit should succeed")
+        .into_inner();
+    assert!(!single.message_id.is_empty());
+
+    // `nobulk` is rejected upfront on SubmitBatch with PERMISSION_DENIED.
+    let batch_err = client
+        .submit_batch(with_basic_auth(
+            SubmitBatchRequest {
+                messages: vec![SubmitRequest {
+                    client_ref: "nb-1".to_owned(),
+                    to: "628111222333".to_owned(),
+                    content: Some("denied batch".to_owned()),
+                    ..Default::default()
+                }],
+            },
+            "nobulk",
+            "secret123",
+        ))
+        .await
+        .expect_err("http_bulk=false must reject SubmitBatch");
+    assert_eq!(batch_err.code(), Code::PermissionDenied);
+
+    // `nobulk` is rejected upfront on StreamSubmit with PERMISSION_DENIED.
+    let yielded = Arc::new(AtomicUsize::new(0));
+    let stream_req = with_basic_auth(
+        CountingStream {
+            items: vec![SubmitRequest {
+                client_ref: "nb-s1".to_owned(),
+                to: "628111222333".to_owned(),
+                content: Some("denied stream".to_owned()),
+                ..Default::default()
+            }]
+            .into_iter(),
+            yielded: Arc::clone(&yielded),
+        },
+        "nobulk",
+        "secret123",
+    );
+    let stream_err = client
+        .stream_submit(stream_req)
+        .await
+        .expect_err("http_bulk=false must reject StreamSubmit upfront");
+    assert_eq!(stream_err.code(), Code::PermissionDenied);
+
+    // Only the 1 single Submit should ever have reached the upstream SMSC.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(harness.captured_submits.lock().await.len(), 1);
+
+    // `alice` (`http_bulk = true`) succeeds on both SubmitBatch and StreamSubmit.
+    let batch_ok = client
+        .submit_batch(with_basic_auth(
+            SubmitBatchRequest {
+                messages: vec![SubmitRequest {
+                    client_ref: "ok-1".to_owned(),
+                    to: "628111222333".to_owned(),
+                    content: Some("allowed batch".to_owned()),
+                    ..Default::default()
+                }],
+            },
+            "alice",
+            "secret123",
+        ))
+        .await
+        .expect("http_bulk=true SubmitBatch should succeed")
+        .into_inner();
+    assert_eq!(batch_ok.accepted, 1);
+    assert_eq!(batch_ok.failed, 0);
+
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(SubmitRequest {
+        client_ref: "ok-stream-1".to_owned(),
+        to: "628111222333".to_owned(),
+        content: Some("allowed stream".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    let mut acks = client
+        .stream_submit(with_basic_auth(
+            ReceiverStream::new(rx),
+            "alice",
+            "secret123",
+        ))
+        .await
+        .expect("http_bulk=true StreamSubmit should succeed")
+        .into_inner();
+    let ack = acks
+        .message()
+        .await
+        .expect("ack read")
+        .expect("expected 1 ack");
+    assert!(ack.ok);
+    assert_eq!(ack.client_ref, "ok-stream-1");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_unauthenticated_stream_submit_and_batch_fail_immediately_before_reading_items() {
+    let harness = TestHarness::start().await;
+    let mut client = harness.client().await;
+
+    // 1. StreamSubmit with wrong password fails upfront with UNAUTHENTICATED before processing any items.
+    let (_tx, rx) = mpsc::channel::<SubmitRequest>(16);
+    // Deliberately keep `_tx` open without sending anything: if the handler waited for an item
+    // before authenticating, this RPC would hang instead of returning UNAUTHENTICATED immediately.
+    let wrong_pw = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.stream_submit(with_header_auth(
+            ReceiverStream::new(rx),
+            "alice",
+            "wrong-password",
+        )),
+    )
+    .await
+    .expect("stream_submit must reject upfront without waiting for inbound items")
+    .expect_err("wrong password must fail");
+    assert_eq!(wrong_pw.code(), Code::Unauthenticated);
+
+    // 2. StreamSubmit with missing credentials fails immediately with UNAUTHENTICATED.
+    let (_tx2, rx2) = mpsc::channel::<SubmitRequest>(16);
+    let no_auth = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.stream_submit(Request::new(ReceiverStream::new(rx2))),
+    )
+    .await
+    .expect("missing credentials must fail immediately")
+    .expect_err("missing auth must fail");
+    assert_eq!(no_auth.code(), Code::Unauthenticated);
+
+    // 3. SubmitBatch with wrong password fails upfront with UNAUTHENTICATED.
+    let batch_err = client
+        .submit_batch(with_basic_auth(
+            SubmitBatchRequest {
+                messages: vec![SubmitRequest {
+                    to: "628111222333".to_owned(),
+                    content: Some("should not send".to_owned()),
+                    ..Default::default()
+                }],
+            },
+            "alice",
+            "wrong-password",
+        ))
+        .await
+        .expect_err("wrong password batch must fail");
+    assert_eq!(batch_err.code(), Code::Unauthenticated);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(harness.captured_submits.lock().await.is_empty());
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_submit_batch_exceeding_max_batch_size_returns_invalid_argument() {
+    let grpc_cfg = GrpcServerConfig {
+        max_batch_size: 3,
+        ..Default::default()
+    };
+    let harness = TestHarness::start_with_grpc_config(grpc_cfg).await;
+    let mut client = harness.client().await;
+
+    let make_msg = |i: usize| SubmitRequest {
+        client_ref: format!("m-{i}"),
+        to: "628111222333".to_owned(),
+        content: Some(format!("msg {i}")),
+        ..Default::default()
+    };
+
+    // Exactly at cap (3) succeeds.
+    let ok_resp = client
+        .submit_batch(with_basic_auth(
+            SubmitBatchRequest {
+                messages: (0..3).map(make_msg).collect(),
+            },
+            "alice",
+            "secret123",
+        ))
+        .await
+        .expect("batch of 3 should succeed")
+        .into_inner();
+    assert_eq!(ok_resp.accepted, 3);
+    assert_eq!(ok_resp.failed, 0);
+
+    // Exceeding cap (4 > 3) returns INVALID_ARGUMENT and submits nothing.
+    let over_err = client
+        .submit_batch(with_basic_auth(
+            SubmitBatchRequest {
+                messages: (0..4).map(make_msg).collect(),
+            },
+            "alice",
+            "secret123",
+        ))
+        .await
+        .expect_err("batch of 4 must exceed max_batch_size=3");
+    assert_eq!(over_err.code(), Code::InvalidArgument);
+    assert!(
+        over_err.message().contains("exceeds maximum"),
+        "unexpected error message: {}",
+        over_err.message()
+    );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_raw_content_enforces_set_hex_content_authorization() {
+    let harness = TestHarness::start().await;
+    let mut client = harness.client().await;
+
+    // `nohex` (`set_hex_content = false`) is denied when sending `raw_content`.
+    let denied = client
+        .submit(with_basic_auth(
+            SubmitRequest {
+                to: "628111222333".to_owned(),
+                raw_content: Some(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+                coding: Some(4),
+                ..Default::default()
+            },
+            "nohex",
+            "secret123",
+        ))
+        .await
+        .expect_err("set_hex_content=false must deny raw_content");
+    assert_eq!(denied.code(), Code::PermissionDenied);
+
+    // `nohex` can still send regular text content.
+    let text_ok = client
+        .submit(with_basic_auth(
+            SubmitRequest {
+                to: "628111222333".to_owned(),
+                content: Some("normal text".to_owned()),
+                ..Default::default()
+            },
+            "nohex",
+            "secret123",
+        ))
+        .await
+        .expect("normal text should succeed")
+        .into_inner();
+    assert!(!text_ok.message_id.is_empty());
+
+    // `alice` (`set_hex_content = true`) succeeds with raw_content and delivers exact bytes.
+    let raw_payload = vec![0xDE, 0xAD, 0xBE, 0xEF];
+    let raw_ok = client
+        .submit(with_basic_auth(
+            SubmitRequest {
+                to: "628111222333".to_owned(),
+                raw_content: Some(raw_payload.clone()),
+                coding: Some(4),
+                ..Default::default()
+            },
+            "alice",
+            "secret123",
+        ))
+        .await
+        .expect("set_hex_content=true should allow raw_content")
+        .into_inner();
+    assert!(!raw_ok.message_id.is_empty());
+
+    // Wait for both accepted SubmitSm PDUs to reach mock SMSC.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if harness.captured_submits.lock().await.len() >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for SubmitSm captures"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let captured = harness.captured_submits.lock().await;
+    assert_eq!(captured.len(), 2);
+    assert!(
+        captured
+            .iter()
+            .any(|pdu| pdu.data_coding == 4 && pdu.short_message == raw_payload),
+        "expected raw binary payload on SMPP wire, got: {captured:?}"
+    );
+    drop(captured);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_validity_period_mins_propagates_as_16_char_smpp_relative_time() {
+    let harness = TestHarness::start().await;
+    let mut client = harness.client().await;
+
+    // 60 minutes -> 000000010000000R (1 hour relative SMPP time)
+    client
+        .submit(with_basic_auth(
+            SubmitRequest {
+                to: "628111222333".to_owned(),
+                content: Some("valid 60m".to_owned()),
+                validity_period_mins: Some(60),
+                ..Default::default()
+            },
+            "alice",
+            "secret123",
+        ))
+        .await
+        .expect("60m submit should succeed");
+
+    // 2880 minutes -> 000002000000000R (2 days relative SMPP time)
+    client
+        .submit(with_basic_auth(
+            SubmitRequest {
+                to: "628111222333".to_owned(),
+                content: Some("valid 2880m".to_owned()),
+                validity_period_mins: Some(2880),
+                ..Default::default()
+            },
+            "alice",
+            "secret123",
+        ))
+        .await
+        .expect("2880m submit should succeed");
+
+    // 0 minutes -> rejected with INVALID_ARGUMENT
+    let zero_err = client
+        .submit(with_basic_auth(
+            SubmitRequest {
+                to: "628111222333".to_owned(),
+                content: Some("valid 0m".to_owned()),
+                validity_period_mins: Some(0),
+                ..Default::default()
+            },
+            "alice",
+            "secret123",
+        ))
+        .await
+        .expect_err("validity_period_mins=0 must be rejected");
+    assert_eq!(zero_err.code(), Code::InvalidArgument);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if harness.captured_submits.lock().await.len() >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for SubmitSm captures"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let captured = harness.captured_submits.lock().await;
+    let vps: Vec<&str> = captured
+        .iter()
+        .map(|p| p.validity_period.as_str())
+        .collect();
+    for vp in &vps {
+        assert_eq!(vp.len(), 16, "expected 16-char SMPP time, got '{vp}'");
+        assert!(vp.ends_with('R'), "expected relative SMPP time, got '{vp}'");
+    }
+    assert!(vps.contains(&"000000010000000R"), "got: {vps:?}");
+    assert!(vps.contains(&"000002000000000R"), "got: {vps:?}");
+    drop(captured);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_native_rustls_tls_handshake_and_rpc_succeeds() {
+    let cert_dir = TempDir::new().expect("cert tempdir");
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+        .expect("generate self-signed cert");
+    let cert_pem = certified.cert.pem();
+    let key_pem = certified.key_pair.serialize_pem();
+
+    let cert_path = cert_dir.path().join("server.crt");
+    let key_path = cert_dir.path().join("server.key");
+    std::fs::write(&cert_path, &cert_pem).expect("write cert");
+    std::fs::write(&key_path, &key_pem).expect("write key");
+
+    let grpc_cfg = GrpcServerConfig {
+        tls: Some(GrpcTlsConfig {
+            cert_pem_path: cert_path,
+            key_pem_path: key_path,
+        }),
+        ..Default::default()
+    };
+    let harness = TestHarness::start_with_grpc_config(grpc_cfg).await;
+
+    // 1. Connect over native TLS with our self-signed CA cert and domain name "localhost".
+    let tls_cfg = ClientTlsConfig::new()
+        .ca_certificate(Certificate::from_pem(cert_pem))
+        .domain_name("localhost");
+    let channel = Endpoint::from_shared(format!("https://127.0.0.1:{}", harness.addr.port()))
+        .expect("endpoint")
+        .tls_config(tls_cfg)
+        .expect("client tls config")
+        .connect()
+        .await
+        .expect("TLS gRPC connect");
+
+    let mut client = SmsgGatewayClient::new(channel);
+    let ping = client
+        .ping(PingRequest {})
+        .await
+        .expect("TLS ping")
+        .into_inner();
+    assert_eq!(ping.message, "Jasmin/PONG");
+
+    let sub = client
+        .submit(with_basic_auth(
+            SubmitRequest {
+                client_ref: "tls-1".to_owned(),
+                to: "628111222333".to_owned(),
+                content: Some("Hello over TLS!".to_owned()),
+                ..Default::default()
+            },
+            "alice",
+            "secret123",
+        ))
+        .await
+        .expect("TLS submit")
+        .into_inner();
+    assert!(!sub.message_id.is_empty());
+
+    // 2. Plaintext client attempting to speak HTTP/2 to the TLS port must fail.
+    let plain_res = async {
+        let mut plain_client = SmsgGatewayClient::connect(format!("http://{}", harness.addr))
+            .await
+            .map_err(|e| e.to_string())?;
+        plain_client
+            .ping(PingRequest {})
+            .await
+            .map_err(|e| e.to_string())
+    }
+    .await;
+    assert!(
+        plain_res.is_err(),
+        "plaintext RPC to TLS gRPC server must fail"
+    );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_trusted_proxy_xff_isolation_vs_untrusted_spoofing_ignored() {
+    // Part A: Untrusted proxy (default trusted_proxies = []).
+    // Spoofing x-forwarded-for must NOT bypass per-IP auth lockout on 127.0.0.1.
+    let untrusted_harness = TestHarness::start().await;
+    let mut untrusted_client = untrusted_harness.client().await;
+
+    for _ in 0..25 {
+        let mut req = with_header_auth(BalanceRequest {}, "ghost-probe", "badpw");
+        req.metadata_mut().insert(
+            "x-forwarded-for",
+            MetadataValue::from_static("198.51.100.10"),
+        );
+        let err = untrusted_client
+            .get_balance(req)
+            .await
+            .expect_err("unknown user must fail");
+        assert_eq!(err.code(), Code::Unauthenticated);
+    }
+
+    // Even with a DIFFERENT spoofed x-forwarded-for and valid credentials, 127.0.0.1 is locked out.
+    let mut spoofed_valid = with_header_auth(BalanceRequest {}, "alice", "secret123");
+    spoofed_valid.metadata_mut().insert(
+        "x-forwarded-for",
+        MetadataValue::from_static("203.0.113.99"),
+    );
+    let locked_err = untrusted_client
+        .get_balance(spoofed_valid)
+        .await
+        .expect_err("untrusted x-forwarded-for must be ignored so 127.0.0.1 stays locked out");
+    assert_eq!(locked_err.code(), Code::Unauthenticated);
+    untrusted_harness.shutdown().await;
+
+    // Part B: Trusted proxy (`127.0.0.1/32`).
+    // Failing auth as client 198.51.100.10 locks out ONLY 198.51.100.10, NOT 203.0.113.20!
+    let trusted_cfg = GrpcServerConfig {
+        trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
+        ..Default::default()
+    };
+    let trusted_harness = TestHarness::start_with_grpc_config(trusted_cfg).await;
+    let mut trusted_client = trusted_harness.client().await;
+
+    for _ in 0..25 {
+        let mut req = with_header_auth(BalanceRequest {}, "ghost-probe", "badpw");
+        req.metadata_mut().insert(
+            "x-forwarded-for",
+            MetadataValue::from_static("198.51.100.10"),
+        );
+        let err = trusted_client
+            .get_balance(req)
+            .await
+            .expect_err("unknown user must fail");
+        assert_eq!(err.code(), Code::Unauthenticated);
+    }
+
+    // 198.51.100.10 itself is locked out even with valid credentials.
+    let mut locked_client_req = with_header_auth(BalanceRequest {}, "alice", "secret123");
+    locked_client_req.metadata_mut().insert(
+        "x-forwarded-for",
+        MetadataValue::from_static("198.51.100.10"),
+    );
+    let err_a = trusted_client
+        .get_balance(locked_client_req)
+        .await
+        .expect_err("locked client IP 198.51.100.10 must be rejected");
+    assert_eq!(err_a.code(), Code::Unauthenticated);
+
+    // Spoofing a clean leftmost IP in XFF (`203.0.113.20, 198.51.100.10`) still resolves to
+    // the rightmost untrusted IP `198.51.100.10` and stays locked out!
+    let mut spoof_left = with_header_auth(BalanceRequest {}, "alice", "secret123");
+    spoof_left.metadata_mut().insert(
+        "x-forwarded-for",
+        MetadataValue::from_static("203.0.113.20, 198.51.100.10"),
+    );
+    let err_spoof = trusted_client
+        .get_balance(spoof_left)
+        .await
+        .expect_err("rightmost untrusted IP 198.51.100.10 must still be locked out");
+    assert_eq!(err_spoof.code(), Code::Unauthenticated);
+
+    // Legitimate other client `203.0.113.20` behind the same trusted proxy succeeds!
+    let mut clean_client_req = with_header_auth(BalanceRequest {}, "alice", "secret123");
+    clean_client_req.metadata_mut().insert(
+        "x-forwarded-for",
+        MetadataValue::from_static("203.0.113.20"),
+    );
+    let ok_bal = trusted_client
+        .get_balance(clean_client_req)
+        .await
+        .expect("distinct client IP behind trusted proxy must succeed")
+        .into_inner();
+    assert!((ok_bal.balance.unwrap() - 1000.0).abs() < 1e-6);
+
+    trusted_harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_max_decoding_message_size_rejects_oversized_request() {
+    let grpc_cfg = GrpcServerConfig {
+        max_decoding_message_size: 256,
+        ..Default::default()
+    };
+    let harness = TestHarness::start_with_grpc_config(grpc_cfg).await;
+    let mut client = harness.client().await;
+
+    // Small payload fits under 256 bytes.
+    client
+        .submit(with_basic_auth(
+            SubmitRequest {
+                to: "628111222333".to_owned(),
+                content: Some("short".to_owned()),
+                ..Default::default()
+            },
+            "alice",
+            "secret123",
+        ))
+        .await
+        .expect("small submit should succeed");
+
+    // Oversized payload (> 256 bytes) is rejected by tonic decoding limit.
+    let err = client
+        .submit(with_basic_auth(
+            SubmitRequest {
+                to: "628111222333".to_owned(),
+                content: Some("A".repeat(1024)),
+                ..Default::default()
+            },
+            "alice",
+            "secret123",
+        ))
+        .await
+        .expect_err("oversized request must be rejected");
+    assert_eq!(err.code(), Code::OutOfRange);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_tls_missing_cert_file_returns_error() {
+    let dir = TempDir::new().expect("tempdir");
+    let engine = GatewayEngine::open(dir.path(), EngineConfig::default())
+        .await
+        .expect("open engine");
+    let listener =
+        bind_reuseport_listener(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind grpc");
+    let cfg = GrpcServerConfig {
+        tls: Some(GrpcTlsConfig {
+            cert_pem_path: dir.path().join("does-not-exist.crt"),
+            key_pem_path: dir.path().join("does-not-exist.key"),
+        }),
+        ..Default::default()
+    };
+    let cancel = CancellationToken::new();
+    let err = serve_grpc_listener_with_config(listener, Arc::clone(&engine), cfg, cancel)
+        .await
+        .expect_err("missing cert file must return error");
+    assert!(
+        err.to_string().contains("does-not-exist.crt"),
+        "unexpected error: {err}"
+    );
+    engine.shutdown().await;
 }

@@ -55,7 +55,14 @@ impl AuditLogger {
                 );
                 return None;
             }
-            match OpenOptions::new().create(true).append(true).open(path) {
+            let mut opts = OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(path) {
                 Ok(f) => Some(f),
                 Err(err) => {
                     warn!(
@@ -185,6 +192,17 @@ mod tests {
         logger2.record(sample_event(3));
         let raw2 = std::fs::read_to_string(&log_path).expect("read audit log after reopen");
         assert_eq!(raw2.lines().count(), 3);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&log_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "audit log must be created with 0600 perms");
+        }
     }
 
     #[test]

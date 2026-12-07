@@ -435,7 +435,162 @@ mod tests {
         assert_eq!(m2.iter().collect::<Vec<_>>(), vec![1, 2]);
 
         let m3 = trie.lookup("+62811");
-        assert!(m3.is_empty());
+        assert_eq!(m3.iter().collect::<Vec<_>>(), vec![1, 2, 3]);
+
+        // Double '+' or non-digit after '+' does not match
+        assert!(trie.lookup("++62811").is_empty());
+        assert!(trie.lookup("+abc").is_empty());
+    }
+
+    #[test]
+    fn plus_prefixed_destination_matches_digit_trie_and_prefix_list() {
+        let c1 = Cid::new("smpp_01").unwrap();
+        let c2 = Cid::new("smpp_02").unwrap();
+
+        // Route 100: primary-indexed DigitTrie via PrefixList(["628"])
+        // Route 50: residual PrefixList(["65", "+44"]) with User primary index
+        let routes = vec![
+            MtRoute {
+                order: 100,
+                filters: vec![FilterDef::PrefixList(vec!["628".into()])],
+                kind: MtRouteKind::Static(c1.clone()),
+                rate: Money::ZERO,
+            },
+            MtRoute {
+                order: 50,
+                filters: vec![
+                    FilterDef::User(Uid::new("u1").unwrap()),
+                    FilterDef::PrefixList(vec!["65".into(), "+44".into()]),
+                ],
+                kind: MtRouteKind::Static(c2.clone()),
+                rate: Money::ZERO,
+            },
+        ];
+        let table = CompiledTable::compile(routes.clone()).unwrap();
+
+        let mut mt = sample_mt();
+        mt.destination_addr = CompactString::new("+628111234567");
+        let ctx = FilterContext::from_mt(&mt);
+        assert_eq!(table.resolve(&ctx).unwrap().order, 100);
+        assert_eq!(resolve_naive(&routes, &ctx).unwrap().order, 100);
+
+        mt.destination_addr = CompactString::new("+6591234567");
+        let ctx2 = FilterContext::from_mt(&mt);
+        assert_eq!(table.resolve(&ctx2).unwrap().order, 50);
+        assert_eq!(resolve_naive(&routes, &ctx2).unwrap().order, 50);
+
+        mt.destination_addr = CompactString::new("+447700900123");
+        let ctx3 = FilterContext::from_mt(&mt);
+        assert_eq!(table.resolve(&ctx3).unwrap().order, 50);
+        assert_eq!(resolve_naive(&routes, &ctx3).unwrap().order, 50);
+
+        // Non-plus destination does not match explicit "+44" prefix
+        mt.destination_addr = CompactString::new("447700900123");
+        let ctx4 = FilterContext::from_mt(&mt);
+        assert!(table.resolve(&ctx4).is_none());
+        assert!(resolve_naive(&routes, &ctx4).is_none());
+    }
+
+    #[test]
+    fn short_message_filter_decodes_ucs2_and_gsm7() {
+        let c_ar = Cid::new("smpp_01").unwrap();
+        let c_fa = Cid::new("smpp_02").unwrap();
+        let c_gsm = Cid::new("smpp_03").unwrap();
+
+        let routes = vec![
+            // Primary-indexed ShortMessage regex for UTF-16BE Arabic
+            MtRoute {
+                order: 100,
+                filters: vec![FilterDef::ShortMessage("مرحبا.*OTP".into())],
+                kind: MtRouteKind::Static(c_ar),
+                rate: Money::ZERO,
+            },
+            // Residual ShortMessage regex (User primary index) for UTF-16BE Persian
+            MtRoute {
+                order: 90,
+                filters: vec![
+                    FilterDef::User(Uid::new("u1").unwrap()),
+                    FilterDef::ShortMessage("سلام.*456".into()),
+                ],
+                kind: MtRouteKind::Static(c_fa),
+                rate: Money::ZERO,
+            },
+            // GSM-7 special characters: '@' (0x00), '$' (0x02), '_' (0x11), '€' (0x1B 0x65)
+            MtRoute {
+                order: 80,
+                filters: vec![FilterDef::ShortMessage(r"@user \$10_€5".into())],
+                kind: MtRouteKind::Static(c_gsm),
+                rate: Money::ZERO,
+            },
+        ];
+        let table = CompiledTable::compile(routes.clone()).unwrap();
+
+        // 1. Arabic UTF-16BE (data_coding = 8)
+        let mut mt_ar = sample_mt();
+        mt_ar.data_coding = 8;
+        mt_ar.short_message = smsg_sms::coding::encode_text("مرحبا OTP 123", 8).unwrap();
+        let ctx_ar = FilterContext::from_mt(&mt_ar);
+        assert_eq!(table.resolve(&ctx_ar).unwrap().order, 100);
+        assert_eq!(resolve_naive(&routes, &ctx_ar).unwrap().order, 100);
+
+        // 2. Persian Flash UCS-2 (data_coding = 0x18)
+        let mut mt_fa = sample_mt();
+        mt_fa.data_coding = 0x18;
+        mt_fa.short_message = smsg_sms::coding::encode_text("سلام کد 456", 0x18).unwrap();
+        let ctx_fa = FilterContext::from_mt(&mt_fa);
+        assert_eq!(table.resolve(&ctx_fa).unwrap().order, 90);
+        assert_eq!(resolve_naive(&routes, &ctx_fa).unwrap().order, 90);
+
+        // 3. GSM-7 special characters (data_coding = 0)
+        let mut mt_gsm = sample_mt();
+        mt_gsm.data_coding = 0;
+        mt_gsm.short_message = smsg_sms::coding::encode_text("@user $10_€5", 0).unwrap();
+        assert_eq!(mt_gsm.short_message[0], 0x00); // '@' in GSM-7
+        let ctx_gsm = FilterContext::from_mt(&mt_gsm);
+        assert_eq!(table.resolve(&ctx_gsm).unwrap().order, 80);
+        assert_eq!(resolve_naive(&routes, &ctx_gsm).unwrap().order, 80);
+    }
+
+    #[test]
+    fn time_interval_supports_midnight_wrap() {
+        let night_filter = FilterDef::TimeInterval {
+            start: NaiveTime::from_hms_opt(22, 0, 0).unwrap(),
+            end: NaiveTime::from_hms_opt(6, 0, 0).unwrap(),
+        };
+        let route = MtRoute {
+            order: 50,
+            filters: vec![night_filter.clone()],
+            kind: MtRouteKind::Static(Cid::new("smpp_01").unwrap()),
+            rate: Money::ZERO,
+        };
+        let table = CompiledTable::compile(vec![route]).unwrap();
+
+        let cases = [
+            ((21, 59, 59), false),
+            ((22, 0, 0), true),
+            ((23, 30, 0), true),
+            ((0, 0, 0), true),
+            ((3, 15, 0), true),
+            ((6, 0, 0), true),
+            ((6, 0, 1), false),
+            ((12, 0, 0), false),
+        ];
+
+        for ((h, m, s), expected) in cases {
+            let mut mt = sample_mt();
+            mt.datetime = Utc.with_ymd_and_hms(2026, 12, 5, h, m, s).unwrap();
+            let ctx = FilterContext::from_mt(&mt);
+            assert_eq!(
+                eval_filter(&night_filter, &ctx),
+                expected,
+                "eval_filter mismatch at {h:02}:{m:02}:{s:02}"
+            );
+            assert_eq!(
+                table.resolve(&ctx).is_some(),
+                expected,
+                "CompiledTable mismatch at {h:02}:{m:02}:{s:02}"
+            );
+        }
     }
 
     #[test]
@@ -750,9 +905,47 @@ mod tests {
         assert_eq!(bill.early_per_part, Money::from_micros(25_000));
         assert_eq!(bill.late_per_part, Money::from_micros(75_000));
         assert_eq!(bill.upfront_charge(), Money::from_micros(75_000));
+        assert_eq!(bill.early_charge(), Money::from_micros(75_000));
+        assert_eq!(bill.late_charge(), Money::from_micros(225_000));
         assert_eq!(bill.settlement_per_part(), Money::from_micros(75_000));
         assert_eq!(bill.total_required_balance(), Money::from_micros(300_000));
+        assert_eq!(bill.total_charge(), Money::from_micros(300_000));
+        assert_eq!(
+            bill.early_charge() + bill.late_charge(),
+            bill.total_charge()
+        );
         assert_eq!(bill.decrement_sms_count, 3);
+
+        // Odd per-part rate & 33% early split: early_charge + late_charge == total_charge
+        let odd_rate = Money::from_micros(333_333);
+        let odd_quotas = MtQuotas {
+            balance: Some(Money::from_micros(10_000_000)),
+            early_decrement_percent: Some(33),
+            submit_sm_count: Some(10),
+            ..Default::default()
+        };
+        let odd_bill = calculate_bill(odd_rate, &odd_quotas, 5, true);
+        assert_eq!(
+            odd_bill.early_charge() + odd_bill.late_charge(),
+            odd_bill.total_charge()
+        );
+        assert_eq!(odd_bill.total_charge(), Money::from_micros(333_333 * 5));
+        assert_eq!(
+            odd_bill.late_charge(),
+            odd_bill.settlement_per_part().checked_mul_parts(5).unwrap()
+        );
+
+        // 100% upfront (early_decrement_percent = None) -> late_charge is ZERO
+        let full_upfront_quotas = MtQuotas {
+            balance: Some(Money::from_micros(5_000_000)),
+            early_decrement_percent: None,
+            submit_sm_count: Some(10),
+            ..Default::default()
+        };
+        let full_bill = calculate_bill(rate, &full_upfront_quotas, 2, true);
+        assert_eq!(full_bill.early_charge(), Money::from_micros(200_000));
+        assert_eq!(full_bill.late_charge(), Money::ZERO);
+        assert_eq!(full_bill.total_charge(), Money::from_micros(200_000));
 
         // Zero rate still decrements submit_sm_count
         let zero_rate = calculate_bill(Money::ZERO, &quotas, 2, true);
@@ -914,12 +1107,10 @@ mod tests {
                     end: NaiveDate::from_ymd_opt(2026, 12, hi).unwrap(),
                 }
             }),
-            (0u32..24, 0u32..24).prop_map(|(a, b)| {
-                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                FilterDef::TimeInterval {
-                    start: NaiveTime::from_hms_opt(lo, 0, 0).unwrap(),
-                    end: NaiveTime::from_hms_opt(hi, 59, 59).unwrap(),
-                }
+            // Generate both normal (start <= end) and midnight-wrapping (start > end) intervals
+            (0u32..24, 0u32..24).prop_map(|(start_h, end_h)| FilterDef::TimeInterval {
+                start: NaiveTime::from_hms_opt(start_h, 0, 0).unwrap(),
+                end: NaiveTime::from_hms_opt(end_h, 59, 59).unwrap(),
             }),
             prop::collection::vec(
                 prop_oneof![
@@ -1043,6 +1234,8 @@ mod tests {
                 Just(Bytes::from_static(b"OTP 1234")),
                 Just(Bytes::from_static(b"Hello world 1234")),
                 Just(Bytes::from_static(b"STOP")),
+                Just(Bytes::from_static(&[0x00, b'O', 0x00, b'T', 0x00, b'P'])),
+                Just(Bytes::from_static(&[0x00, b'O', b'T', b'P', 0x1B, 0x65])),
                 Just(Bytes::from_static(&[0xFF, 0xFE, b'O', b'T', b'P'])),
                 Just(Bytes::from_static(b"")),
             ],

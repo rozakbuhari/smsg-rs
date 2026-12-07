@@ -11,11 +11,13 @@ use smsg_smpp::{
     BindRequest, CommandId, CommandStatus, DeliverSmResp, Pdu, PduBody, PduHeader, SmppCodec,
     SubmitSm,
 };
+use smsg_sms::{encode_gsm0338_unpacked, encode_text};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::codec::{Decoder, Encoder};
+use tracing::warn;
 
 const WRITE_COALESCE_BATCH: usize = 256;
 const IO_BUF_CAPACITY: usize = 64 * 1024;
@@ -230,7 +232,15 @@ async fn run_single_bind(
         let mut rcodec = SmppCodec::default();
 
         loop {
-            while let Ok(Some(pdu)) = rcodec.decode(&mut read_buf) {
+            loop {
+                let pdu = match rcodec.decode(&mut read_buf) {
+                    Ok(Some(pdu)) => pdu,
+                    Ok(None) => break,
+                    Err(codec_err) => {
+                        warn!(error = %codec_err, "esme loadgen decode error; terminating bind reader");
+                        return (ok, err, dlrs, latencies_us);
+                    }
+                };
                 match pdu.header.command_id {
                     CommandId::SubmitSmResp => {
                         let slot = (pdu.header.sequence_number as usize) & ring_mask;
@@ -297,7 +307,13 @@ async fn run_single_bind(
     // Sender loop.
     let source_addr = CompactString::from(config.source_addr.as_str());
     let dest_addr = CompactString::from(config.dest_addr.as_str());
-    let short_message = Bytes::from(config.message.into_bytes());
+    let (data_coding, short_message) = match encode_gsm0338_unpacked(&config.message, false) {
+        Ok(gsm7) => (0u8, Bytes::from(gsm7)),
+        Err(_) => (
+            8u8,
+            encode_text(&config.message, 8).unwrap_or_else(|_| Bytes::from(config.message.clone())),
+        ),
+    };
     let registered_delivery = u8::from(config.request_dlr);
 
     let mut seq: u32 = 2;
@@ -343,6 +359,7 @@ async fn run_single_bind(
                 source_addr: source_addr.clone(),
                 destination_addr: dest_addr.clone(),
                 registered_delivery,
+                data_coding,
                 short_message: short_message.clone(),
                 ..Default::default()
             })),

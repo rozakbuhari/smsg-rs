@@ -7,14 +7,58 @@ use smsg_core::{
     PasswordHash, SmppClientConfig, Uid, User, validate_username,
 };
 use smsg_engine::{CdrConfig, EngineConfig, GatewayEngine};
-use smsg_router::{FilterDef, MoRoute, MoRouteKind, MtRoute, MtRouteKind, WeightedTarget};
+use smsg_grpc::GrpcTlsConfig;
+use smsg_http::{HttpTlsConfig, TrustedProxies};
+use smsg_router::{
+    FilterDef, MoRoute, MoRouteKind, MtRoute, MtRouteKind, RouterError, WeightedTarget,
+};
 use smsg_smpp::SmppServerConfig;
 use smsg_sms::{DlrPduMode, SplitMethod};
-use smsg_store::{ClusterStoreConfig, ConfigStore, FilterRecord, MoRouteRecord, MtRouteRecord};
+use smsg_store::{
+    ClusterStoreConfig, ConfigStore, FilterRecord, MoRouteRecord, MtRouteRecord, NatsClientConfig,
+};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::info;
+
+/// Known insecure placeholder Admin Bearer tokens that must be rejected in production mode.
+pub const KNOWN_PLACEHOLDER_ADMIN_TOKENS: &[&str] = &[
+    "change-me-to-a-strong-random-token",
+    "REPLACE_VIA_SMSG_ADMIN_TOKEN_ENV",
+];
+
+/// Redacts any embedded userinfo (`scheme://user:pass@host` or `user:pass@host`) from a NATS URL
+/// so credentials are never written to logs.
+pub fn redact_nats_url(raw: &str) -> String {
+    let (prefix, rest) = match raw.find("://") {
+        Some(idx) => (&raw[..idx + 3], &raw[idx + 3..]),
+        None => ("", raw),
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if let Some(at_pos) = authority.rfind('@') {
+        format!("{prefix}***@{}", &rest[at_pos + 1..])
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn resolve_tls_pair(
+    section: &str,
+    cert_path: Option<&PathBuf>,
+    key_path: Option<&PathBuf>,
+) -> Result<Option<(PathBuf, PathBuf)>> {
+    let cert = cert_path.filter(|p| !p.as_os_str().is_empty());
+    let key = key_path.filter(|p| !p.as_os_str().is_empty());
+    match (cert, key) {
+        (Some(c), Some(k)) => Ok(Some((c.clone(), k.clone()))),
+        (Some(_), None) | (None, Some(_)) => {
+            bail!("{section} TLS requires both tls_cert_path and tls_key_path")
+        }
+        (None, None) => Ok(None),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -34,6 +78,9 @@ pub struct AppConfig {
     pub cluster: Option<ClusterTomlConfig>,
     #[serde(default)]
     pub security: SecurityConfig,
+    /// Optional top-level list of trusted reverse-proxy CIDRs/IPs (merged with `[security].trusted_proxies`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxies: Vec<String>,
     #[serde(default)]
     pub compat: CompatConfig,
     #[serde(default)]
@@ -60,6 +107,30 @@ pub struct HttpConfig {
     pub legacy_bind: SocketAddr,
     #[serde(default = "default_rest_bind")]
     pub rest_bind: SocketAddr,
+    /// Optional shared PEM certificate chain for Legacy and REST/v2 HTTP listeners.
+    #[serde(default, alias = "cert_path", skip_serializing_if = "Option::is_none")]
+    pub tls_cert_path: Option<PathBuf>,
+    /// Optional shared PEM private key for Legacy and REST/v2 HTTP listeners.
+    #[serde(default, alias = "key_path", skip_serializing_if = "Option::is_none")]
+    pub tls_key_path: Option<PathBuf>,
+    /// Optional per-listener PEM certificate chain override for Legacy HTTP (`:1401`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_tls_cert_path: Option<PathBuf>,
+    /// Optional per-listener PEM private key override for Legacy HTTP (`:1401`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_tls_key_path: Option<PathBuf>,
+    /// Optional per-listener PEM certificate chain override for REST/v2 HTTP (`:1402`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_tls_cert_path: Option<PathBuf>,
+    /// Optional per-listener PEM private key override for REST/v2 HTTP (`:1402`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_tls_key_path: Option<PathBuf>,
+    /// Expose `GET /metrics` on the Legacy HTTP listener (`:1401`). Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub expose_metrics: bool,
+    /// Optional dedicated listener address for `GET /metrics` & `GET /readyz` (e.g. `127.0.0.1:9100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_bind: Option<String>,
 }
 
 fn default_legacy_bind() -> SocketAddr {
@@ -75,7 +146,64 @@ impl Default for HttpConfig {
         Self {
             legacy_bind: default_legacy_bind(),
             rest_bind: default_rest_bind(),
+            tls_cert_path: None,
+            tls_key_path: None,
+            legacy_tls_cert_path: None,
+            legacy_tls_key_path: None,
+            rest_tls_cert_path: None,
+            rest_tls_key_path: None,
+            expose_metrics: true,
+            metrics_bind: None,
         }
+    }
+}
+
+impl HttpConfig {
+    pub fn legacy_tls_config(&self) -> Result<Option<HttpTlsConfig>> {
+        if let Some((cert, key)) = resolve_tls_pair(
+            "[http].legacy_tls",
+            self.legacy_tls_cert_path.as_ref(),
+            self.legacy_tls_key_path.as_ref(),
+        )? {
+            return Ok(Some(HttpTlsConfig::new(cert, key)));
+        }
+        Ok(resolve_tls_pair(
+            "[http]",
+            self.tls_cert_path.as_ref(),
+            self.tls_key_path.as_ref(),
+        )?
+        .map(|(cert, key)| HttpTlsConfig::new(cert, key)))
+    }
+
+    pub fn rest_tls_config(&self) -> Result<Option<HttpTlsConfig>> {
+        if let Some((cert, key)) = resolve_tls_pair(
+            "[http].rest_tls",
+            self.rest_tls_cert_path.as_ref(),
+            self.rest_tls_key_path.as_ref(),
+        )? {
+            return Ok(Some(HttpTlsConfig::new(cert, key)));
+        }
+        Ok(resolve_tls_pair(
+            "[http]",
+            self.tls_cert_path.as_ref(),
+            self.tls_key_path.as_ref(),
+        )?
+        .map(|(cert, key)| HttpTlsConfig::new(cert, key)))
+    }
+
+    pub fn parsed_metrics_bind(&self) -> Result<Option<SocketAddr>> {
+        let Some(raw) = self
+            .metrics_bind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        let addr = raw
+            .parse::<SocketAddr>()
+            .with_context(|| format!("invalid [http].metrics_bind '{raw}'"))?;
+        Ok(Some(addr))
     }
 }
 
@@ -149,6 +277,26 @@ impl Default for SmppServerSection {
 pub struct GrpcConfig {
     #[serde(default)]
     pub bind: Option<String>,
+    /// Optional PEM certificate chain for native gRPC TLS.
+    #[serde(default, alias = "cert_path", skip_serializing_if = "Option::is_none")]
+    pub tls_cert_path: Option<PathBuf>,
+    /// Optional PEM private key for native gRPC TLS.
+    #[serde(default, alias = "key_path", skip_serializing_if = "Option::is_none")]
+    pub tls_key_path: Option<PathBuf>,
+}
+
+impl GrpcConfig {
+    pub fn tls_config(&self) -> Result<Option<GrpcTlsConfig>> {
+        Ok(resolve_tls_pair(
+            "[grpc]",
+            self.tls_cert_path.as_ref(),
+            self.tls_key_path.as_ref(),
+        )?
+        .map(|(cert_pem_path, key_pem_path)| GrpcTlsConfig {
+            cert_pem_path,
+            key_pem_path,
+        }))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,6 +305,24 @@ pub struct ClusterTomlConfig {
     pub node_id: Option<String>,
     #[serde(default)]
     pub nats_urls: Vec<String>,
+    /// Optional NATS bearer token (overridden by `SMSG_NATS_TOKEN` env var when set and non-empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nats_token: Option<String>,
+    /// Optional NATS username (must be paired with `nats_password`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nats_username: Option<String>,
+    /// Optional NATS password (must be paired with `nats_username`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nats_password: Option<String>,
+    /// Optional path to a NATS `.creds` NKey/JWT credentials file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nats_creds_path: Option<PathBuf>,
+    /// Require TLS when connecting to NATS servers.
+    #[serde(default)]
+    pub nats_tls_enabled: bool,
+    /// Optional custom PEM CA certificate bundle for verifying NATS TLS servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nats_tls_ca_cert: Option<PathBuf>,
     #[serde(default)]
     pub postgres_url: String,
     #[serde(default = "default_stream_replicas")]
@@ -197,6 +363,12 @@ impl Default for ClusterTomlConfig {
         Self {
             node_id: None,
             nats_urls: Vec::new(),
+            nats_token: None,
+            nats_username: None,
+            nats_password: None,
+            nats_creds_path: None,
+            nats_tls_enabled: false,
+            nats_tls_ca_cert: None,
             postgres_url: String::new(),
             stream_replicas: default_stream_replicas(),
             lease_ttl_secs: default_lease_ttl_secs(),
@@ -209,6 +381,35 @@ impl Default for ClusterTomlConfig {
 }
 
 impl ClusterTomlConfig {
+    pub fn to_nats_client_config(&self) -> NatsClientConfig {
+        NatsClientConfig {
+            token: self
+                .nats_token
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            username: self
+                .nats_username
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            password: self
+                .nats_password
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            creds_path: self
+                .nats_creds_path
+                .clone()
+                .filter(|p| !p.as_os_str().is_empty()),
+            tls_enabled: self.nats_tls_enabled,
+            tls_ca_cert: self
+                .nats_tls_ca_cert
+                .clone()
+                .filter(|p| !p.as_os_str().is_empty()),
+        }
+    }
+
     pub fn to_store_config(&self) -> ClusterStoreConfig {
         let node_id = self
             .node_id
@@ -247,6 +448,12 @@ pub struct AdminConfig {
     pub insecure_dev_admin: bool,
     #[serde(default)]
     pub cors_allowed_origins: Vec<String>,
+    /// Optional PEM certificate chain for native Admin HTTPS.
+    #[serde(default, alias = "cert_path", skip_serializing_if = "Option::is_none")]
+    pub tls_cert_path: Option<PathBuf>,
+    /// Optional PEM private key for native Admin HTTPS.
+    #[serde(default, alias = "key_path", skip_serializing_if = "Option::is_none")]
+    pub tls_key_path: Option<PathBuf>,
 }
 
 fn default_admin_bind() -> SocketAddr {
@@ -260,7 +467,20 @@ impl Default for AdminConfig {
             token: None,
             insecure_dev_admin: false,
             cors_allowed_origins: Vec::new(),
+            tls_cert_path: None,
+            tls_key_path: None,
         }
+    }
+}
+
+impl AdminConfig {
+    pub fn tls_config(&self) -> Result<Option<HttpTlsConfig>> {
+        Ok(resolve_tls_pair(
+            "[admin]",
+            self.tls_cert_path.as_ref(),
+            self.tls_key_path.as_ref(),
+        )?
+        .map(|(cert, key)| HttpTlsConfig::new(cert, key)))
     }
 }
 
@@ -270,6 +490,10 @@ pub struct SecurityConfig {
     pub allow_private_webhooks: bool,
     #[serde(default)]
     pub allowed_webhook_cidrs: Vec<IpNet>,
+    /// Trusted reverse-proxy CIDRs or IP addresses allowed to supply client IPs via
+    /// `X-Forwarded-For` / `X-Real-IP`. Empty by default.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
     /// Optional HMAC-SHA256 shared secret for signing outbound webhooks.
     /// Overridden by `SMSG_WEBHOOK_SIGNING_SECRET` when set and non-empty.
     #[serde(default)]
@@ -292,6 +516,10 @@ pub struct CompatConfig {
     pub billing_http: bool,
     #[serde(default = "default_true")]
     pub billing_smpps: bool,
+    /// Refund upfront charges and `submit_sm_count` on permanent carrier rejection,
+    /// validity expiry, or dead-lettering (default `true`).
+    #[serde(default = "default_true")]
+    pub refund_on_permanent_failure: bool,
 }
 
 fn default_true() -> bool {
@@ -317,6 +545,7 @@ impl Default for CompatConfig {
             smpp_receipt_on_success_submit_sm_resp: false,
             billing_http: true,
             billing_smpps: true,
+            refund_on_permanent_failure: true,
         }
     }
 }
@@ -503,6 +732,10 @@ pub struct BootstrapSmppConnector {
     #[serde(default)]
     pub auto_detect_ton_npi: bool,
     #[serde(default = "default_true")]
+    pub send_more_messages_to_send: bool,
+    #[serde(default = "default_true")]
+    pub apply_ton_npi_on_unknown: bool,
+    #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
@@ -591,57 +824,69 @@ pub struct BootstrapMoRoute {
 
 impl AppConfig {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        Self::load_with_env(path, |key| std::env::var(key).ok())
+    }
+
+    pub fn load_with_env(
+        path: impl AsRef<Path>,
+        mut env_get: impl FnMut(&str) -> Option<String>,
+    ) -> Result<Self> {
         let raw = std::fs::read_to_string(path.as_ref())
             .with_context(|| format!("failed to read config file {}", path.as_ref().display()))?;
         let mut cfg: Self = toml::from_str(&raw)
             .with_context(|| format!("failed to parse TOML config {}", path.as_ref().display()))?;
 
-        if let Ok(env_tok) = std::env::var("SMSG_ADMIN_TOKEN")
+        if let Some(env_tok) = env_get("SMSG_ADMIN_TOKEN")
             && !env_tok.is_empty()
         {
             cfg.admin.token = Some(env_tok);
         }
 
-        if let Ok(env_secret) = std::env::var("SMSG_WEBHOOK_SIGNING_SECRET")
+        if let Some(env_secret) = env_get("SMSG_WEBHOOK_SIGNING_SECRET")
             && !env_secret.is_empty()
         {
             cfg.security.webhook_signing_secret = Some(env_secret);
         }
 
-        if let Ok(env_audit_path) = std::env::var("SMSG_AUDIT_LOG_PATH")
+        if let Some(env_audit_path) = env_get("SMSG_AUDIT_LOG_PATH")
             && !env_audit_path.is_empty()
         {
             cfg.logging.audit_log_path = Some(PathBuf::from(env_audit_path));
         }
 
-        if let Ok(env_cdr_jsonl) = std::env::var("SMSG_CDR_JSONL_PATH")
+        if let Some(env_cdr_jsonl) = env_get("SMSG_CDR_JSONL_PATH")
             && !env_cdr_jsonl.is_empty()
         {
             cfg.cdr.jsonl_path = Some(PathBuf::from(env_cdr_jsonl));
         }
 
-        if let Ok(env_otlp) = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+        if let Some(env_otlp) = env_get("OTEL_EXPORTER_OTLP_ENDPOINT")
             && !env_otlp.is_empty()
         {
             cfg.telemetry.otlp_endpoint = Some(env_otlp);
         }
 
-        if let Ok(env_service) = std::env::var("OTEL_SERVICE_NAME")
+        if let Some(env_service) = env_get("OTEL_SERVICE_NAME")
             && !env_service.is_empty()
         {
             cfg.telemetry.service_name = env_service;
         }
 
         if let Some(ref mut cluster) = cfg.cluster {
-            if let Ok(env_node_id) = std::env::var("SMSG_NODE_ID")
+            if let Some(env_node_id) = env_get("SMSG_NODE_ID")
                 && !env_node_id.is_empty()
             {
                 cluster.node_id = Some(env_node_id);
             }
-            if let Ok(env_pg) = std::env::var("SMSG_POSTGRES_URL")
+            if let Some(env_pg) = env_get("SMSG_POSTGRES_URL")
                 && !env_pg.is_empty()
             {
                 cluster.postgres_url = env_pg;
+            }
+            if let Some(env_nats_token) = env_get("SMSG_NATS_TOKEN")
+                && !env_nats_token.is_empty()
+            {
+                cluster.nats_token = Some(env_nats_token);
             }
         }
 
@@ -653,8 +898,22 @@ impl AppConfig {
         self.admin
             .token
             .as_deref()
+            .map(str::trim)
             .filter(|t| !t.is_empty())
             .map(ToOwned::to_owned)
+    }
+
+    /// Parses and returns all configured trusted reverse-proxy CIDRs/IPs (merging
+    /// `[security].trusted_proxies` and top-level `trusted_proxies`).
+    pub fn parsed_trusted_proxies(&self) -> Result<Vec<IpNet>> {
+        let combined = self
+            .security
+            .trusted_proxies
+            .iter()
+            .chain(self.trusted_proxies.iter());
+        let parsed = TrustedProxies::from_strings(combined)
+            .context("invalid CIDR or IP address in trusted_proxies")?;
+        Ok(parsed.as_slice().to_vec())
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -671,6 +930,19 @@ impl AppConfig {
                 if cluster.postgres_url.trim().is_empty() {
                     bail!("[cluster].postgres_url (or SMSG_POSTGRES_URL) must be non-empty");
                 }
+                let has_user = cluster
+                    .nats_username
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty());
+                let has_pass = cluster
+                    .nats_password
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty());
+                if has_user != has_pass {
+                    bail!(
+                        "[cluster].nats_username and [cluster].nats_password must both be set when using NATS user/password auth"
+                    );
+                }
             }
             other => {
                 bail!("unsupported mode '{other}': expected 'standalone' or 'cluster'");
@@ -680,10 +952,24 @@ impl AppConfig {
             addr.parse::<SocketAddr>()
                 .with_context(|| format!("invalid [grpc].bind '{addr}'"))?;
         }
-        if !self.admin.insecure_dev_admin && self.effective_admin_token().is_none() {
-            bail!(
-                "refusing to start: [admin].token (or SMSG_ADMIN_TOKEN env var) must be set unless [admin].insecure_dev_admin = true"
-            );
+        let _ = self.http.legacy_tls_config()?;
+        let _ = self.http.rest_tls_config()?;
+        let _ = self.http.parsed_metrics_bind()?;
+        let _ = self.admin.tls_config()?;
+        let _ = self.grpc.tls_config()?;
+        let _ = self.parsed_trusted_proxies()?;
+
+        if !self.admin.insecure_dev_admin {
+            let Some(token) = self.effective_admin_token() else {
+                bail!(
+                    "refusing to start: [admin].token (or SMSG_ADMIN_TOKEN env var) must be set unless [admin].insecure_dev_admin = true"
+                );
+            };
+            if KNOWN_PLACEHOLDER_ADMIN_TOKENS.contains(&token.as_str()) {
+                bail!(
+                    "refusing to start: [admin].token is set to a known placeholder value; set a strong random token (or SMSG_ADMIN_TOKEN env var) or explicitly enable [admin].insecure_dev_admin = true for local dev"
+                );
+            }
         }
         if self.smpp_server.tls_bind.is_some()
             && (self.smpp_server.cert_path.is_none() || self.smpp_server.key_path.is_none())
@@ -735,6 +1021,7 @@ impl AppConfig {
             allowed_webhook_cidrs: self.security.allowed_webhook_cidrs.clone(),
             log_privacy: self.logging.log_privacy,
             jasmin_rest_quirks: self.compat.jasmin_rest_quirks,
+            refund_on_permanent_failure: self.compat.refund_on_permanent_failure,
             webhook_signing_secret: self
                 .security
                 .webhook_signing_secret
@@ -845,6 +1132,8 @@ impl AppConfig {
                 cfg.dlr_msgid_base =
                     DlrMsgIdBase::from_u8(c.dlr_msgid_base).unwrap_or(DlrMsgIdBase::Same);
                 cfg.auto_detect_ton_npi = c.auto_detect_ton_npi;
+                cfg.send_more_messages_to_send = c.send_more_messages_to_send;
+                cfg.apply_ton_npi_on_unknown = c.apply_ton_npi_on_unknown;
                 cfg.enabled = c.enabled;
                 engine.config_store.upsert_smpp_connector(&cfg).await?;
                 seeded += 1;
@@ -1042,7 +1331,18 @@ impl AppConfig {
                 filters: r.filters.clone(),
                 kind,
             };
-            route.validate()?;
+            match route.validate() {
+                Ok(()) => {}
+                Err(RouterError::MixedFailoverConnectors) if route.order > 0 => {}
+                Err(RouterError::MixedFailoverConnectors) => {
+                    return Err(RouterError::InvalidOrder {
+                        order: 0,
+                        reason: "order 0 is strictly reserved for Default routes",
+                    }
+                    .into());
+                }
+                Err(err) => return Err(err.into()),
+            }
             engine
                 .config_store
                 .upsert_mo_route(&MoRouteRecord {

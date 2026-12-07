@@ -1912,7 +1912,10 @@
     $("smpp-host").value = cfg.host || "127.0.0.1";
     $("smpp-port").value = cfg.port ?? 2775;
     $("smpp-username").value = cfg.username || "";
-    $("smpp-password").value = cfg.password || "";
+    $("smpp-password").value = "";
+    $("smpp-password").placeholder = (existing && cfg.password_set)
+      ? "•••••••• (leave blank to keep)"
+      : "password";
     $("smpp-bind-mode").value = cfg.bind_mode || "transceiver";
     $("smpp-binds").value = cfg.binds ?? 1;
     $("smpp-max-window").value = cfg.max_window ?? 256;
@@ -1937,31 +1940,55 @@
       return;
     }
     const existing = editingSmppCid ? cachedSmppConnectors.find((c) => c.cid === editingSmppCid) : null;
-    const base = existing ? Object.assign(defaultSmppConfig(cid), existing) : defaultSmppConfig(cid);
-    const existingTls = (existing && existing.tls) ? Object.assign({}, existing.tls) : base.tls;
-
-    const payload = Object.assign({}, base, {
-      cid,
-      host: $("smpp-host").value.trim(),
-      port: Number.parseInt($("smpp-port").value, 10) || 2775,
-      username: $("smpp-username").value,
-      password: $("smpp-password").value,
-      bind_mode: $("smpp-bind-mode").value,
-      binds: Number.parseInt($("smpp-binds").value, 10) || 1,
-      max_window: Number.parseInt($("smpp-max-window").value, 10) || 256,
-      submit_throughput: Number($("smpp-throughput").value) || 0.0,
-      source_addr: $("smpp-source-addr").value.trim() || null,
-      source_addr_ton: Number.parseInt($("smpp-src-ton").value, 10) || 0,
-      source_addr_npi: Number.parseInt($("smpp-src-npi").value, 10) || 0,
-      dest_addr_ton: Number.parseInt($("smpp-dst-ton").value, 10) || 0,
-      dest_addr_npi: Number.parseInt($("smpp-dst-npi").value, 10) || 0,
-      auto_detect_ton_npi: $("smpp-auto-ton-npi").checked,
-      tls: Object.assign({}, existingTls, { enabled: $("smpp-tls-enabled").checked }),
-      enabled: $("smpp-enabled").checked,
-    });
+    const password = $("smpp-password").value;
 
     try {
-      await api("POST", "/admin/connectors/smpp", payload);
+      if (existing) {
+        const existingTls = existing.tls ? Object.assign({}, existing.tls) : { enabled: false };
+        const patchPayload = {
+          host: $("smpp-host").value.trim(),
+          port: Number.parseInt($("smpp-port").value, 10) || 2775,
+          username: $("smpp-username").value,
+          bind_mode: $("smpp-bind-mode").value,
+          binds: Number.parseInt($("smpp-binds").value, 10) || 1,
+          max_window: Number.parseInt($("smpp-max-window").value, 10) || 256,
+          submit_throughput: Number($("smpp-throughput").value) || 0.0,
+          source_addr: $("smpp-source-addr").value.trim() || null,
+          source_addr_ton: Number.parseInt($("smpp-src-ton").value, 10) || 0,
+          source_addr_npi: Number.parseInt($("smpp-src-npi").value, 10) || 0,
+          dest_addr_ton: Number.parseInt($("smpp-dst-ton").value, 10) || 0,
+          dest_addr_npi: Number.parseInt($("smpp-dst-npi").value, 10) || 0,
+          auto_detect_ton_npi: $("smpp-auto-ton-npi").checked,
+          tls: Object.assign({}, existingTls, { enabled: $("smpp-tls-enabled").checked }),
+          enabled: $("smpp-enabled").checked,
+        };
+        if (password) {
+          patchPayload.password = password;
+        }
+        await api("PATCH", "/admin/connectors/smpp/" + encodeURIComponent(cid), patchPayload);
+      } else {
+        const base = defaultSmppConfig(cid);
+        const payload = Object.assign({}, base, {
+          cid,
+          host: $("smpp-host").value.trim(),
+          port: Number.parseInt($("smpp-port").value, 10) || 2775,
+          username: $("smpp-username").value,
+          password,
+          bind_mode: $("smpp-bind-mode").value,
+          binds: Number.parseInt($("smpp-binds").value, 10) || 1,
+          max_window: Number.parseInt($("smpp-max-window").value, 10) || 256,
+          submit_throughput: Number($("smpp-throughput").value) || 0.0,
+          source_addr: $("smpp-source-addr").value.trim() || null,
+          source_addr_ton: Number.parseInt($("smpp-src-ton").value, 10) || 0,
+          source_addr_npi: Number.parseInt($("smpp-src-npi").value, 10) || 0,
+          dest_addr_ton: Number.parseInt($("smpp-dst-ton").value, 10) || 0,
+          dest_addr_npi: Number.parseInt($("smpp-dst-npi").value, 10) || 0,
+          auto_detect_ton_npi: $("smpp-auto-ton-npi").checked,
+          tls: Object.assign({}, base.tls, { enabled: $("smpp-tls-enabled").checked }),
+          enabled: $("smpp-enabled").checked,
+        });
+        await api("POST", "/admin/connectors/smpp", payload);
+      }
       closeModal("smpp-modal");
       showToast((existing ? "Updated" : "Created") + " SMPP connector " + cid, "ok");
       await loadOverview();

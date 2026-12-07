@@ -4,10 +4,10 @@
 
 | Surface | Default Port | Protocol | Auth |
 |---|---|---|---|
-| **Legacy HTTP API** | `:1401` | HTTP/1.1 | `username` & `password` query/form/JSON fields |
-| **REST & Modern v2 API** | `:1402` | HTTP/1.1 & HTTP/2 | HTTP Basic (REST) / Basic or Bearer (`v2`) |
-| **gRPC v2 API** | `:50051` | gRPC (HTTP/2) | `authorization: Basic ...` or `x-username` + `x-password` metadata |
-| **Admin REST API** | `127.0.0.1:8991` | HTTP/1.1 | `Authorization: Bearer <token>` (constant-time comparison) |
+| **Legacy HTTP API** | `:1401` | HTTP/1.1 (optional native TLS) | `username` & `password` query/form/JSON fields |
+| **REST & Modern v2 API** | `:1402` | HTTP/1.1 & HTTP/2 (optional native TLS) | HTTP Basic (REST) / Basic or Bearer (`v2`) |
+| **gRPC v2 API** | `:50051` | gRPC / HTTP/2 (optional native TLS) | `authorization: Basic ...` or `x-username` + `x-password` metadata |
+| **Admin REST API** | `127.0.0.1:8991` | HTTP/1.1 (optional native TLS) | `Authorization: Bearer <token>` (constant-time comparison) |
 | **SMPP Server** | `:2775` (TLS `:2776`) | SMPP v3.4 / v5.0 | `bind_transceiver` / `bind_transmitter` / `bind_receiver` |
 
 ---
@@ -19,8 +19,9 @@ Drop-in compatible with Jasmin's HTTP API.
 | Endpoint | Method | Description |
 |---|---|---|
 | `/` | `GET` | Returns crate version string |
-| `/ping` | `GET` | Health check (`200 OK`, body `Jasmin/PONG`) |
-| `/metrics` | `GET` | Prometheus text exposition (40 Jasmin `httpapi_*`/`smppsapi_*`/`smppc_*` + 8 `smsg_*` metrics) |
+| `/ping` | `GET` | Liveness check (`200 OK`, body `Jasmin/PONG`) |
+| `/readyz` | `GET` | Readiness check (`200 OK` when store/PG/NATS backends are ready; `503 Service Unavailable` when degraded — used by Kubernetes `readinessProbe`) |
+| `/metrics` | `GET` | Prometheus text exposition (Jasmin `httpapi_*`/`smppsapi_*`/`smppc_*` + `smsg_*` metrics; block externally on public proxies!) |
 | `/balance` | `GET` | Returns `{"balance": <float\|"ND">, "sms_count": <u64\|"ND">}` |
 | `/rate` | `GET` | Dry-run routing & pricing (`{"unit_rate": <float>, "submit_sm_count": <int>}`) |
 | `/send` | `GET`, `POST` | Submit MT SMS (`text/plain`: `Success "<uuid>"` or `Error "<reason>"`) |
@@ -186,9 +187,10 @@ When configured, the Admin router handles `OPTIONS` preflight requests (`204 No 
 | **Live Stats** | `GET /admin/stats`, `GET /admin/stats/users`, `GET /admin/stats/users/{uid}`, `GET /admin/stats/connectors/{cid}`, `GET /admin/stats/smpps` |
 | **Operations** | `GET /admin/audit`, `GET /admin/cluster`, `GET/DELETE /admin/dlq`, `POST /admin/dlq/{id}/replay` |
 
-### Partial `PATCH` Semantics
+### Partial `PATCH` Semantics & Credential Redaction
+- **Credential redaction**: `GET /admin/users{,/:uid}` omits stored password hashes, and `GET /admin/connectors/smpp{,/:cid}` redacts carrier `password` to a boolean `password_set` indicator (never returning plaintext carrier passwords to the API or Web UI).
 - `PATCH /admin/users/{uid}` updates only the supplied top-level/nested fields (`gid`, `username`, `password`, `enabled`, `mt.{authorizations,value_filters,defaults,quotas}`, `smpps.{bind,ip_allowlist,max_bindings}`) while preserving live in-memory ledger quotas unless `mt.quotas` fields are explicitly sent. Sending explicit `null` for an optional field (e.g. `{"mt": {"quotas": {"submit_sm_count": null}}}`) clears it to unlimited.
-- `PATCH /admin/connectors/smpp/{cid}` updates any subset of `SmppClientConfig` fields (including `host`, `port`, `binds`, `max_window`, `tls`, `submit_throughput`, `auto_detect_ton_npi`, `log_privacy`, `enabled`, timeouts, and TON/NPI defaults) and reloads the live snapshot.
+- `PATCH /admin/connectors/smpp/{cid}` updates any subset of `SmppClientConfig` fields — including `host`, `port`, `binds`, `max_window`, `tls`, `submit_throughput`, `auto_detect_ton_npi`, `apply_ton_npi_on_unknown` (default `true`, applies connector TON/NPI defaults when an ESME sends `(0, 0)` UNKNOWN), `send_more_messages_to_send` (default `true`, set `false` to omit optional `0x0426` TLV on multipart submits for carriers returning `ESME_ROPTPARNOTALLWD`), `log_privacy`, `enabled`, timeouts, and TON/NPI defaults — and reloads the live snapshot.
 
 ### `QuotaThreshold` Filter
 `FilterDef::QuotaThreshold` matches an MT message when the submitting user's live ledger quotas satisfy every specified upper bound (`<=`):
@@ -264,14 +266,14 @@ curl -s -X POST http://127.0.0.1:8991/admin/users/u1/quotas \
   -H "Content-Type: application/json" \
   -d '{"AdjustBalance": 50000000}'
 
-# Inspect or partially patch an SMPP connector (e.g. enable auto_detect_ton_npi)
+# Inspect or partially patch an SMPP connector (e.g. TON/NPI & optional TLV toggles)
 curl -s http://127.0.0.1:8991/admin/connectors/smpp/carrier_a \
   -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
 
 curl -s -X PATCH http://127.0.0.1:8991/admin/connectors/smpp/carrier_a \
   -H "Authorization: Bearer $SMSG_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"submit_throughput": 200.0, "auto_detect_ton_npi": true}'
+  -d '{"submit_throughput": 200.0, "auto_detect_ton_npi": true, "apply_ton_npi_on_unknown": true, "send_more_messages_to_send": false}'
 
 # Inspect a single HTTP connector, filter, or route
 curl -s http://127.0.0.1:8991/admin/connectors/http/mo_hook \
@@ -340,3 +342,19 @@ curl -s http://127.0.0.1:8991/admin/stats/smpps \
     --password secret \
     --binds 2 --window 64 --duration-secs 5 --dlr
   ```
+
+---
+
+## 7. Outbound Webhooks, Billing & Transport Configuration Notes
+
+- **Outbound DLR/MO Webhook Retries**:
+  - A callback is considered delivered when the target returns HTTP `2xx` with body containing `ACK/Jasmin` (response bodies are strictly byte-capped to prevent OOM/log flooding).
+  - **Permanent `4xx` responses** (all `4xx` status codes **except** retryable `408 Request Timeout` and `429 Too Many Requests`) immediately stop the retry loop.
+  - **`5xx`, `408`, `429`, non-ACK `2xx`, and network/timeout errors** retry up to `dlr_max_retries` / `mo_max_retries` (default `3`, `30s` interval).
+  - SSRF validation is enforced atomically inside DNS resolution (blocking loopback, RFC1918, link-local, CGNAT, and special-use IPv4/IPv6 ranges unless explicitly allowed via `[security].allow_private_webhooks` or `[security].allowed_webhook_cidrs`).
+  - When `[security].webhook_signing_secret` (or `SMSG_WEBHOOK_SIGNING_SECRET`) is set, outbound DLR, MO, interceptor, and batch callbacks include `X-Smsg-Timestamp` and `X-Smsg-Signature` (HMAC-SHA256).
+- **Permanent Failure Refunds (`[compat].refund_on_permanent_failure`)**:
+  - Defaults to `true`: upfront charges and `submit_sm_count` decrements are automatically refunded when an upstream carrier permanently rejects a message (e.g. `ESME_RINVDSTADR`), validity expires, or a message is dead-lettered. Set `refund_on_permanent_failure = false` only if legacy Jasmin no-refund billing behavior is required.
+- **Native TLS & NATS Auth/TLS**:
+  - All server listeners support native `rustls` TLS via PEM certificate/key paths in `smsg.toml` (`[http]`, `[admin]`, `[grpc]`, and `[smpp_server]`).
+  - Cluster NATS connections support structured auth and TLS under `[cluster]` (`nats_token` / `SMSG_NATS_TOKEN`, `nats_username`/`nats_password`, `nats_creds_path`, `nats_tls_enabled`, `nats_tls_ca_cert`) instead of embedding credentials in `nats_urls`. See [config/smsg.example.toml](../config/smsg.example.toml).

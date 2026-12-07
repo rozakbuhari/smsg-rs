@@ -3,7 +3,7 @@ mod migrate;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use config::AppConfig;
+use config::{AppConfig, redact_nats_url};
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::Resource;
@@ -11,7 +11,15 @@ use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 use smsg_core::PasswordHash;
 use smsg_engine::GatewayEngine;
-use smsg_http::{admin_router_with_cors, bind_reuseport_listener, legacy_router, rest_router};
+use smsg_grpc::{
+    GrpcServerConfig, bind_reuseport_listener as bind_grpc_reuseport_listener,
+    serve_grpc_listener_with_config,
+};
+use smsg_http::{
+    HttpServerOptions, bind_reuseport_listener, build_admin_router_with_options,
+    build_legacy_router_with_options, build_metrics_router, build_rest_router_with_options,
+    load_tls_server_config, serve_http,
+};
 use smsg_sim::{
     EsmeLoadConfig, GrpcLoadConfig, HttpLoadConfig, SmscSimConfig, SmscSimulator, WebhookSink,
     run_esme_load, run_grpc_load, run_http_load,
@@ -187,7 +195,26 @@ enum MigrateCommands {
 #[derive(Subcommand)]
 enum UserCommands {
     /// Hash a plaintext password with Argon2id (PHC format).
-    HashPassword { plain: String },
+    HashPassword {
+        /// Plaintext password (prefer `--stdin` to avoid leaking secrets in argv/shell history).
+        #[arg(required_unless_present = "stdin", conflicts_with = "stdin")]
+        plain: Option<String>,
+        /// Read plaintext password from stdin (trims trailing CR/LF).
+        #[arg(long, default_value_t = false)]
+        stdin: bool,
+    },
+}
+
+fn read_password_from_reader<R: std::io::BufRead>(mut reader: R) -> Result<String> {
+    let mut buf = String::new();
+    reader
+        .read_to_string(&mut buf)
+        .context("failed to read password from stdin")?;
+    let trimmed = buf.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        anyhow::bail!("password read from stdin must not be empty");
+    }
+    Ok(trimmed.to_owned())
 }
 
 #[tokio::main]
@@ -234,8 +261,13 @@ async fn main() -> Result<()> {
             }
         },
         Commands::User { user } => match user {
-            UserCommands::HashPassword { plain } => {
-                let hash = PasswordHash::hash_argon2(&plain)
+            UserCommands::HashPassword { plain, stdin } => {
+                let secret = if stdin {
+                    read_password_from_reader(std::io::stdin().lock())?
+                } else {
+                    plain.context("password argument is required unless --stdin is specified")?
+                };
+                let hash = PasswordHash::hash_argon2(&secret)
                     .map_err(|e| anyhow::anyhow!("failed to hash password: {e}"))?;
                 if let PasswordHash::Argon2id(phc) = hash {
                     println!("{phc}");
@@ -387,18 +419,25 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
 
     let engine_cfg = app_cfg.to_engine_config()?;
     let engine = if app_cfg.mode == "cluster" {
-        let cluster_cfg = app_cfg
+        let cluster_section = app_cfg
             .cluster
             .as_ref()
-            .context("mode = \"cluster\" requires [cluster] configuration")?
-            .to_store_config();
+            .context("mode = \"cluster\" requires [cluster] configuration")?;
+        let cluster_cfg = cluster_section.to_store_config();
+        let nats_cfg = cluster_section.to_nats_client_config();
+        let redacted_nats_urls: Vec<String> = cluster_cfg
+            .nats_urls
+            .iter()
+            .map(|u| redact_nats_url(u))
+            .collect();
         info!(
             node_id = %cluster_cfg.node_id,
-            nats_urls = ?cluster_cfg.nats_urls,
+            nats_urls = ?redacted_nats_urls,
+            nats_tls = nats_cfg.tls_enabled || nats_cfg.tls_ca_cert.is_some(),
             stream_replicas = cluster_cfg.stream_replicas,
             "starting GatewayEngine in cluster mode"
         );
-        GatewayEngine::open_cluster(cluster_cfg, engine_cfg)
+        GatewayEngine::open_cluster_with_nats(cluster_cfg, &nats_cfg, engine_cfg)
             .await
             .context("failed to initialize GatewayEngine in cluster mode")?
     } else {
@@ -410,20 +449,37 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
     app_cfg.apply_bootstrap(&engine).await?;
 
     let cancel = CancellationToken::new();
+    let trusted_proxies = app_cfg.parsed_trusted_proxies()?;
 
     // 1. Legacy HTTP (:1401)
     let legacy_listener = bind_reuseport_listener(app_cfg.http.legacy_bind)
         .with_context(|| format!("failed to bind legacy HTTP {}", app_cfg.http.legacy_bind))?;
-    let legacy_app = legacy_router(engine.clone());
+    let legacy_opts = HttpServerOptions {
+        trusted_proxies: trusted_proxies.clone(),
+        expose_metrics: app_cfg.http.expose_metrics,
+        ..HttpServerOptions::default()
+    };
+    let legacy_app = build_legacy_router_with_options(engine.clone(), legacy_opts);
+    let legacy_tls = app_cfg.http.legacy_tls_config()?;
+    if let Some(ref tls) = legacy_tls {
+        load_tls_server_config(tls)
+            .context("failed to load Legacy HTTP TLS certificate/private key")?;
+    }
     let legacy_cancel = cancel.clone();
     let legacy_addr = legacy_listener.local_addr()?;
-    info!(%legacy_addr, "Legacy HTTP API listening");
+    info!(
+        %legacy_addr,
+        tls = legacy_tls.is_some(),
+        expose_metrics = app_cfg.http.expose_metrics,
+        "Legacy HTTP API listening"
+    );
     let legacy_task = tokio::spawn(async move {
-        if let Err(err) = axum::serve(
+        if let Err(err) = serve_http(
             legacy_listener,
-            legacy_app.into_make_service_with_connect_info::<SocketAddr>(),
+            legacy_app,
+            legacy_tls.as_ref(),
+            async move { legacy_cancel.cancelled().await },
         )
-        .with_graceful_shutdown(async move { legacy_cancel.cancelled().await })
         .await
         {
             error!(error = %err, "Legacy HTTP server error");
@@ -433,16 +489,23 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
     // 2. REST + v2 HTTP (:1402)
     let rest_listener = bind_reuseport_listener(app_cfg.http.rest_bind)
         .with_context(|| format!("failed to bind REST/v2 HTTP {}", app_cfg.http.rest_bind))?;
-    let rest_app = rest_router(engine.clone());
+    let rest_opts = HttpServerOptions {
+        trusted_proxies: trusted_proxies.clone(),
+        ..HttpServerOptions::default()
+    };
+    let rest_app = build_rest_router_with_options(engine.clone(), rest_opts);
+    let rest_tls = app_cfg.http.rest_tls_config()?;
+    if let Some(ref tls) = rest_tls {
+        load_tls_server_config(tls)
+            .context("failed to load REST/v2 HTTP TLS certificate/private key")?;
+    }
     let rest_cancel = cancel.clone();
     let rest_addr = rest_listener.local_addr()?;
-    info!(%rest_addr, "REST + v2 HTTP API listening");
+    info!(%rest_addr, tls = rest_tls.is_some(), "REST + v2 HTTP API listening");
     let rest_task = tokio::spawn(async move {
-        if let Err(err) = axum::serve(
-            rest_listener,
-            rest_app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move { rest_cancel.cancelled().await })
+        if let Err(err) = serve_http(rest_listener, rest_app, rest_tls.as_ref(), async move {
+            rest_cancel.cancelled().await
+        })
         .await
         {
             error!(error = %err, "REST/v2 HTTP server error");
@@ -452,27 +515,60 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
     // 3. Admin REST API (127.0.0.1:8991)
     let admin_listener = bind_reuseport_listener(app_cfg.admin.bind)
         .with_context(|| format!("failed to bind Admin HTTP {}", app_cfg.admin.bind))?;
-    let admin_app = admin_router_with_cors(
+    let admin_opts = HttpServerOptions {
+        trusted_proxies: trusted_proxies.clone(),
+        cors_allowed_origins: app_cfg.admin.cors_allowed_origins.clone(),
+        ..HttpServerOptions::default()
+    };
+    let admin_app = build_admin_router_with_options(
         engine.clone(),
         app_cfg.effective_admin_token(),
         app_cfg.admin.insecure_dev_admin,
-        &app_cfg.admin.cors_allowed_origins,
+        admin_opts,
     );
+    let admin_tls = app_cfg.admin.tls_config()?;
+    if let Some(ref tls) = admin_tls {
+        load_tls_server_config(tls)
+            .context("failed to load Admin HTTP TLS certificate/private key")?;
+    }
     let admin_cancel = cancel.clone();
     let admin_addr = admin_listener.local_addr()?;
     info!(
         %admin_addr,
+        tls = admin_tls.is_some(),
         insecure_dev_admin = app_cfg.admin.insecure_dev_admin,
         "Admin REST API listening"
     );
     let admin_task = tokio::spawn(async move {
-        if let Err(err) = axum::serve(admin_listener, admin_app)
-            .with_graceful_shutdown(async move { admin_cancel.cancelled().await })
-            .await
+        if let Err(err) = serve_http(admin_listener, admin_app, admin_tls.as_ref(), async move {
+            admin_cancel.cancelled().await
+        })
+        .await
         {
             error!(error = %err, "Admin HTTP server error");
         }
     });
+
+    // 3b. Optional dedicated Metrics HTTP server
+    let metrics_task = if let Some(metrics_bind) = app_cfg.http.parsed_metrics_bind()? {
+        let metrics_listener = bind_reuseport_listener(metrics_bind)
+            .with_context(|| format!("failed to bind Metrics HTTP {metrics_bind}"))?;
+        let metrics_app = build_metrics_router(engine.clone());
+        let metrics_cancel = cancel.clone();
+        let metrics_addr = metrics_listener.local_addr()?;
+        info!(%metrics_addr, "Dedicated Metrics HTTP endpoint listening");
+        Some(tokio::spawn(async move {
+            if let Err(err) = serve_http(metrics_listener, metrics_app, None, async move {
+                metrics_cancel.cancelled().await
+            })
+            .await
+            {
+                error!(error = %err, "Metrics HTTP server error");
+            }
+        }))
+    } else {
+        None
+    };
 
     // 4. SMPP Server (:2775)
     let smpp_cfg = app_cfg.to_smpp_server_config();
@@ -527,11 +623,27 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
         let grpc_addr: SocketAddr = raw_addr
             .parse()
             .with_context(|| format!("invalid [grpc].bind '{raw_addr}'"))?;
+        let grpc_listener = bind_grpc_reuseport_listener(grpc_addr)
+            .with_context(|| format!("failed to bind gRPC v2 {grpc_addr}"))?;
+        let grpc_tls = app_cfg.grpc.tls_config()?;
+        let grpc_cfg = GrpcServerConfig {
+            tls: grpc_tls,
+            trusted_proxies,
+            ..GrpcServerConfig::default()
+        };
         let grpc_engine = engine.clone();
         let grpc_cancel = cancel.clone();
-        info!(%grpc_addr, "gRPC v2 API listening");
+        let local_grpc_addr = grpc_listener.local_addr()?;
+        info!(
+            grpc_addr = %local_grpc_addr,
+            tls = grpc_cfg.tls.is_some(),
+            "gRPC v2 API listening"
+        );
         Some(tokio::spawn(async move {
-            if let Err(err) = smsg_grpc::serve_grpc(grpc_addr, grpc_engine, grpc_cancel).await {
+            if let Err(err) =
+                serve_grpc_listener_with_config(grpc_listener, grpc_engine, grpc_cfg, grpc_cancel)
+                    .await
+            {
                 error!(error = %err, "gRPC v2 server error");
             }
         }))
@@ -546,6 +658,9 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
     let _ = legacy_task.await;
     let _ = rest_task.await;
     let _ = admin_task.await;
+    if let Some(t) = metrics_task {
+        let _ = t.await;
+    }
     let _ = smpp_task.await;
     if let Some(t) = smpp_tls_task {
         let _ = t.await;
@@ -712,25 +827,43 @@ insecure_dev_admin = false
         }
         let example = workspace_root.join("config/smsg.example.toml");
         if example.exists() {
-            let cfg = AppConfig::load(&example).expect("config/smsg.example.toml should parse");
+            // Without SMSG_ADMIN_TOKEN, the placeholder token in smsg.example.toml must be rejected.
+            assert!(
+                AppConfig::load_with_env(&example, |_| None).is_err(),
+                "config/smsg.example.toml placeholder token must be rejected without env override"
+            );
+            let cfg = AppConfig::load_with_env(&example, |k| {
+                (k == "SMSG_ADMIN_TOKEN").then(|| "prod-strong-token-example-0123456789".to_owned())
+            })
+            .expect("config/smsg.example.toml should parse with strong SMSG_ADMIN_TOKEN");
             assert_eq!(cfg.mode, "standalone");
             assert_eq!(cfg.grpc.bind.as_deref(), Some("127.0.0.1:50051"));
+            assert!(cfg.compat.refund_on_permanent_failure);
         }
         let cluster_example = workspace_root.join("deploy/config/smsg-cluster.toml");
         if cluster_example.exists() {
-            let cfg = AppConfig::load(&cluster_example)
-                .expect("deploy/config/smsg-cluster.toml should parse");
+            // Without SMSG_ADMIN_TOKEN, missing admin token must be rejected.
+            assert!(
+                AppConfig::load_with_env(&cluster_example, |_| None).is_err(),
+                "deploy/config/smsg-cluster.toml without SMSG_ADMIN_TOKEN must be rejected"
+            );
+            let cfg = AppConfig::load_with_env(&cluster_example, |k| match k {
+                "SMSG_ADMIN_TOKEN" => Some("prod-strong-cluster-token-0123456789".to_owned()),
+                "SMSG_NATS_TOKEN" => Some("nats-secret-token".to_owned()),
+                _ => None,
+            })
+            .expect("deploy/config/smsg-cluster.toml should parse with SMSG_ADMIN_TOKEN");
             assert_eq!(cfg.mode, "cluster");
             assert_eq!(cfg.grpc.bind.as_deref(), Some("0.0.0.0:50051"));
-            let store_cfg = cfg
-                .cluster
-                .as_ref()
-                .expect("cluster section present")
-                .to_store_config();
+            assert!(cfg.compat.refund_on_permanent_failure);
+            let cluster_section = cfg.cluster.as_ref().expect("cluster section present");
+            let store_cfg = cluster_section.to_store_config();
             assert_eq!(store_cfg.nats_urls.len(), 3);
             assert_eq!(store_cfg.stream_replicas, 3);
             assert_eq!(store_cfg.lease_ttl_secs, 15);
             assert_eq!(store_cfg.credit_lease_chunk.micros(), 100_000_000);
+            let nats_cfg = cluster_section.to_nats_client_config();
+            assert_eq!(nats_cfg.token.as_deref(), Some("nats-secret-token"));
         }
     }
 
@@ -939,5 +1072,218 @@ sample_ratio = 1.5
         let bad_res = AppConfig::load(&tmp_bad);
         let _ = std::fs::remove_file(&tmp_bad);
         assert!(bad_res.is_err());
+    }
+
+    #[test]
+    fn config_rejects_known_placeholder_admin_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        for placeholder in config::KNOWN_PLACEHOLDER_ADMIN_TOKENS {
+            let path = dir.path().join("placeholder.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    r#"
+mode = "standalone"
+[admin]
+token = "{placeholder}"
+insecure_dev_admin = false
+"#
+                ),
+            )
+            .unwrap();
+            let err = AppConfig::load_with_env(&path, |_| None)
+                .expect_err("placeholder token must be rejected");
+            assert!(
+                err.to_string().contains("placeholder"),
+                "expected placeholder rejection message, got: {err}"
+            );
+
+            // Overriding with a strong SMSG_ADMIN_TOKEN succeeds.
+            let ok = AppConfig::load_with_env(&path, |k| {
+                (k == "SMSG_ADMIN_TOKEN").then(|| "strong-random-token-987654321".to_owned())
+            })
+            .expect("env override should bypass placeholder");
+            assert_eq!(
+                ok.effective_admin_token().as_deref(),
+                Some("strong-random-token-987654321")
+            );
+        }
+    }
+
+    #[test]
+    fn config_parses_trusted_proxies_tls_metrics_nats_and_refund_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("full.toml");
+        std::fs::write(
+            &path,
+            r#"
+mode = "cluster"
+trusted_proxies = ["192.168.10.5"]
+
+[http]
+legacy_bind = "0.0.0.0:1401"
+rest_bind = "0.0.0.0:1402"
+tls_cert_path = "/etc/smsg/http.crt"
+tls_key_path = "/etc/smsg/http.key"
+rest_tls_cert_path = "/etc/smsg/rest.crt"
+rest_tls_key_path = "/etc/smsg/rest.key"
+expose_metrics = false
+metrics_bind = "127.0.0.1:9100"
+
+[grpc]
+bind = "0.0.0.0:50051"
+cert_path = "/etc/smsg/grpc.crt"
+key_path = "/etc/smsg/grpc.key"
+
+[admin]
+bind = "127.0.0.1:8991"
+token = "very-strong-admin-secret"
+tls_cert_path = "/etc/smsg/admin.crt"
+tls_key_path = "/etc/smsg/admin.key"
+
+[cluster]
+nats_urls = ["nats://nats-1:4222"]
+nats_token = "toml-token"
+nats_creds_path = "/etc/smsg/nats.creds"
+nats_tls_enabled = true
+nats_tls_ca_cert = "/etc/smsg/nats-ca.crt"
+postgres_url = "postgres://smsg@pg:5432/smsg"
+
+[security]
+trusted_proxies = ["10.0.0.0/8", "172.16.0.0/12"]
+
+[compat]
+refund_on_permanent_failure = false
+"#,
+        )
+        .unwrap();
+
+        let cfg = AppConfig::load_with_env(&path, |k| {
+            (k == "SMSG_NATS_TOKEN").then(|| "env-nats-token".to_owned())
+        })
+        .expect("full config should parse");
+
+        assert!(!cfg.http.expose_metrics);
+        assert_eq!(
+            cfg.http.parsed_metrics_bind().unwrap(),
+            Some("127.0.0.1:9100".parse().unwrap())
+        );
+        let legacy_tls = cfg.http.legacy_tls_config().unwrap().unwrap();
+        assert_eq!(legacy_tls.cert_path, PathBuf::from("/etc/smsg/http.crt"));
+        assert_eq!(legacy_tls.key_path, PathBuf::from("/etc/smsg/http.key"));
+        let rest_tls = cfg.http.rest_tls_config().unwrap().unwrap();
+        assert_eq!(rest_tls.cert_path, PathBuf::from("/etc/smsg/rest.crt"));
+        assert_eq!(rest_tls.key_path, PathBuf::from("/etc/smsg/rest.key"));
+        let admin_tls = cfg.admin.tls_config().unwrap().unwrap();
+        assert_eq!(admin_tls.cert_path, PathBuf::from("/etc/smsg/admin.crt"));
+        let grpc_tls = cfg.grpc.tls_config().unwrap().unwrap();
+        assert_eq!(grpc_tls.cert_pem_path, PathBuf::from("/etc/smsg/grpc.crt"));
+
+        let proxies = cfg.parsed_trusted_proxies().unwrap();
+        assert_eq!(proxies.len(), 3);
+        assert!(proxies.contains(&"10.0.0.0/8".parse().unwrap()));
+        assert!(proxies.contains(&"172.16.0.0/12".parse().unwrap()));
+        assert!(proxies.contains(&"192.168.10.5/32".parse().unwrap()));
+
+        let nats_cfg = cfg.cluster.as_ref().unwrap().to_nats_client_config();
+        assert_eq!(nats_cfg.token.as_deref(), Some("env-nats-token"));
+        assert_eq!(
+            nats_cfg.creds_path.as_deref(),
+            Some(std::path::Path::new("/etc/smsg/nats.creds"))
+        );
+        assert!(nats_cfg.tls_enabled);
+        assert_eq!(
+            nats_cfg.tls_ca_cert.as_deref(),
+            Some(std::path::Path::new("/etc/smsg/nats-ca.crt"))
+        );
+
+        let eng_cfg = cfg.to_engine_config().unwrap();
+        assert!(!eng_cfg.refund_on_permanent_failure);
+
+        // Half-configured TLS (cert without key) must fail validation.
+        let bad_tls = dir.path().join("bad-tls.toml");
+        std::fs::write(
+            &bad_tls,
+            r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+tls_cert_path = "/etc/smsg/admin.crt"
+"#,
+        )
+        .unwrap();
+        assert!(AppConfig::load_with_env(&bad_tls, |_| None).is_err());
+
+        // Invalid trusted proxy CIDR must fail validation.
+        let bad_proxy = dir.path().join("bad-proxy.toml");
+        std::fs::write(
+            &bad_proxy,
+            r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[security]
+trusted_proxies = ["not-a-cidr"]
+"#,
+        )
+        .unwrap();
+        assert!(AppConfig::load_with_env(&bad_proxy, |_| None).is_err());
+    }
+
+    #[test]
+    fn nats_url_redaction_strips_embedded_credentials() {
+        assert_eq!(
+            redact_nats_url("nats://user:s3cr3t@nats-1.internal:4222"),
+            "nats://***@nats-1.internal:4222"
+        );
+        assert_eq!(
+            redact_nats_url("tls://my-bearer-token@nats-1:4222"),
+            "tls://***@nats-1:4222"
+        );
+        assert_eq!(
+            redact_nats_url("nats://user:p@ssword@nats-1:4222/path"),
+            "nats://***@nats-1:4222/path"
+        );
+        assert_eq!(redact_nats_url("user:pass@nats-1:4222"), "***@nats-1:4222");
+        assert_eq!(redact_nats_url("nats://nats-1:4222"), "nats://nats-1:4222");
+    }
+
+    #[test]
+    fn cli_hash_password_supports_stdin_and_positional() {
+        let cli_stdin = Cli::try_parse_from(["smsg", "user", "hash-password", "--stdin"])
+            .expect("parse hash-password --stdin");
+        match cli_stdin.command {
+            Commands::User {
+                user: UserCommands::HashPassword { plain, stdin },
+            } => {
+                assert!(plain.is_none());
+                assert!(stdin);
+            }
+            _ => panic!("expected UserCommands::HashPassword"),
+        }
+
+        let cli_pos = Cli::try_parse_from(["smsg", "user", "hash-password", "my-secret"])
+            .expect("parse hash-password positional");
+        match cli_pos.command {
+            Commands::User {
+                user: UserCommands::HashPassword { plain, stdin },
+            } => {
+                assert_eq!(plain.as_deref(), Some("my-secret"));
+                assert!(!stdin);
+            }
+            _ => panic!("expected UserCommands::HashPassword"),
+        }
+
+        // Neither positional nor --stdin must fail.
+        assert!(Cli::try_parse_from(["smsg", "user", "hash-password"]).is_err());
+        // Both positional and --stdin must fail.
+        assert!(Cli::try_parse_from(["smsg", "user", "hash-password", "--stdin", "pw"]).is_err());
+
+        // Reader helper trims trailing CR/LF and rejects empty input.
+        assert_eq!(
+            read_password_from_reader(std::io::Cursor::new(b"s3cr3t pass \r\n")).unwrap(),
+            "s3cr3t pass "
+        );
+        assert!(read_password_from_reader(std::io::Cursor::new(b"\n")).is_err());
     }
 }

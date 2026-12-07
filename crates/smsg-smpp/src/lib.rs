@@ -5,7 +5,9 @@ pub mod status;
 pub mod time;
 pub mod tlv;
 
-pub use codec::{CodecError, DEFAULT_MAX_FRAME, SmppCodec};
+pub use codec::{
+    CodecError, DEFAULT_MAX_FRAME, MAX_DEST_ADDRESSES, MAX_SHORT_MESSAGE_LEN, SmppCodec,
+};
 pub use pdu::{
     AlertNotification, BindRequest, BindResp, CancelSm, DataSm, DataSmResp, DeliverSm,
     DeliverSmResp, DestinationAddress, Outbind, Pdu, PduBody, PduHeader, QuerySm, QuerySmResp,

@@ -22,6 +22,8 @@ podSecurityContext:
   runAsUser: 10001
   runAsGroup: 10001
   fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
 
 securityContext:
   allowPrivilegeEscalation: false
@@ -41,7 +43,15 @@ ports:
   grpc: 50051
 
 service:
+  # Public/client-facing Service (HTTP Legacy, REST/v2, SMPP, optional SMPP-TLS, gRPC).
+  # Admin port (8991) is intentionally excluded and served via a dedicated ClusterIP-only Service.
   type: ClusterIP
+  annotations: {}
+
+adminService:
+  # Dedicated ClusterIP-only Service for Admin API / Web UI (:8991).
+  # Type is hardcoded to ClusterIP in templates/service-admin.yaml so switching
+  # `service.type` to LoadBalancer or NodePort never exposes Admin publicly.
   annotations: {}
 
 config:
@@ -66,6 +76,7 @@ config:
     smppReceiptOnSuccessSubmitSmResp: false
     billingHttp: true
     billingSmpps: true
+    refundOnPermanentFailure: true
   logging:
     level: info
     json: true
@@ -81,10 +92,16 @@ config:
 
 secrets:
   # Set existingSecret to reference a pre-created Kubernetes Secret with keys
-  # `admin-token` and `postgres-url`.
+  # `admin-token`, `postgres-url`, and (optionally) `nats-token`.
   existingSecret: ""
+  # Safety guard: chart rendering FAILS when existingSecret is empty and
+  # adminToken or postgresUrl still use insecure placeholder defaults.
+  # Set to `true` ONLY for local development or CI chart lint/template checks.
+  allowInsecureDefaults: false
   adminToken: "change-me-to-a-strong-random-token"
   postgresUrl: "postgres://smsg:smsg@postgres:5432/smsg"
+  # Optional NATS authentication token (injected as SMSG_NATS_TOKEN when set).
+  natsToken: ""
 
 smppTls:
   enabled: false
@@ -101,16 +118,35 @@ smppTls:
     dnsNames: []
 
 probes:
+  # Seconds to sleep in container preStop hook before SIGTERM so Kubernetes
+  # EndpointSlices / kube-proxy stop routing new requests cleanly.
+  preStopSleepSeconds: 5
   readiness:
+    path: /readyz
     initialDelaySeconds: 5
     periodSeconds: 10
     timeoutSeconds: 3
     failureThreshold: 3
   liveness:
+    path: /ping
     initialDelaySeconds: 10
     periodSeconds: 15
     timeoutSeconds: 3
     failureThreshold: 3
+
+networkPolicy:
+  enabled: false
+  # Optional peer selectors allowed to reach client ports (1401, 1402, 2775, 2776, 50051).
+  # When empty, all sources are permitted on client ports.
+  ingressFrom: []
+  # Optional peer selectors allowed to reach the internal Admin port (8991).
+  # When empty, defaults to same-namespace pods only.
+  adminIngressFrom: []
+  # Optional peer selectors allowed to scrape /metrics on port 1401 (e.g. Prometheus namespace).
+  metricsIngressFrom: []
+  # Optional custom egress rules. When empty, allows DNS (UDP/TCP 53) and outbound TCP
+  # (for NATS, PostgreSQL, upstream SMSCs, and customer DLR/MO webhooks).
+  egress: []
 
 resources:
   requests:

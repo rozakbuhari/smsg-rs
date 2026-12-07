@@ -15,6 +15,7 @@ use smsg_store::QuotaOp;
 use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 use std::time::Duration;
 use url::Url;
 
@@ -42,9 +43,14 @@ pub struct CtlArgs {
     )]
     pub url: String,
 
-    /// Bearer token for Admin API authentication (optional if server has insecure_dev_admin = true).
+    /// Bearer token for Admin API authentication (prefer `SMSG_ADMIN_TOKEN` env var or `--token-file`
+    /// to avoid leaking credentials in process argv/shell history).
     #[arg(long, env = "SMSG_ADMIN_TOKEN", global = true)]
     pub token: Option<String>,
+
+    /// Path to a file containing the Admin API Bearer token (trims surrounding whitespace).
+    #[arg(long = "token-file", value_name = "PATH", global = true)]
+    pub token_file: Option<PathBuf>,
 
     /// Output raw pretty-printed JSON instead of formatted ASCII tables.
     #[arg(long, default_value_t = false, global = true)]
@@ -780,7 +786,9 @@ fn extract_server_error(body: &str) -> String {
 fn format_http_error(status: StatusCode, msg: &str) -> anyhow::Error {
     match status {
         StatusCode::UNAUTHORIZED => {
-            anyhow!("HTTP 401 Unauthorized: {msg} (pass --token or set SMSG_ADMIN_TOKEN)")
+            anyhow!(
+                "HTTP 401 Unauthorized: {msg} (pass --token-file, set SMSG_ADMIN_TOKEN, or pass --token)"
+            )
         }
         StatusCode::FORBIDDEN => anyhow!("HTTP 403 Forbidden: {msg}"),
         StatusCode::NOT_FOUND => anyhow!("HTTP 404 Not Found: {msg}"),
@@ -788,15 +796,28 @@ fn format_http_error(status: StatusCode, msg: &str) -> anyhow::Error {
     }
 }
 
+impl CtlArgs {
+    /// Resolves the Admin API Bearer token from `--token-file` (when provided) or `--token` / `SMSG_ADMIN_TOKEN`.
+    pub fn resolve_token(&self) -> Result<Option<String>> {
+        if let Some(ref path) = self.token_file {
+            let raw = std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read admin token file '{}'", path.display()))?;
+            let trimmed = raw.trim().to_owned();
+            if trimmed.is_empty() {
+                bail!("admin token file '{}' is empty", path.display());
+            }
+            return Ok(Some(trimmed));
+        }
+        Ok(self.token.clone())
+    }
+}
+
 // ── Entry Points ─────────────────────────────────────────────────────────────
 
 /// Executes a parsed `CtlArgs` command and writes output to stdout.
 pub async fn run_ctl(args: CtlArgs) -> Result<()> {
-    let client = AdminClient::new(
-        &args.url,
-        args.token.clone(),
-        Duration::from_secs(args.timeout_secs),
-    )?;
+    let token = args.resolve_token()?;
+    let client = AdminClient::new(&args.url, token, Duration::from_secs(args.timeout_secs))?;
 
     if matches!(args.command, CtlCommand::Shell) {
         let stdin = io::stdin();
@@ -3843,5 +3864,55 @@ exit
             .expect("flush-mo --yes");
         assert_eq!(out_mo, "Flushed 2 MO route(s).");
         assert_eq!(*state.flushed_mo.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn cli_token_file_resolves_trimmed_secret_and_rejects_empty_or_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok_path = dir.path().join("admin.token");
+        std::fs::write(&tok_path, "  file-secret-token-123  \n").unwrap();
+
+        let parsed = SmsgctlCli::try_parse_from([
+            "smsgctl",
+            "--token-file",
+            tok_path.to_str().unwrap(),
+            "stats",
+        ])
+        .expect("parse --token-file");
+        assert_eq!(
+            parsed.args.resolve_token().unwrap().as_deref(),
+            Some("file-secret-token-123")
+        );
+
+        // Empty token file must return an error.
+        let empty_path = dir.path().join("empty.token");
+        std::fs::write(&empty_path, "   \n\t").unwrap();
+        let parsed_empty = SmsgctlCli::try_parse_from([
+            "smsgctl",
+            "--token-file",
+            empty_path.to_str().unwrap(),
+            "stats",
+        ])
+        .expect("parse empty --token-file");
+        assert!(parsed_empty.args.resolve_token().is_err());
+
+        // Missing token file must return an error.
+        let missing_path = dir.path().join("missing.token");
+        let parsed_missing = SmsgctlCli::try_parse_from([
+            "smsgctl",
+            "--token-file",
+            missing_path.to_str().unwrap(),
+            "stats",
+        ])
+        .expect("parse missing --token-file");
+        assert!(parsed_missing.args.resolve_token().is_err());
+
+        // Backward-compatible --token flag still works.
+        let parsed_flag = SmsgctlCli::try_parse_from(["smsgctl", "--token", "inline-tok", "stats"])
+            .expect("parse --token");
+        assert_eq!(
+            parsed_flag.args.resolve_token().unwrap().as_deref(),
+            Some("inline-tok")
+        );
     }
 }

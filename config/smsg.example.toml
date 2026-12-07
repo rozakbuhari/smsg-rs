@@ -5,6 +5,9 @@ data_dir = "/var/lib/smsg"
 [http]
 legacy_bind = "0.0.0.0:1401"
 rest_bind = "0.0.0.0:1402"
+# Optional native TLS for Legacy HTTP and REST/v2 listeners (PEM certificate & private key):
+# cert_path = "/etc/smsg/tls/http.crt"
+# key_path = "/etc/smsg/tls/http.key"
 
 [smpp_server]
 bind = "0.0.0.0:2775"
@@ -21,9 +24,15 @@ max_unauthenticated_conns = 256
 
 [grpc]
 bind = "127.0.0.1:50051"
+# Optional native TLS for gRPC v2 listener (PEM certificate & private key):
+# cert_path = "/etc/smsg/tls/grpc.crt"
+# key_path = "/etc/smsg/tls/grpc.key"
 
 [admin]
 bind = "127.0.0.1:8991"
+# Optional native TLS for Admin API & Web UI (PEM certificate & private key):
+# cert_path = "/etc/smsg/tls/admin.crt"
+# key_path = "/etc/smsg/tls/admin.key"
 # Set token here or via SMSG_ADMIN_TOKEN environment variable.
 token = "change-me-to-a-strong-random-token"
 insecure_dev_admin = false
@@ -36,8 +45,15 @@ cors_allowed_origins = []
 # # Override per node via SMSG_NODE_ID environment variable.
 # node_id = "smsg-1"
 # nats_urls = ["nats://127.0.0.1:4222"]
+# # Structured NATS auth & TLS (prefer env var SMSG_NATS_TOKEN over inline token):
+# # nats_token = ""
+# # nats_username = ""
+# # nats_password = ""
+# # nats_creds_path = "/etc/smsg/nats.creds"
+# # nats_tls_enabled = false
+# # nats_tls_ca_cert = "/etc/smsg/tls/nats-ca.crt"
 # # Override via SMSG_POSTGRES_URL environment variable.
-# postgres_url = "postgres://smsg:smsg@127.0.0.1:5432/smsg"
+# postgres_url = "postgres://smsg@127.0.0.1:5432/smsg"
 # stream_replicas = 3
 # lease_ttl_secs = 15
 # lease_renew_secs = 5
@@ -48,6 +64,9 @@ cors_allowed_origins = []
 [security]
 allow_private_webhooks = false
 allowed_webhook_cidrs = []
+# CIDRs of trusted reverse proxies (HAProxy/Envoy/NLB) allowed to supply client IPs
+# via X-Forwarded-For / X-Real-IP / PROXY protocol v2 (empty = use direct socket peer IP).
+# trusted_proxies = ["10.0.0.0/8"]
 # Optional HMAC-SHA256 shared secret for signing outbound DLR, MO, and interceptor webhooks.
 # Override via SMSG_WEBHOOK_SIGNING_SECRET environment variable.
 # webhook_signing_secret = "change-me-to-a-strong-webhook-secret"
@@ -60,6 +79,9 @@ dlr_pdu_mode = "deliver_sm"
 smpp_receipt_on_success_submit_sm_resp = false
 billing_http = true
 billing_smpps = true
+# Refund upfront charge and submit_sm_count on permanent carrier rejection,
+# validity expiry, or dead-lettering (set false for legacy Jasmin no-refund parity).
+refund_on_permanent_failure = true
 
 [logging]
 level = "info"
@@ -110,6 +132,11 @@ log_privacy = true
 # submit_throughput = 0.0
 # # Opt-in automatic TON/NPI inference for HTTP/REST/gRPC ingress (false = static connector defaults).
 # auto_detect_ton_npi = false
+# # Apply connector TON/NPI defaults when an SMPP Server ESME sends (0, 0) UNKNOWN (default true).
+# apply_ton_npi_on_unknown = true
+# # Include optional more_messages_to_send (0x0426) TLV on multipart submits (default true;
+# # set false for carriers that reject 0x0426 with ESME_ROPTPARNOTALLWD).
+# send_more_messages_to_send = true
 #
 # [[bootstrap.mt_routes]]
 # order = 0

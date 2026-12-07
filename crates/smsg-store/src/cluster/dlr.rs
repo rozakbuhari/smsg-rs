@@ -14,19 +14,46 @@ use uuid::Uuid;
 
 const DLR_BUCKET_NAME: &str = "SMSG_DLR";
 const DLR_PENDING_BUCKET_NAME: &str = "SMSG_DLR_PENDING";
-const DLR_MAX_AGE: Duration = Duration::from_secs(72 * 3600);
+const DLR_MAX_AGE_SECS: u64 = 72 * 3600;
+const DLR_MAX_AGE: Duration = Duration::from_secs(DLR_MAX_AGE_SECS);
 const DLR_PENDING_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 
 const TAG_REGISTERED: u8 = 0x00;
 const TAG_EARLY_RECEIPTS: u8 = 0x01;
+const TAG_REGISTERED_WITH_EXPIRY: u8 = 0x02;
 const TAG_DISPATCHED: u8 = 0xFF;
 
 const MAX_EARLY_RECEIPTS: usize = 8;
 const MAX_CAS_RETRIES: usize = 32;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredRegistration {
+    reg: DlrRegistration,
+    expires_at_unix: Option<i64>,
+}
+
+impl StoredRegistration {
+    fn new(reg: DlrRegistration, now_unix: i64) -> Self {
+        let ttl = if reg.expiry_secs > 0 {
+            reg.expiry_secs
+        } else {
+            DLR_MAX_AGE_SECS
+        };
+        let ttl_i64 = i64::try_from(ttl).unwrap_or(i64::MAX / 2);
+        Self {
+            reg,
+            expires_at_unix: Some(now_unix.saturating_add(ttl_i64)),
+        }
+    }
+
+    fn is_expired(&self, now_unix: i64) -> bool {
+        self.expires_at_unix.is_some_and(|exp| now_unix >= exp)
+    }
+}
+
 #[derive(Debug, Clone)]
 enum DlrEntry {
-    Registered(DlrRegistration),
+    Registered(StoredRegistration),
     EarlyReceipts(SmallVec<[DlrReceiptRecord; 1]>),
     Dispatched,
 }
@@ -35,10 +62,10 @@ impl DlrEntry {
     fn encode(&self) -> StoreResult<Bytes> {
         match self {
             Self::Dispatched => Ok(Bytes::from_static(&[TAG_DISPATCHED])),
-            Self::Registered(reg) => {
-                let mut out = Vec::with_capacity(96);
-                out.push(TAG_REGISTERED);
-                bincode::serialize_into(&mut out, reg)
+            Self::Registered(stored) => {
+                let mut out = Vec::with_capacity(104);
+                out.push(TAG_REGISTERED_WITH_EXPIRY);
+                bincode::serialize_into(&mut out, stored)
                     .map_err(|e| StoreError::Codec(e.to_string()))?;
                 Ok(Bytes::from(out))
             }
@@ -59,9 +86,17 @@ impl DlrEntry {
         match tag {
             TAG_DISPATCHED => Ok(Self::Dispatched),
             TAG_REGISTERED => {
-                let reg =
+                let reg: DlrRegistration =
                     bincode::deserialize(rest).map_err(|e| StoreError::Codec(e.to_string()))?;
-                Ok(Self::Registered(reg))
+                Ok(Self::Registered(StoredRegistration {
+                    reg,
+                    expires_at_unix: None,
+                }))
+            }
+            TAG_REGISTERED_WITH_EXPIRY => {
+                let stored: StoredRegistration =
+                    bincode::deserialize(rest).map_err(|e| StoreError::Codec(e.to_string()))?;
+                Ok(Self::Registered(stored))
             }
             TAG_EARLY_RECEIPTS => {
                 let receipts =
@@ -171,6 +206,7 @@ impl DlrStore for ClusterDlrStore {
         reg: DlrRegistration,
     ) -> StoreResult<SmallVec<[DlrReceiptRecord; 1]>> {
         let kv_key = Self::encode_kv_key(&key);
+        let stored = StoredRegistration::new(reg, Utc::now().timestamp());
 
         for _ in 0..MAX_CAS_RETRIES {
             let existing = self
@@ -187,7 +223,7 @@ impl DlrStore for ClusterDlrStore {
 
             match current_state {
                 None => {
-                    let encoded = DlrEntry::Registered(reg.clone()).encode()?;
+                    let encoded = DlrEntry::Registered(stored.clone()).encode()?;
                     if self.cas_write(&kv_key, last_rev, encoded).await? {
                         return Ok(SmallVec::new());
                     }
@@ -197,18 +233,17 @@ impl DlrStore for ClusterDlrStore {
                     let next_entry = if has_final {
                         DlrEntry::Dispatched
                     } else {
-                        DlrEntry::Registered(reg.clone())
+                        DlrEntry::Registered(stored.clone())
                     };
                     let encoded = next_entry.encode()?;
                     if self.cas_write(&kv_key, last_rev, encoded).await? {
                         return Ok(receipts);
                     }
                 }
-                Some(DlrEntry::Dispatched) => {
-                    return Ok(SmallVec::new());
-                }
-                Some(DlrEntry::Registered(_)) => {
-                    let encoded = DlrEntry::Registered(reg.clone()).encode()?;
+                Some(DlrEntry::Dispatched) | Some(DlrEntry::Registered(_)) => {
+                    // Allow overwriting `Dispatched` (carrier reused an SMSC message ID within 72h)
+                    // as well as re-registering an existing entry.
+                    let encoded = DlrEntry::Registered(stored.clone()).encode()?;
                     if self.cas_write(&kv_key, last_rev, encoded).await? {
                         return Ok(SmallVec::new());
                     }
@@ -227,6 +262,7 @@ impl DlrStore for ClusterDlrStore {
         receipt: DlrReceiptRecord,
     ) -> StoreResult<Option<DlrRegistration>> {
         let kv_key = Self::encode_kv_key(&key);
+        let now_unix = Utc::now().timestamp();
 
         for _ in 0..MAX_CAS_RETRIES {
             let existing = self
@@ -246,14 +282,21 @@ impl DlrStore for ClusterDlrStore {
                     // Terminal DLR already processed: suppress duplicate/late receipt.
                     return Ok(None);
                 }
-                Some(DlrEntry::Registered(reg)) => {
+                Some(DlrEntry::Registered(stored)) => {
+                    if stored.is_expired(now_unix) {
+                        let encoded = DlrEntry::Dispatched.encode()?;
+                        if self.cas_write(&kv_key, last_rev, encoded).await? {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
                     if receipt.is_final {
                         let encoded = DlrEntry::Dispatched.encode()?;
                         if self.cas_write(&kv_key, last_rev, encoded).await? {
-                            return Ok(Some(reg));
+                            return Ok(Some(stored.reg));
                         }
                     } else {
-                        return Ok(Some(reg));
+                        return Ok(Some(stored.reg));
                     }
                 }
                 Some(DlrEntry::EarlyReceipts(mut receipts)) => {

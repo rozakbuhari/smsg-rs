@@ -8,11 +8,11 @@ use crate::standalone::{
 };
 use crate::traits::{
     ArrivalSignal, BillingEvent, CdrAnalyticsFilter, CdrAnalyticsSummary, CdrStore,
-    ChargeReservation, ChargeSpec, ConfigStore, DailyCdrStats, DlqEntry, DlrKey, DlrOrigin,
-    DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition, FastCharge, FilterRecord,
-    IngressEnvelope, InterceptorDirection, InterceptorRecord, LeasedPart, Ledger, MessageLog,
-    MoRouteRecord, MtRouteRecord, PartitionKey, QuotaOp, RecordId, SubmitLogEntry, SubmitLogPage,
-    SubmitLogQuery, SubmitLogStatusUpdate, SubmitLogUpsert,
+    ChargeReservation, ChargeSpec, ChargeToken, ConfigStore, DailyCdrStats, DlqEntry, DlrKey,
+    DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition, FastCharge,
+    FilterRecord, IngressEnvelope, InterceptorDirection, InterceptorRecord, LeasedPart, Ledger,
+    MessageLog, MoRouteRecord, MtRouteRecord, PartitionKey, QuotaOp, RecordId, RefundEvent,
+    SubmitLogEntry, SubmitLogPage, SubmitLogQuery, SubmitLogStatusUpdate, SubmitLogUpsert,
 };
 use chrono::{DateTime, Utc};
 use smallvec::SmallVec;
@@ -49,7 +49,23 @@ impl AnyMessageLog {
     pub fn last_wal_seq(&self) -> u64 {
         match self {
             Self::Standalone(s) => s.last_wal_seq(),
-            Self::Cluster(_) => 0,
+            Self::Cluster(c) => c.last_stream_seq(),
+        }
+    }
+
+    /// Returns total pending backlog across the WAL or JetStream `SMSG_MT` stream.
+    pub fn total_pending_backlog(&self) -> u64 {
+        match self {
+            Self::Standalone(s) => s.total_queued_count() as u64,
+            Self::Cluster(c) => c.total_pending_backlog(),
+        }
+    }
+
+    /// Refreshes and returns the total pending backlog (live JetStream query in cluster mode).
+    pub async fn refresh_pending_stats(&self) -> StoreResult<u64> {
+        match self {
+            Self::Standalone(s) => Ok(s.total_queued_count() as u64),
+            Self::Cluster(c) => c.refresh_pending_stats().await,
         }
     }
 
@@ -264,6 +280,20 @@ impl AnyLedger {
         }
     }
 
+    pub async fn sync_user(&self, uid: &Uid, initial: &MtQuotas) -> StoreResult<()> {
+        match self {
+            Self::Standalone(s) => s.ensure_user(uid, initial).await,
+            Self::Cluster(c) => c.sync_user(uid, initial).await,
+        }
+    }
+
+    pub async fn replay_early_charges(&self, charges: &[(u64, ChargeToken)]) -> StoreResult<usize> {
+        match self {
+            Self::Standalone(s) => s.replay_early_charges(charges).await,
+            Self::Cluster(_) => Ok(0),
+        }
+    }
+
     pub async fn checkpoint(&self, wal_seq: u64) -> StoreResult<()> {
         match self {
             Self::Standalone(s) => s.checkpoint_to_sqlite(wal_seq).await.map(|_| ()),
@@ -312,6 +342,13 @@ impl Ledger for AnyLedger {
         }
     }
 
+    async fn refund_charge(&self, event: RefundEvent) -> StoreResult<bool> {
+        match self {
+            Self::Standalone(s) => s.refund_charge(event).await,
+            Self::Cluster(c) => c.refund_charge(event).await,
+        }
+    }
+
     async fn apply_quota_change(&self, uid: &Uid, op: QuotaOp) -> StoreResult<MtQuotas> {
         match self {
             Self::Standalone(s) => s.apply_quota_change(uid, op).await,
@@ -340,6 +377,18 @@ impl AnyConfigStore {
 
     pub fn cluster(store: Arc<ClusterConfigStore>) -> Arc<Self> {
         Arc::new(Self::Cluster(store))
+    }
+
+    /// Returns the authoritative cluster configuration version from `cluster_meta.version`
+    /// in cluster mode, or `None` in standalone mode.
+    pub async fn config_version(&self) -> StoreResult<Option<u64>> {
+        match self {
+            Self::Standalone(_) => Ok(None),
+            Self::Cluster(c) => {
+                let v = c.current_version().await?;
+                Ok(Some(u64::try_from(v.max(0)).unwrap_or(0)))
+            }
+        }
     }
 }
 

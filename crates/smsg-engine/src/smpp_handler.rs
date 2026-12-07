@@ -30,8 +30,14 @@ impl SmppServerHandler for EngineSmppServerHandler {
         mode: BindMode,
         peer_addr: SocketAddr,
     ) -> BindAuthResult {
+        if self.engine.auth_cache.is_ip_blocked(peer_addr.ip()) {
+            debug!(system_id = %req.system_id, %peer_addr, "SMPP bind rejected: peer IP temporarily throttled");
+            return BindAuthResult::Rejected(CommandStatus::EsmeRbindfail);
+        }
+
         let snapshot = self.engine.snapshots.load_full();
         let Some(user) = snapshot.user_by_username(req.system_id.as_str()) else {
+            self.engine.auth_cache.record_auth_failure(peer_addr.ip());
             debug!(system_id = %req.system_id, %peer_addr, "SMPP bind rejected: unknown system_id");
             return BindAuthResult::Rejected(CommandStatus::EsmeRinvsysid);
         };
@@ -184,6 +190,9 @@ impl SmppServerHandler for EngineSmppServerHandler {
     }
 
     async fn on_session_closed(&self, session: &SessionInfo) {
+        if let Some(ref router) = self.engine.cluster_esme_router {
+            router.notify_unbind(session.system_id.as_str());
+        }
         debug!(
             session_id = session.session_id,
             uid = %session.uid,

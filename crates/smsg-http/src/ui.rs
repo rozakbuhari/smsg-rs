@@ -5,6 +5,9 @@ use axum::routing::get;
 
 const ADMIN_HTML: &str = include_str!("../assets/admin.html");
 
+/// Restrictive Content-Security-Policy for the zero-dependency embedded Admin Web UI.
+pub const UI_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
 /// Zero-dependency embedded Admin Web UI routes mounted outside Bearer authentication.
 ///
 /// Serves only the static HTML/CSS/JS shell (zero secrets or live data). Every `/admin/*`
@@ -25,6 +28,9 @@ async fn serve_ui() -> impl IntoResponse {
         [
             (header::CACHE_CONTROL, "no-store"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::CONTENT_SECURITY_POLICY, UI_CONTENT_SECURITY_POLICY),
         ],
         Html(ADMIN_HTML),
     )
@@ -61,6 +67,15 @@ mod tests {
         assert_eq!(
             resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
             "nosniff"
+        );
+        assert_eq!(resp.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+        assert_eq!(
+            resp.headers().get(header::REFERRER_POLICY).unwrap(),
+            "no-referrer"
+        );
+        assert_eq!(
+            resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+            UI_CONTENT_SECURITY_POLICY
         );
 
         let bytes = to_bytes(resp.into_body(), 2 * 1024 * 1024).await.unwrap();
@@ -101,6 +116,9 @@ mod tests {
             "/admin/logs",
             "/admin/analytics/summary",
             "CDR / Message Log store not enabled on this node",
+            // Redacted SMPP password UI placeholder
+            "cfg.password_set",
+            "•••••••• (leave blank to keep)",
         ] {
             assert!(
                 html.contains(needle),
@@ -108,7 +126,7 @@ mod tests {
             );
         }
 
-        // Zero external CDN dependencies & strict XSS-safe DOM (no raw innerHTML)
+        // Zero external CDN dependencies, strict XSS-safe DOM, and never pre-fill cfg.password
         for forbidden in [
             "https://cdn.",
             "http://cdn.",
@@ -116,6 +134,7 @@ mod tests {
             "outerHTML",
             "insertAdjacentHTML",
             "document.write",
+            "cfg.password ||",
         ] {
             assert!(
                 !html.contains(forbidden),

@@ -14,6 +14,7 @@ use chrono::{DateTime, Utc};
 use compact_str::CompactString;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use smsg_core::CustomTlv;
 use smsg_store::{AnyCdrStore, CdrStore, SubmitLogStatusUpdate, SubmitLogUpsert};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -89,6 +90,8 @@ pub struct CdrEvent {
     pub trials: u32,
     #[serde(default)]
     pub tags: Vec<CompactString>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_tlvs: Vec<CustomTlv>,
 }
 
 /// Formats a numeric SMPP command status code as fixed-width lowercase hex (`0x00000000`).
@@ -293,7 +296,14 @@ fn open_jsonl_file(path: &Path) -> Option<File> {
         );
         return None;
     }
-    match OpenOptions::new().create(true).append(true).open(path) {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
         Ok(f) => Some(f),
         Err(err) => {
             warn!(
@@ -511,6 +521,7 @@ mod tests {
             dlr_err: (kind == CdrEventKind::DlrUpdated).then(|| CompactString::new("000")),
             trials: u32::from(kind == CdrEventKind::Acked),
             tags: vec![CompactString::new("otp")],
+            custom_tlvs: Vec::new(),
         }
     }
 
@@ -581,6 +592,20 @@ mod tests {
         let raw = std::fs::read_to_string(&jsonl_path).expect("read jsonl");
         let lines: Vec<&str> = raw.lines().collect();
         assert_eq!(lines.len(), 4);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&jsonl_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "CDR JSONL file must be created with 0600 perms"
+            );
+        }
         let parsed: CdrEvent = serde_json::from_str(lines[1]).expect("parse acked line");
         assert_eq!(parsed.kind, CdrEventKind::Acked);
         assert_eq!(parsed.status_code.as_deref(), Some("0x00000000"));

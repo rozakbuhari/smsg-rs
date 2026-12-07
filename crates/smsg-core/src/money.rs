@@ -105,3 +105,29 @@ impl fmt::Display for Money {
         write!(f, "{:.5}", self.to_f64())
     }
 }
+
+/// Default value for [`BillingPolicy::refund_on_permanent_failure`]: `true`.
+#[inline]
+pub const fn default_refund_on_permanent_failure() -> bool {
+    true
+}
+
+/// Gateway billing refund policy shared across configuration, engine, and CLI layers
+/// (`jookies/jasmin#603`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BillingPolicy {
+    /// Refund upfront charges and `submit_sm_count` when a message fails permanently
+    /// (e.g. carrier rejection like `ESME_RINVDSTADR`, validity expiry, or dead-lettering).
+    ///
+    /// Defaults to `true`. Set to `false` to match legacy Jasmin no-refund behavior.
+    #[serde(default = "default_refund_on_permanent_failure")]
+    pub refund_on_permanent_failure: bool,
+}
+
+impl Default for BillingPolicy {
+    fn default() -> Self {
+        Self {
+            refund_on_permanent_failure: default_refund_on_permanent_failure(),
+        }
+    }
+}

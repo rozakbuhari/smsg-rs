@@ -1,10 +1,13 @@
 use crate::legacy::{
-    apply_mt_json_map, attach_traceparent, extract_traceparent, validate_mt_request_completeness,
+    apply_mt_json_map, attach_traceparent, extract_traceparent, record_gateway_error,
+    validate_mt_request_completeness,
 };
+use crate::proxy::{TrustedProxies, extract_client_ip_from_extensions};
 use crate::rest::extract_basic_auth;
+use crate::{HttpExtraStats, HttpServerOptions, http_extra_stats};
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -14,16 +17,35 @@ use compact_str::CompactString;
 use serde::Serialize;
 use smsg_core::TraceContext;
 use smsg_engine::{GatewayEngine, MtSource, MtSubmitRequest};
-use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-/// Builds the modern v2 JSON API router mounted on `:1402` alongside REST.
+#[derive(Clone)]
+struct V2State {
+    engine: Arc<GatewayEngine>,
+    extra_stats: Arc<HttpExtraStats>,
+    trusted_proxies: TrustedProxies,
+    max_v2_batch_items: usize,
+}
+
+/// Builds the modern v2 JSON API router mounted on `:1402` alongside REST (default options).
 pub fn router(engine: Arc<GatewayEngine>) -> Router {
+    router_with_options(engine, &HttpServerOptions::default())
+}
+
+/// Builds the modern v2 JSON API router with explicit [`HttpServerOptions`].
+pub fn router_with_options(engine: Arc<GatewayEngine>, options: &HttpServerOptions) -> Router {
+    let extra_stats = http_extra_stats(&engine);
+    let state = V2State {
+        engine,
+        extra_stats,
+        trusted_proxies: TrustedProxies::new(options.trusted_proxies.clone()),
+        max_v2_batch_items: options.max_v2_batch_items.max(1),
+    };
     Router::new()
         .route("/v2/messages", post(handle_v2_send))
         .route("/v2/messages:batch", post(handle_v2_batch))
-        .with_state(engine)
+        .with_state(state)
 }
 
 fn json_resp(status: StatusCode, body: String) -> Response {
@@ -64,12 +86,6 @@ fn extract_v2_auth(headers: &HeaderMap) -> Option<(String, String)> {
     Some((u.to_owned(), p.to_owned()))
 }
 
-fn peer_ip_opt(extensions: &Extensions) -> Option<IpAddr> {
-    extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip())
-}
-
 #[derive(Serialize)]
 struct V2SendResponse {
     id: String,
@@ -77,7 +93,7 @@ struct V2SendResponse {
 }
 
 async fn handle_v2_send(
-    State(engine): State<Arc<GatewayEngine>>,
+    State(state): State<V2State>,
     extensions: Extensions,
     headers: HeaderMap,
     body: Bytes,
@@ -89,6 +105,7 @@ async fn handle_v2_send(
         );
     };
 
+    let engine = &state.engine;
     engine
         .http_stats
         .request_count
@@ -116,13 +133,13 @@ async fn handle_v2_send(
     let mut req = MtSubmitRequest {
         username: CompactString::new(username),
         password: Some(CompactString::new(password)),
-        peer_ip: peer_ip_opt(&extensions),
+        peer_ip: extract_client_ip_from_extensions(&extensions, &headers, &state.trusted_proxies),
         traceparent: extract_traceparent(&headers),
         source_connector: Some(CompactString::const_new("v2")),
         ..Default::default()
     };
 
-    if let Err(err) = apply_mt_json_map(&mut req, map, false, true) {
+    if let Err(err) = apply_mt_json_map(&mut req, map, false, true, false) {
         engine
             .http_stats
             .send_error_count
@@ -161,6 +178,7 @@ async fn handle_v2_send(
                 .http_stats
                 .send_error_count
                 .fetch_add(1, Ordering::Relaxed);
+            record_gateway_error(engine, &state.extra_stats, &err);
             json_error(err.http_status(), &err.to_string())
         }
     }
@@ -181,7 +199,7 @@ struct V2BatchResponse {
 }
 
 async fn handle_v2_batch(
-    State(engine): State<Arc<GatewayEngine>>,
+    State(state): State<V2State>,
     extensions: Extensions,
     headers: HeaderMap,
     body: Bytes,
@@ -193,10 +211,22 @@ async fn handle_v2_batch(
         );
     };
 
+    let engine = &state.engine;
     engine
         .http_stats
         .request_count
         .fetch_add(1, Ordering::Relaxed);
+
+    let peer_ip = extract_client_ip_from_extensions(&extensions, &headers, &state.trusted_proxies);
+
+    // Pre-authenticate and enforce `http_bulk` ONCE upfront before parsing/iterating items.
+    if let Err(err) = engine
+        .authorize_http_bulk(&username, &password, peer_ip)
+        .await
+    {
+        record_gateway_error(engine, &state.extra_stats, &err);
+        return json_error(err.http_status(), &err.to_string());
+    }
 
     let parsed: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -224,7 +254,17 @@ async fn handle_v2_batch(
         }
     };
 
-    let peer_ip = peer_ip_opt(&extensions);
+    if items.len() > state.max_v2_batch_items {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "batch item count ({}) exceeds maximum allowed ({})",
+                items.len(),
+                state.max_v2_batch_items
+            ),
+        );
+    }
+
     let batch_traceparent =
         TraceContext::from_header_or_new(extract_traceparent(&headers).as_deref()).to_traceparent();
     let mut results = Vec::with_capacity(items.len());
@@ -256,7 +296,7 @@ async fn handle_v2_batch(
             ..Default::default()
         };
 
-        if let Err(err) = apply_mt_json_map(&mut req, map, false, true)
+        if let Err(err) = apply_mt_json_map(&mut req, map, false, true, false)
             .and_then(|()| validate_mt_request_completeness(&req, true))
         {
             failed += 1;
@@ -293,6 +333,7 @@ async fn handle_v2_batch(
                     .http_stats
                     .send_error_count
                     .fetch_add(1, Ordering::Relaxed);
+                record_gateway_error(engine, &state.extra_stats, &err);
                 results.push(V2BatchItemResult::Error {
                     error: err.to_string(),
                     status: err.http_status().as_u16(),

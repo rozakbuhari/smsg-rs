@@ -545,7 +545,12 @@ async fn bug6_sub_1mps_qos_and_multi_day_age() {
         .expect("submit_mt");
 
     common::wait_until(Duration::from_secs(5), || smsc.captured_pdus().len() == 1).await;
-    assert_eq!(smsc.captured_pdus()[0].validity_period.as_str(), "2880");
+    // HTTP integer minutes ("2880" = 48h = 2 days) must be converted to canonical 16-char SMPP
+    // relative time before wire transmission (`jookies/jasmin#623`).
+    assert_eq!(
+        smsc.captured_pdus()[0].validity_period.as_str(),
+        "000002000000000R"
+    );
 
     engine.shutdown().await;
     smsc.shutdown();

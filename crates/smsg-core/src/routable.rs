@@ -21,6 +21,8 @@ bitflags! {
         const PRIORITY_FLAG          = 1 << 8;
         const SCHEDULE_DELIVERY_TIME = 1 << 9;
         const VALIDITY_PERIOD        = 1 << 10;
+        const SOURCE_ADDR            = 1 << 11;
+        const DESTINATION_ADDR       = 1 << 12;
     }
 }
 
@@ -38,6 +40,8 @@ impl PduParamLocks {
             "priority_flag" => Some(Self::PRIORITY_FLAG),
             "schedule_delivery_time" => Some(Self::SCHEDULE_DELIVERY_TIME),
             "validity_period" => Some(Self::VALIDITY_PERIOD),
+            "source_addr" => Some(Self::SOURCE_ADDR),
+            "destination_addr" => Some(Self::DESTINATION_ADDR),
             _ => None,
         }
     }
