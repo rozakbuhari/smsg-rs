@@ -4,7 +4,6 @@ targets = ["x86_64-unknown-linux-gnu"]
 [advisories]
 ignore = [
     # Unmaintained crate advisories (no known exploitable CVE; tracked for dependency cleanup, review by 2027-06-30)
-    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 2.2.0 (unmaintained; used in smsg-smpp for PEM loading). Migrate to rustls-pki-types PemObject; review by 2027-06-30." },
     { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 (unmaintained; used in smsg-store/smsg-engine for trusted internal WAL/JetStream envelopes only). Migrate to postcard/bincode 2 with wire-format migration; review by 2027-06-30." },
     { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 (unmaintained notice; used across workspace for timestamps and DateInterval/TimeInterval filters). Migrate to jiff; review by 2027-06-30." },
     # Scoped vulnerability advisories with verified non-exploitation in smsg-rs (review by 2027-03-31)

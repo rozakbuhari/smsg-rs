@@ -750,3 +750,104 @@ async fn server_listen_ipv6_tls_handshake_timeout_and_drain_timeout_abort() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn client_tls_loads_native_certs_and_server_reloads_from_disk_files() {
+    use smsg_core::SmppTlsConfig;
+    use smsg_smpp::build_client_tls_config;
+
+    // 1. Default system CA store loads cleanly via rustls-native-certs without hardcoded paths.
+    let default_client_cfg = build_client_tls_config(&SmppTlsConfig {
+        enabled: true,
+        ca_path: None,
+        cert_path: None,
+        key_path: None,
+        danger_accept_invalid_certs: false,
+    })
+    .expect("native CA client TLS config must build");
+    let _ = default_client_cfg;
+
+    // 2. ReloadableServerTls::from_files + reload_from_files swaps certs on disk live.
+    let dir = std::env::temp_dir().join(format!("smsg-smpp-tls-reload-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cert_path = dir.join("server.crt");
+    let key_path = dir.join("server.key");
+
+    let cert1 = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert2 = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    std::fs::write(&cert_path, cert1.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert1.key_pair.serialize_pem()).unwrap();
+
+    let server_tls = ReloadableServerTls::from_files(&cert_path, &key_path).unwrap();
+    let listener = SmppServer::<AdvHandler>::bind_listener(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        0,
+    ))
+    .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = SmppServer::new(
+        SmppServerConfig {
+            bind_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+        Arc::new(AdvHandler::default()),
+        Arc::new(SmppServerRegistry::new()),
+        Arc::new(SmppServerStats::new()),
+        Some(server_tls.clone()),
+    );
+    let cancel = CancellationToken::new();
+    let srv_task = tokio::spawn(server.serve_listener(listener, cancel.clone()));
+
+    // Initial connection succeeds with cert1 CA, fails with cert2 CA.
+    let c1 = build_client_tls_config_from_ca_pem(cert1.cert.pem().as_bytes()).unwrap();
+    let c2 = build_client_tls_config_from_ca_pem(cert2.cert.pem().as_bytes()).unwrap();
+
+    let tcp1 = TcpStream::connect(addr).await.unwrap();
+    let mut tls1 = TlsConnector::from(c1.clone())
+        .connect(parse_server_name("localhost").unwrap(), tcp1)
+        .await
+        .expect("cert1 handshake before reload");
+    let mut b1 = BytesMut::new();
+    write_pdu(&mut tls1, &bind_pdu(CommandId::BindTransceiver, 1, "u1")).await;
+    assert_eq!(
+        read_pdu(&mut tls1, &mut b1).await.unwrap().command_status(),
+        CommandStatus::EsmeRok
+    );
+
+    // Swap cert/key files on disk and reload from files.
+    std::fs::write(&cert_path, cert2.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert2.key_pair.serialize_pem()).unwrap();
+    server_tls.reload_from_files(&cert_path, &key_path).unwrap();
+
+    // New connection trusting cert2 succeeds; new connection trusting only cert1 fails.
+    let tcp2 = TcpStream::connect(addr).await.unwrap();
+    let mut tls2 = TlsConnector::from(c2)
+        .connect(parse_server_name("localhost").unwrap(), tcp2)
+        .await
+        .expect("cert2 handshake after reload");
+    let mut b2 = BytesMut::new();
+    write_pdu(&mut tls2, &bind_pdu(CommandId::BindTransceiver, 2, "u2")).await;
+    assert_eq!(
+        read_pdu(&mut tls2, &mut b2).await.unwrap().command_status(),
+        CommandStatus::EsmeRok
+    );
+
+    let tcp_old = TcpStream::connect(addr).await.unwrap();
+    assert!(
+        TlsConnector::from(c1)
+            .connect(parse_server_name("localhost").unwrap(), tcp_old)
+            .await
+            .is_err(),
+        "new connection trusting only old cert1 must fail after reload"
+    );
+
+    // Corrupt cert on disk returns error and preserves cert2.
+    std::fs::write(&cert_path, b"not a valid pem").unwrap();
+    assert!(server_tls.reload_from_files(&cert_path, &key_path).is_err());
+
+    cancel.cancel();
+    drop(tls1);
+    drop(tls2);
+    srv_task.await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

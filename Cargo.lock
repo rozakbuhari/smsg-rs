@@ -3040,15 +3040,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustls-pemfile"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
-dependencies = [
- "rustls-pki-types",
-]
-
-[[package]]
 name = "rustls-pki-types"
 version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3505,6 +3496,7 @@ dependencies = [
 name = "smsg-grpc"
 version = "0.5.2"
 dependencies = [
+ "arc-swap",
  "base64 0.22.1",
  "bytes",
  "compact_str",
@@ -3514,6 +3506,7 @@ dependencies = [
  "protox",
  "rcgen",
  "rustls",
+ "rustls-pki-types",
  "serde_json",
  "smallvec",
  "smsg-core",
@@ -3523,6 +3516,7 @@ dependencies = [
  "socket2 0.5.10",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tonic",
@@ -3535,6 +3529,7 @@ dependencies = [
 name = "smsg-http"
 version = "0.5.2"
 dependencies = [
+ "arc-swap",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -3548,7 +3543,7 @@ dependencies = [
  "rcgen",
  "reqwest 0.12.28",
  "rustls",
- "rustls-pemfile",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
@@ -3644,7 +3639,8 @@ dependencies = [
  "rcgen",
  "rusmpp",
  "rustls",
- "rustls-pemfile",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "scc",
  "serde",
  "slab",

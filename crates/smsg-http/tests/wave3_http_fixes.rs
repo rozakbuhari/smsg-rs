@@ -14,9 +14,10 @@ use smsg_engine::{
     verify_webhook_signature,
 };
 use smsg_http::{
-    HttpServerOptions, HttpTlsConfig, TrustedProxies, build_admin_router_with_options,
-    build_legacy_router_with_options, build_metrics_router, build_rest_router_with_options,
-    extract_client_ip, legacy_router, rest_router, serve_http_with_tls, ui,
+    HttpServerOptions, HttpTlsConfig, ReloadableHttpTls, TlsReloadRegistry, TlsReloadSummary,
+    TrustedProxies, build_admin_router_with_options, build_legacy_router_with_options,
+    build_metrics_router, build_rest_router_with_options, extract_client_ip, legacy_router,
+    rest_router, serve_http_with_reloadable_tls, serve_http_with_tls, ui,
 };
 use smsg_router::{InterceptorRule, MtRoute, MtRouteKind};
 use smsg_store::{
@@ -1483,6 +1484,313 @@ async fn http_body_limit_and_native_rustls_tls_with_connect_info() {
         .expect("TLS server should shut down promptly")
         .expect("TLS server task panicked");
     assert!(serve_res.is_ok());
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_tls_hot_reload_via_admin_endpoint_and_file_watcher() {
+    let dir = TempDir::new().unwrap();
+    let engine = GatewayEngine::open(dir.path(), EngineConfig::default())
+        .await
+        .unwrap();
+
+    let cert_dir = TempDir::new().unwrap();
+    let cert_path = cert_dir.path().join("admin.crt");
+    let key_path = cert_dir.path().join("admin.key");
+
+    let cert1 =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+            .unwrap();
+    let cert2 =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+            .unwrap();
+    let cert3 =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+            .unwrap();
+
+    std::fs::write(&cert_path, cert1.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert1.key_pair.serialize_pem()).unwrap();
+
+    let tls_cfg = HttpTlsConfig::new(&cert_path, &key_path);
+    let reloadable = ReloadableHttpTls::from_config(&tls_cfg).unwrap();
+    let registry = Arc::new(TlsReloadRegistry::new());
+    registry.register_http("admin_http", &tls_cfg, reloadable.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let admin_app = build_admin_router_with_options(
+        engine.clone(),
+        Some("reload-token".into()),
+        false,
+        HttpServerOptions {
+            tls_reload_registry: Some(registry.clone()),
+            ..HttpServerOptions::default()
+        },
+    );
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        serve_http_with_reloadable_tls(listener, admin_app, reloadable, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let build_client = |pem: &str| {
+        let ca = reqwest::Certificate::from_pem(pem.as_bytes()).unwrap();
+        reqwest::Client::builder()
+            .add_root_certificate(ca)
+            .tls_built_in_root_certs(false)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+    };
+
+    let client1 = build_client(&cert1.cert.pem());
+    let client2 = build_client(&cert2.cert.pem());
+    let client3 = build_client(&cert3.cert.pem());
+    let base_url = format!("https://127.0.0.1:{}", addr.port());
+
+    // 1. Before reload: client1 succeeds, client2 fails verification, unauth reload returns 401.
+    assert_eq!(
+        client1
+            .get(format!("{base_url}/readyz"))
+            .send()
+            .await
+            .expect("client1 readyz")
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert!(
+        client2
+            .get(format!("{base_url}/readyz"))
+            .send()
+            .await
+            .is_err(),
+        "client2 must fail before reload"
+    );
+    assert_eq!(
+        client1
+            .post(format!("{base_url}/admin/tls/reload"))
+            .send()
+            .await
+            .expect("unauth reload")
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    // 2. Swap cert1 -> cert2 on disk and trigger POST /admin/tls/reload.
+    std::fs::write(&cert_path, cert2.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert2.key_pair.serialize_pem()).unwrap();
+
+    let reload_resp = client1
+        .post(format!("{base_url}/admin/tls/reload"))
+        .header(header::AUTHORIZATION, "Bearer reload-token")
+        .send()
+        .await
+        .expect("POST /admin/tls/reload");
+    assert_eq!(reload_resp.status(), reqwest::StatusCode::OK);
+    let summary: TlsReloadSummary = reload_resp.json().await.unwrap();
+    assert_eq!(summary.status, "ok");
+    assert_eq!(summary.total, 1);
+    assert_eq!(summary.reloaded, 1);
+    assert_eq!(summary.failed, 0);
+    assert_eq!(summary.listeners[0].listener, "admin_http");
+    assert!(summary.listeners[0].reloaded);
+    assert!(summary.listeners[0].error.is_none());
+
+    // 3. New connection trusting cert2 succeeds; fresh client trusting only cert1 fails!
+    assert_eq!(
+        client2
+            .get(format!("{base_url}/readyz"))
+            .send()
+            .await
+            .expect("client2 readyz after reload")
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    let fresh_client1 = build_client(&cert1.cert.pem());
+    assert!(
+        fresh_client1
+            .get(format!("{base_url}/readyz"))
+            .send()
+            .await
+            .is_err(),
+        "new connection trusting only cert1 must fail after hot-reload to cert2"
+    );
+
+    // 4. Corrupt cert on disk: reload returns 500 with error detail, keeps cert2 active!
+    std::fs::write(&cert_path, b"corrupt pem data").unwrap();
+    let bad_resp = client2
+        .post(format!("{base_url}/admin/tls/reload"))
+        .header(header::AUTHORIZATION, "Bearer reload-token")
+        .send()
+        .await
+        .expect("POST /admin/tls/reload with bad cert");
+    assert_eq!(
+        bad_resp.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let bad_summary: TlsReloadSummary = bad_resp.json().await.unwrap();
+    assert_eq!(bad_summary.status, "error");
+    assert_eq!(bad_summary.reloaded, 0);
+    assert_eq!(bad_summary.failed, 1);
+    assert!(bad_summary.listeners[0].error.is_some());
+
+    let fresh_client2 = build_client(&cert2.cert.pem());
+    assert_eq!(
+        fresh_client2
+            .get(format!("{base_url}/readyz"))
+            .send()
+            .await
+            .expect("cert2 must remain active after failed reload")
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    // 5. Periodic file watcher automatically detects cert3 on disk and hot-reloads!
+    let watcher_cancel = tokio_util::sync::CancellationToken::new();
+    let watcher_task = registry.spawn_watcher(Duration::from_millis(60), watcher_cancel.clone());
+
+    std::fs::write(&cert_path, cert3.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert3.key_pair.serialize_pem()).unwrap();
+
+    let mut observed_cert3 = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok(resp) = client3.get(format!("{base_url}/readyz")).send().await
+            && resp.status() == reqwest::StatusCode::OK
+        {
+            observed_cert3 = true;
+            break;
+        }
+    }
+    assert!(
+        observed_cert3,
+        "TLS periodic file watcher must automatically hot-reload cert3"
+    );
+
+    watcher_cancel.cancel();
+    let _ = watcher_task.await;
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("server shutdown")
+        .expect("server join");
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn admin_smpp_connector_interface_version_crud_and_patch() {
+    let dir = TempDir::new().unwrap();
+    let engine = GatewayEngine::open(dir.path(), EngineConfig::default())
+        .await
+        .unwrap();
+    let app = build_admin_router_with_options(
+        engine.clone(),
+        Some("tok".into()),
+        false,
+        HttpServerOptions::default(),
+    );
+
+    // Create connector with interface_version = 0x50 (80)
+    let mut cfg = SmppClientConfig::new(Cid::new("smsc_v5").unwrap(), "127.0.0.1", 2775);
+    cfg.enabled = false;
+    cfg.interface_version = Some(0x50);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/admin/connectors/smpp")
+                .header(header::AUTHORIZATION, "Bearer tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&cfg).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let created: RedactedSmppClientConfig =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(created.interface_version, Some(0x50));
+
+    // PATCH interface_version to 52 (0x34)
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/admin/connectors/smpp/smsc_v5")
+                .header(header::AUTHORIZATION, "Bearer tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"interface_version": 52}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let patched: RedactedSmppClientConfig =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(patched.interface_version, Some(0x34));
+
+    // PATCH interface_version to null resets to None (default 0x34)
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/admin/connectors/smpp/smsc_v5")
+                .header(header::AUTHORIZATION, "Bearer tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"interface_version": null}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let reset: RedactedSmppClientConfig =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(reset.interface_version, None);
+
+    // Invalid interface_version on PATCH is rejected (422 Unprocessable Entity from Json extractor)
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/admin/connectors/smpp/smsc_v5")
+                .header(header::AUTHORIZATION, "Bearer tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"interface_version": 99}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        resp.status().is_client_error(),
+        "invalid interface_version PATCH must be rejected with 4xx, got {}",
+        resp.status()
+    );
+
+    // Invalid interface_version on POST is rejected with 400 Bad Request
+    let mut bad_json = serde_json::to_value(&cfg).unwrap();
+    bad_json["interface_version"] = serde_json::json!(99);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/admin/connectors/smpp")
+                .header(header::AUTHORIZATION, "Bearer tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&bad_json).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
     engine.shutdown().await;
 }
