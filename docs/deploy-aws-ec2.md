@@ -83,7 +83,7 @@ sudo sysctl --system
 ### 1.4 Install `smsg` & `smsgctl` Static Binaries
 
 ```bash
-VERSION="v0.4.0"
+VERSION="v0.5.0"
 ARCH=$(uname -m)
 case "$ARCH" in
   aarch64) ASSET="linux-arm64-static" ;;
@@ -389,7 +389,7 @@ curl -fsS http://nats-1.internal:8222/jsz | jq '{server_id: .server_id, meta: .m
 
 On each `smsg` EC2 node (spread across AZs):
 1. Apply the kernel sysctl tuning from [Section 1.3](#13-os--kernel-tuning).
-2. Install `smsg` and `smsgctl` from [Section 1.4](#14-install-smsg--smsgctl-static-binaries) (or run `ghcr.io/rozakbuhari/smsg-rs:v0.4.0` under Docker/systemd).
+2. Install `smsg` and `smsgctl` from [Section 1.4](#14-install-smsg--smsgctl-static-binaries) (or run `ghcr.io/rozakbuhari/smsg-rs:v0.5.0` under Docker/systemd).
 3. Create the `smsg` system user and directories required by `smsg.service`:
    ```bash
    sudo mkdir -p /var/lib/smsg /var/log/smsg /etc/smsg
