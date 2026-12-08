@@ -46,6 +46,7 @@ resource "azurerm_linux_virtual_machine" "sim" {
   name                            = "vm-smsg-sim"
   resource_group_name             = azurerm_resource_group.demo.name
   location                        = azurerm_resource_group.demo.location
+  zone                            = var.availability_zone
   size                            = var.sim_vm_size
   admin_username                  = var.admin_username
   disable_password_authentication = true
@@ -94,6 +95,7 @@ resource "azurerm_linux_virtual_machine" "gw" {
   name                            = "vm-smsg-gw"
   resource_group_name             = azurerm_resource_group.demo.name
   location                        = azurerm_resource_group.demo.location
+  zone                            = var.availability_zone
   size                            = var.gw_vm_size
   admin_username                  = var.admin_username
   disable_password_authentication = true

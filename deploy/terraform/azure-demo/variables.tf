@@ -11,9 +11,15 @@ variable "resource_group_name" {
 }
 
 variable "location" {
-  description = "Azure region (e.g. southeastasia, eastus, westeurope)."
+  description = "Azure region (e.g. indonesiacentral, eastasia, southeastasia)."
   type        = string
   default     = "southeastasia"
+}
+
+variable "availability_zone" {
+  description = "Optional Azure Availability Zone (e.g. '1') when a VM SKU is only available in specific zones."
+  type        = string
+  default     = null
 }
 
 variable "domain" {
