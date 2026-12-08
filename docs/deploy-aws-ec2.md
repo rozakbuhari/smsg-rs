@@ -83,7 +83,7 @@ sudo sysctl --system
 ### 1.4 Install `smsg` & `smsgctl` Static Binaries
 
 ```bash
-VERSION="v0.5.3"
+VERSION="v0.6.0"
 ARCH=$(uname -m)
 case "$ARCH" in
   aarch64) ASSET="linux-arm64-static" ;;
@@ -141,8 +141,8 @@ rest_bind = "0.0.0.0:1402"
 bind = "0.0.0.0:2775"
 # Enable TLS 1.2/1.3 for external ESMEs (hot-reloads via file-mtime watching, SIGHUP, or POST /admin/tls/reload):
 # tls_bind = "0.0.0.0:2776"
-# cert_path = "/etc/smsg/tls/fullchain.pem"
-# key_path = "/etc/smsg/tls/privkey.pem"
+# tls_cert_path = "/etc/smsg/tls/fullchain.pem"
+# tls_key_path = "/etc/smsg/tls/privkey.pem"
 system_id = "smsg-prod"
 bind_timeout_secs = 30
 enquire_link_interval_secs = 30
@@ -389,7 +389,7 @@ curl -fsS http://nats-1.internal:8222/jsz | jq '{server_id: .server_id, meta: .m
 
 On each `smsg` EC2 node (spread across AZs):
 1. Apply the kernel sysctl tuning from [Section 1.3](#13-os--kernel-tuning).
-2. Install `smsg` and `smsgctl` from [Section 1.4](#14-install-smsg--smsgctl-static-binaries) (or run `ghcr.io/rozakbuhari/smsg-rs:v0.5.3` under Docker/systemd).
+2. Install `smsg` and `smsgctl` from [Section 1.4](#14-install-smsg--smsgctl-static-binaries) (or run `ghcr.io/rozakbuhari/smsg-rs:v0.6.0` under Docker/systemd).
 3. Create the `smsg` system user and directories required by `smsg.service`:
    ```bash
    sudo mkdir -p /var/lib/smsg /var/log/smsg /etc/smsg
@@ -429,8 +429,8 @@ rest_bind = "0.0.0.0:1402"
 [smpp_server]
 bind = "0.0.0.0:2775"
 # tls_bind = "0.0.0.0:2776"
-# cert_path = "/etc/smsg/tls/fullchain.pem"
-# key_path = "/etc/smsg/tls/privkey.pem"
+# tls_cert_path = "/etc/smsg/tls/fullchain.pem"
+# tls_key_path = "/etc/smsg/tls/privkey.pem"
 system_id = "smsg-prod"
 bind_timeout_secs = 30
 enquire_link_interval_secs = 30

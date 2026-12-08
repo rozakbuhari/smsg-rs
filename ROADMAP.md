@@ -1,6 +1,6 @@
 # `smsg-rs` Public Roadmap
 
-`smsg-rs` is a pure-community, dual-licensed (`MIT OR Apache-2.0`) carrier-grade SMS gateway written in Rust. This roadmap outlines the path from `v0.5.3` to a stable, production-certified **`v1.0.0` LTS** release and beyond.
+`smsg-rs` is a pure-community, dual-licensed (`MIT OR Apache-2.0`) carrier-grade SMS gateway written in Rust. This roadmap outlines the path from `v0.6.0` to a stable, production-certified **`v1.0.0` LTS** release and beyond.
 
 > **Governance & Licensing Commitment:** `smsg-rs` is 100% open source under `MIT OR Apache-2.0` with **no open-core or enterprise paywall split**. Production security and operations capabilities—including Admin RBAC, secret references, GDPR MSISDN controls, signed SLSA/Cosign/SBOM releases, and official client SDKs—ship directly to the community.
 
@@ -36,7 +36,7 @@ flowchart LR
 
 ## Release Milestones
 
-### `v0.5.3` — Truth-in-Docs & Community Readiness *(Current)*
+### `v0.5.3` — Truth-in-Docs & Community Readiness *(Completed)*
 
 Closes every doc-vs-code discrepancy and establishes community repository health prior to the public docs site soft launch.
 
@@ -55,24 +55,24 @@ Closes every doc-vs-code discrepancy and establishes community repository health
 
 ---
 
-### `v0.6.0` — Foundations Freeze & API v2
+### `v0.6.0` — Foundations Freeze & API v2 *(Current — Completed)*
 
-Replaces fragile pre-1.0 binary/SQL internals and locks down the v1.0-bound wire, API, configuration, and telemetry contracts.
+Replaces pre-1.0 binary/SQL internals and locks down the v1.0-bound wire, API, configuration, and telemetry contracts.
 
 - **Versioned Storage & Wire Formats:**
-  - Replace unmaintained `bincode 1.3` (`RUSTSEC-2025-0141`) with versioned, evolvable framing across `fjall` WAL/DLQ/DLR and NATS JetStream (`SMSG_MT`, `SMSG_DLQ`, `SMSG_DLR`, `SMSG_ESME_DELIVER`, `SMSG_MO_REASSEMBLY`) with explicit schema-version headers.
-  - Introduce checksummed `sqlx::migrate!` SQL migrations for SQLite and PostgreSQL (with PostgreSQL startup advisory locks and `smsg db migrate`), reserving non-breaking nullable schema hooks (`tenant_id`, `buy_rate_micros`, `margin_micros`) for `v1.1+`.
-  - Add NATS JetStream `max_bytes` / `max_age` safety caps on `SMSG_MT` and `SMSG_DLQ`.
+  - [x] Migrated all durable `fjall` WAL/DLQ/DLR records and NATS JetStream/KV envelopes (`SMSG_MT`, `SMSG_DLQ`, `SMSG_DLR`, `SMSG_DLR_PENDING`, `SMSG_ESME_DELIVER`, `SMSG_MO_REASSEMBLY`) to versioned, evolvable `prost` wire framing (`SMGW\x01`, `SMDL\x01`, `SMDR\x01`, `SMPO\x01`, `SMMT\x01`, `SMMP\x01`, `SMDP\x02`, `SMMO\x01`) with `X-Smsg-Schema-Version: 1` headers (removing `RUSTSEC-2025-0141`).
+  - [x] Introduced checksummed `sqlx::migrate!` SQL migrations for SQLite and PostgreSQL (with PostgreSQL startup advisory lock `7382910451234567` and `smsg db migrate`), reserving non-breaking nullable schema hooks (`tenant_id`, `buy_rate_micros`, `margin_micros`) for `v1.1+`.
+  - [x] Added NATS JetStream `max_bytes` / `max_msgs` / `max_age` safety caps on `SMSG_MT` and `SMSG_DLQ`, plus configurable `pg_max_connections`.
 - **Public API & Config Hardening:**
-  - **gRPC v2 (`proto/smsg/v2/gateway.proto`):** Switch monetary fields from `double` to fixed-point `int64 *_micros`, replace stringly-typed enums with proto enums, add `idempotency_key`, `GetMessageStatus`, `grpc.health.v1`, `grpc.reflection.v1`, and `buf breaking` CI enforcement.
-  - **HTTP `/v2`:** Complete resource model (`GET /v2/messages/{id}`, `GET /v2/balance`, `POST /v2/rate`), `Idempotency-Key` deduplication, RFC 9457 structured errors, dedicated scoped Bearer API keys, and published OpenAPI 3.1 specifications.
-  - **Configuration (`smsg.toml`):** Add `schema_version = 1`, `deny_unknown_fields`, unified TLS key naming, and expose WAL/DLR/HTTP/gRPC/webhook/DB-pool tuning knobs.
-  - **Observability:** Add Prometheus latency histograms and gRPC, DLQ, DLR, CDR-drop, webhook, and HA counters.
+  - [x] **gRPC v2 (`proto/smsg/v2/gateway.proto`):** Switched monetary fields to fixed-point `int64 *_micros`, added typed proto enums (`DlrMethod`, `TlvValueType`), `idempotency_key` / `idempotency_replayed`, `GetMessageStatus`, `grpc.health.v1`, `grpc.reflection.v1`, revocable `Bearer smsg_live_...` auth, and `buf.yaml` (`buf lint` / `buf breaking`) CI enforcement.
+  - [x] **HTTP `/v2`:** Completed resource model (`GET /v2/messages/{id}`, `GET /v2/balance`, `POST /v2/rate`), `Idempotency-Key` deduplication, RFC 9457 `application/problem+json` errors, dedicated scoped revocable `smsg_live_...` Bearer API keys (`/admin/api-keys`), and published OpenAPI 3.1.0 specification (`/openapi.json`, `crates/smsg-http/openapi/v2.json`).
+  - [x] **Configuration (`smsg.toml`):** Added `schema_version = 1`, `deny_unknown_fields`, canonical `tls_cert_path`/`tls_key_path`, and exposed `[storage]`/`[wal]`/`[dlr]`/`[engine]`/`[http]`/`[grpc]`/`[cluster]` tuning knobs.
+  - [x] **Observability:** Added 6 lock-free Prometheus latency histograms and 23 operational counters/gauges across gRPC, DLQ, DLR, CDR-drop, webhook, auth, idempotency, and HA (78 families total).
 - **Web & WASM Track (`crates/smsg-wasm`):**
-  - Feature-gate internal crates (`smsg-core`, `smsg-sms`, `smsg-smpp`) for `wasm32-unknown-unknown` to power 100% client-side browser utilities (`< 350 KB` gzipped):
+  - [x] Feature-gated internal crates (`smsg-core`, `smsg-sms`, `smsg-smpp`) for `wasm32-unknown-unknown` to power 100% client-side browser utilities at `https://smsg-rs.dev/tools/`:
     1. **SMS Segment, Cost & Trap Inspector** (GSM-7/UCS-2/NLI cost-bomb highlighter, 1-click GSM-7 sanitize, UDH8/SAR hex preview, TON/NPI inspector).
     2. **SMPP v3.4/v5.0 PDU Hex Decoder & DLR Parser** (byte-to-field inspector, TLV decoder, automatic `deliver_sm` receipt parsing).
-  - Launch the **Scalar OpenAPI 3.1 Playground**, generated gRPC v2 reference, and `/llms.txt`.
+  - [x] Launched the self-hosted **Scalar OpenAPI 3.1 Playground** (`/reference/api-playground/`), auto-generated gRPC v2 reference (`/reference/grpc-v2/`), and `/llms.txt` + `/llms-full.txt`.
 
 ---
 

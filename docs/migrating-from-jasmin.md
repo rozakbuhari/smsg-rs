@@ -223,7 +223,7 @@ log_body = true                            # redacted as "** <N> byte content **
 
 Jasmin's SMPP server has no native TLS listener, so production setups typically wrap `:2775` in a `stunnel` sidecar. `smsg-rs` terminates SMPP-over-TLS natively on `:2776` with zero-downtime certificate hot-reload (automatic file-mtime watching, `SIGHUP`, and `POST /admin/tls/reload` across all native TLS listeners):
 
-- **Standalone / `smsg.toml`**: Set `tls_bind`, `cert_path`, and `key_path` under `[smpp_server]`.
+- **Standalone / `smsg.toml`**: Set `tls_bind`, `tls_cert_path`, and `tls_key_path` under `[smpp_server]`.
 - **Kubernetes (Helm)**: Enable `smppTls` in `deploy/helm/smsg-rs/values.yaml` (either pointing at an existing TLS Secret or letting `cert-manager` provision and renew it automatically):
 
 ```yaml
@@ -242,7 +242,7 @@ smppTls:
   reloaderAnnotation: true # optional Stakater Reloader annotation
 ```
 
-The Helm chart automatically exposes TCP port `2776` (`smpp-tls`), mounts the TLS secret read-only at `/etc/smsg/tls`, and renders `[smpp_server].tls_bind`, `cert_path`, and `key_path`.
+The Helm chart automatically exposes TCP port `2776` (`smpp-tls`), mounts the TLS secret read-only at `/etc/smsg/tls`, and renders `[smpp_server].tls_bind`, `tls_cert_path`, and `tls_key_path`.
 
 ---
 

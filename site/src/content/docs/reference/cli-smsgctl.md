@@ -36,6 +36,21 @@ smsg config apply -c /etc/smsg/smsg.toml -f snapshot.json --dry-run
 smsg config apply -c /etc/smsg/smsg.toml -f snapshot.json
 ```
 
+### `smsg db migrate`
+
+Run pending checksummed `sqlx::migrate!` SQL migrations (standalone SQLite or cluster PostgreSQL) and exit cleanly without starting network listeners—ideal for Kubernetes `initContainer` / Helm pre-upgrade Jobs:
+
+```bash
+# Infer SQLite (data_dir/config.db) or PostgreSQL ([cluster].postgres_url) from smsg.toml
+smsg db migrate -c /etc/smsg/smsg.toml
+
+# Or target a database explicitly without a config file
+smsg db migrate --sqlite-path /var/lib/smsg/config.db
+smsg db migrate --postgres-url "postgres://smsg@db.internal:5432/smsg?sslmode=require"
+```
+
+In cluster mode, PostgreSQL migrations acquire a session-level advisory lock (`pg_advisory_lock(7382910451234567)`) so concurrent Kubernetes pod startups never race DDL. Pre-`v0.6.0` SQLite and PostgreSQL databases upgrade cleanly in place with zero data loss.
+
 ### `smsg migrate jasmin`
 
 Safely convert a Jasmin `jcli` text dump or structured JSON export into `smsg-rs` JSON (recommended) or TOML—refusing Python `pickle` binaries (CWE-502):
