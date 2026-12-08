@@ -8,8 +8,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+---
+
+## [0.6.0] - 2026-12-08
+
+### Added
+- **Versioned evolvable `prost` wire framing (`smsg-store`):** Replaced non-versioned binary serialization across standalone `fjall` (`SMGW\x01`, `SMDL\x01`, `SMDR\x01`) and NATS JetStream/KV (`SMMT\x01`, `SMMP\x01`, `SMDR\x01`, `SMPO\x01`, `SMDP\x02`, `SMMO\x01`, plus `X-Smsg-Schema-Version: 1` header) for forward/backward compatibility during mixed-version rolling upgrades.
+- **Checksummed `sqlx::migrate!` SQL migrations & `smsg db migrate` CLI:** Added numbered SQLite and PostgreSQL migrations (`0001_initial.sql`, `0002_v060_foundations.sql`) with a PostgreSQL startup session advisory lock (`pg_advisory_lock(7382910451234567)`), seamless in-place `v0.5.3` database upgrade support, reserved nullable hooks (`tenant_id`, `buy_rate_micros`, `margin_micros`) for `v1.1+`, and a standalone `smsg db migrate` CLI subcommand (`-c`, `--sqlite-path`, `--postgres-url`).
+- **JetStream & PostgreSQL governance limits (`[cluster]`):** Added configurable `mt_stream_max_{bytes,msgs,age_secs}`, `dlq_stream_max_{bytes,msgs,age_secs}`, `dlr_ttl_hours`, `dlr_pending_ttl_hours`, and `pg_max_connections` safety caps.
+- **Complete HTTP `/v2` REST API & OpenAPI 3.1.0 (`smsg-http`):**
+  - Added `GET /v2/messages/{id}` (unified live DLR + CDR status scoped to caller UID), `GET /v2/balance`, `POST /v2/rate`, `GET /openapi.json`, and `GET /v2/openapi.json` (with checked-in `crates/smsg-http/openapi/v2.json`).
+  - Added `Idempotency-Key` header & body deduplication (with `<key>:<index>` prefix expansion on `/v2/messages:batch`) and `idempotency_replayed` indicators backed by a bounded TTL cache.
+  - Added RFC 9457 `application/problem+json` structured error payloads across all `/v2/*` routes with canonical machine-readable `code` and `smpp_status` fields.
+  - Added revocable scoped `smsg_live_<prefix>_<secret>` Bearer API keys (`GET/POST /admin/api-keys`, `DELETE /admin/api-keys/{id}`) with BLAKE3 hash persistence and instant revocation.
+- **Frozen gRPC v2 contract (`smsg-grpc`, `proto/smsg/v2/gateway.proto`):**
+  - Standardized fixed-point `int64 *_micros` monetary fields, typed `DlrMethod` & `TlvValueType` enums, `idempotency_key` / `idempotency_replayed`, and `GetMessageStatus` RPC.
+  - Added `grpc.health.v1.Health` (transitioning to `NOT_SERVING` on graceful shutdown), `grpc.reflection.v1` server reflection, revocable `Bearer smsg_live_...` metadata auth, and `buf.yaml` (`buf lint` / `buf breaking`) CI checks.
+- **Frozen `smsg.toml` schema v1 (`schema_version = 1`):** Enforced `#[serde(deny_unknown_fields)]`, canonicalized `tls_cert_path`/`tls_key_path` across all listeners (keeping `cert_path`/`key_path` aliases with deprecation warnings), and wired full `[storage]`, `[wal]`, `[dlr]`, `[engine]`, `[http]`, `[grpc]`, and `[cluster]` tuning knobs.
+- **Expanded Prometheus Telemetry (78 families total):** Added 6 lock-free `AtomicHistogram` latency histograms (`smsg_{http,grpc,smpp}_submit_duration_seconds`, `smsg_wal_fsync_duration_seconds`, `smsg_dlr_turnaround_duration_seconds`, `smsg_webhook_rtt_duration_seconds`) and 23 operational counters/gauges across gRPC, DLQ, DLR, webhooks, CDR drops, cluster HA, auth cache/lockout, and idempotency.
+- **WASM Tools, Scalar Playground & LLM Docs (`crates/smsg-wasm`, `site/`):** Feature-gated `smsg-core`/`smsg-sms`/`smsg-smpp` for `wasm32`, added `crates/smsg-wasm` powering browser-side SMS Segment/Cost/Trap Inspector & SMPP PDU Decoder on `https://smsg-rs.dev/tools/`, launched the self-hosted Scalar OpenAPI 3.1 Playground (`/reference/api-playground/`), auto-generated gRPC v2 docs (`/reference/grpc-v2/`), and enabled `starlight-llms-txt` (`/llms.txt` & `/llms-full.txt`).
+
 ### Changed
+- **Removed `bincode 1.3` (`RUSTSEC-2025-0141`):** Eliminated `bincode` completely from workspace dependencies and `deny.toml` ignore rules.
 - **Ping liveness response:** Updated Legacy HTTP (`:1401/ping`), REST (`:1402/ping`), and gRPC v2 (`Ping`) liveness responses to return `smsg-rs/PONG` instead of the legacy Jasmin pong string.
+- **Strict Bearer API Key auth:** `/v2/*` HTTP and gRPC v2 `Authorization: Bearer ...` headers now strictly require revocable `smsg_live_...` API keys (HTTP Basic auth remains supported for username/password credentials).
 
 ---
 
@@ -80,7 +102,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
-[Unreleased]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/rozakbuhari/smsg-rs/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.3...v0.6.0
 [0.5.3]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.0...v0.5.1

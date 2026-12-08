@@ -63,6 +63,8 @@ Active nodes heartbeat into `SMSG_NODES` every `lease_renew_secs`. Each node com
 Each node maintains a dedicated egress NATS connection with lazy per-partition pull streams (`SMSG_MT`, `WorkQueue` retention, `smsg.mt.<cid>.<priority>`):
 
 - **64-way sharded in-flight tracking** avoids single-map lock contention across worker cores.
+- **JetStream stream safety caps (`v0.6.0`):** `SMSG_MT` (default `4 GiB` / `10M` msgs / `7 d`) and `SMSG_DLQ` (default `2 GiB` / `5M` msgs / `30 d`) enforce explicit `max_bytes`, `max_msgs`, and `max_age` guardrails (configurable under `[cluster]`) so a stalled carrier cannot exhaust broker disk.
+- **Versioned `prost` wire envelopes:** Every JetStream message and KV record carries a 5-byte magic + version prefix (`SMMT\x01`, `SMMP\x01`, `SMDR\x01`, `SMPO\x01`, `SMDP\x02`, `SMMO\x01`) plus the `X-Smsg-Schema-Version: 1` header for safe mixed-version rolling upgrades.
 - If a node pulls a message for a connector whose bind slot was just released to a peer, it immediately **NAKs** the JetStream message without waiting for ack-wait so the new slot owner delivers it right away.
 - Under 3-node NATS JetStream R3 Raft (`stream_replicas = 3`), killing the JetStream meta-leader mid-burst maintains **99.996% delivery success** across 1.545M messages while preserving all 8 SMSC leases (`bench/RESULTS.md`).
 
@@ -78,11 +80,13 @@ In an active-active cluster, an ESME client may be bound to **`smsg-1`**, while 
 
 ---
 
-## 5. Sub-10ms Config Propagation & Zero-Lag Revocation
+## 5. Sub-10ms Config Propagation, Zero-Lag Revocation & Advisory-Locked DDL
 
 Admin API writes on *any* node commit atomically to PostgreSQL (`cluster_meta.version += 1`) and publish a lightweight notification on `smsg.cluster.config.changed`:
 
 - Peer nodes reload from PostgreSQL and swap their `ArcSwap<GatewaySnapshot>` in **4–6 ms**.
 - User bans / disables increment `auth_epoch` and invalidate peer `AuthCache` entries and live SMPP binds in **18 ms**.
+- Revocable API key creations/revocations (`POST/DELETE /admin/api-keys`) propagate via the same `smsg.cluster.config.changed` channel.
+- Startup and `smsg db migrate` SQL schema migrations acquire PostgreSQL session advisory lock `pg_advisory_lock(7382910451234567)` (always released on exit) so simultaneous Kubernetes pod rollouts never race DDL.
 
 See the [Cluster HA Runbook](/guides/cluster-ha-runbook/) for sizing, Prometheus alerts, and rolling upgrade steps.

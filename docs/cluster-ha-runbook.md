@@ -49,7 +49,7 @@ helm upgrade --install smsg deploy/helm/smsg-rs \
 
 #### Native SMPP-over-TLS (`:2776`) on Kubernetes
 
-`smsg-rs` terminates SMPP-over-TLS natively on port `2776` (`smpp-tls`), eliminating the need for external `stunnel` sidecars or separate TCP TLS proxies. When `smppTls.enabled=true`, the chart configures `tls_bind`, `cert_path`, and `key_path` under `[smpp_server]`, mounts the TLS Secret read-only at `smppTls.mountPath` (`/etc/smsg/tls`), and exposes port `smpp-tls` (`2776`) on both the Deployment and Service.
+`smsg-rs` terminates SMPP-over-TLS natively on port `2776` (`smpp-tls`), eliminating the need for external `stunnel` sidecars or separate TCP TLS proxies. When `smppTls.enabled=true`, the chart configures `tls_bind`, `tls_cert_path`, and `tls_key_path` under `[smpp_server]`, mounts the TLS Secret read-only at `smppTls.mountPath` (`/etc/smsg/tls`), and exposes port `smpp-tls` (`2776`) on both the Deployment and Service.
 
 **Option A — Existing Kubernetes TLS Secret** (keys `tls.crt` and `tls.key`):
 

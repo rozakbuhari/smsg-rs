@@ -1,6 +1,6 @@
 ---
 interface Props {
-  active?: 'home' | 'benchmarks';
+  active?: 'home' | 'benchmarks' | 'tools' | 'playground';
 }
 const { active = 'home' } = Astro.props;
 ---
@@ -10,17 +10,24 @@ const { active = 'home' } = Astro.props;
     <a href="/" class="noc-brand" aria-label="smsg-rs home">
       <img src="/logo.svg" alt="" width="30" height="30" />
       <span class="noc-brand-name">smsg-rs</span>
-      <span class="noc-version-badge">v0.5.3</span>
+      <span class="noc-version-badge">v0.6.0</span>
     </a>
 
     <nav class="noc-nav-links" aria-label="Primary">
       <a href="/getting-started/quickstart/">Docs</a>
+      <a href="/tools/" aria-current={active === 'tools' ? 'page' : undefined}>
+        Tools
+      </a>
+      <a
+        href="/reference/api-playground/"
+        aria-current={active === 'playground' ? 'page' : undefined}
+      >
+        API Playground
+      </a>
       <a href="/benchmarks/" aria-current={active === 'benchmarks' ? 'page' : undefined}>
         Benchmarks
       </a>
-      <a href="/reference/smpp-status-codes/">SMPP Reference</a>
       <a href="/architecture/overview/">Architecture</a>
-      <a href="/getting-started/migrating-from-jasmin/">Migrate</a>
     </nav>
 
     <div class="noc-nav-actions">

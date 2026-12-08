@@ -16,6 +16,7 @@ description: Production security hardening for smsg-rs covering zero-pickle post
 ## 2. Credential Hardening, AuthCache & Per-IP Lockout
 
 - **Argon2id hashing:** User passwords are hashed with Argon2id (bounded concurrency via `Semaphore` to prevent CPU exhaustion under credential-stuffing floods).
+- **Revocable scoped Bearer API keys (`v0.6.0`):** For HTTP `/v2/*` and gRPC v2 clients, mint dedicated `smsg_live_<prefix>_<secret>` API keys via `POST /admin/api-keys` with least-privilege scopes (`messages:write`, `messages:read`, `balance:read`, `rate:read`). Only BLAKE3 hashes are stored, non-`smsg_live_` Bearer tokens are strictly rejected, and `DELETE /admin/api-keys/{id}` revokes keys immediately.
 - **Zero-lag revocation:** Verified logins are cached in a keyed-BLAKE3 `AuthCache` bound to `user.auth_epoch`. Disabling, banning, or changing a user's password increments `auth_epoch` and invalidates the cache in **0 ms** (18 ms across cluster nodes) while actively unbinding live SMPP server sessions.
 - **Per-IP failure throttling:** Repeated failed authentications trigger exponential per-IP lockout across HTTP, REST, v2, gRPC, Admin, and SMPP.
 - **Reverse-proxy client IPs:** If HTTP/REST/v2/Admin/gRPC sit behind HAProxy, Envoy, or an ALB, explicitly configure `[security].trusted_proxies`:
@@ -27,7 +28,7 @@ trusted_proxies = ["10.0.0.0/8"]
 ```
 
 :::note[SMPP Proxy Client IPs]
-**SMPP PROXY protocol v2** is planned for `v0.7.0` (not yet implemented in `v0.5.3`). To preserve real ESME client IPs for `user.smpps.ip_allowlist` and SMPP per-IP lockout today, accept ESME connections directly or behind an L4 load balancer with client IP preservation enabled (e.g. AWS NLB).
+**SMPP PROXY protocol v2** is planned for `v0.7.0` (not yet implemented in `v0.6.0`). To preserve real ESME client IPs for `user.smpps.ip_allowlist` and SMPP per-IP lockout today, accept ESME connections directly or behind an L4 load balancer with client IP preservation enabled (e.g. AWS NLB).
 :::
 
 ---
@@ -40,24 +41,24 @@ Every network listener supports native TLS 1.2/1.3 via `rustls` (no external `st
 [http]
 legacy_bind = "0.0.0.0:1401"
 rest_bind = "0.0.0.0:1402"
-cert_path = "/etc/smsg/tls/http.crt"      # or separate legacy_tls_cert_path / rest_tls_cert_path
-key_path = "/etc/smsg/tls/http.key"
+tls_cert_path = "/etc/smsg/tls/http.crt"      # or separate legacy_tls_cert_path / rest_tls_cert_path
+tls_key_path = "/etc/smsg/tls/http.key"
 
 [smpp_server]
 bind = "0.0.0.0:2775"
 tls_bind = "0.0.0.0:2776"
-cert_path = "/etc/smsg/tls/smpp.crt"
-key_path = "/etc/smsg/tls/smpp.key"
+tls_cert_path = "/etc/smsg/tls/smpp.crt"
+tls_key_path = "/etc/smsg/tls/smpp.key"
 
 [grpc]
 bind = "0.0.0.0:50051"
-cert_path = "/etc/smsg/tls/grpc.crt"
-key_path = "/etc/smsg/tls/grpc.key"
+tls_cert_path = "/etc/smsg/tls/grpc.crt"
+tls_key_path = "/etc/smsg/tls/grpc.key"
 
 [admin]
 bind = "127.0.0.1:8991"
-cert_path = "/etc/smsg/tls/admin.crt"
-key_path = "/etc/smsg/tls/admin.key"
+tls_cert_path = "/etc/smsg/tls/admin.crt"
+tls_key_path = "/etc/smsg/tls/admin.key"
 ```
 
 ### Zero-Downtime Certificate Reload (v0.5.3)
