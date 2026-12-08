@@ -681,9 +681,12 @@ async fn execute_submit_mt_after_validation(
         {
             warn!(uid = %user.uid, error = %abort_err, "failed to abort ledger charge after WAL error");
         }
-        return Err(GatewayError::Internal(format!(
-            "failed to persist MT message: {err}"
-        )));
+        return Err(match err {
+            smsg_store::StoreError::QueueFull { current, max } => {
+                GatewayError::QueueFull(format!("current={current}, max={max}"))
+            }
+            other => GatewayError::Internal(format!("failed to persist MT message: {other}")),
+        });
     }
 
     ctx.connectors.notify_egress(&cid);

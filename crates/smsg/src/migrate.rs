@@ -267,6 +267,7 @@ impl ConfigSnapshot {
                     http_throughput: u.mt.quotas.http_throughput,
                     smpps_throughput: u.mt.quotas.smpps_throughput,
                     max_bindings: u.smpps.max_bindings,
+                    http_bulk: u.mt.authorizations.http_bulk.then_some(true),
                 }
             })
             .collect();

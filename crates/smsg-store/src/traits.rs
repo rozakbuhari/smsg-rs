@@ -753,6 +753,17 @@ pub struct DailyCdrStats {
     pub total_charge_micros: i64,
 }
 
+/// Single persistence operation inside a batched [`CdrStore::apply_cdr_batch`] transaction.
+#[derive(Debug, Clone)]
+pub enum CdrBatchOp {
+    Upsert(SubmitLogUpsert),
+    UpdateStatus(SubmitLogStatusUpdate),
+    UpdateOrUpsert {
+        update: SubmitLogStatusUpdate,
+        fallback: SubmitLogUpsert,
+    },
+}
+
 /// Persistent CDR `submit_log` & analytics store (SQLite standalone / PostgreSQL cluster).
 pub trait CdrStore: Send + Sync + 'static {
     fn upsert_submit_log(
@@ -764,6 +775,9 @@ pub trait CdrStore: Send + Sync + 'static {
         &self,
         update: &SubmitLogStatusUpdate,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// Applies a batch of CDR upserts/status updates inside a single database transaction.
+    fn apply_cdr_batch(&self, ops: &[CdrBatchOp]) -> impl Future<Output = StoreResult<()>> + Send;
 
     fn get_submit_log(
         &self,

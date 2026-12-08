@@ -7,9 +7,9 @@ use crate::standalone::{
     StandaloneMessageLog,
 };
 use crate::traits::{
-    ApiKeyRecord, ArrivalSignal, BillingEvent, CdrAnalyticsFilter, CdrAnalyticsSummary, CdrStore,
-    ChargeReservation, ChargeSpec, ChargeToken, ConfigStore, DailyCdrStats, DlqEntry, DlrKey,
-    DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition, FastCharge,
+    ApiKeyRecord, ArrivalSignal, BillingEvent, CdrAnalyticsFilter, CdrAnalyticsSummary, CdrBatchOp,
+    CdrStore, ChargeReservation, ChargeSpec, ChargeToken, ConfigStore, DailyCdrStats, DlqEntry,
+    DlrKey, DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition, FastCharge,
     FilterRecord, IngressEnvelope, InterceptorDirection, InterceptorRecord, LeasedPart, Ledger,
     MessageLog, MoRouteRecord, MtRouteRecord, PartitionKey, QuotaOp, RecordId, RefundEvent,
     SubmitLogEntry, SubmitLogPage, SubmitLogQuery, SubmitLogStatusUpdate, SubmitLogUpsert,
@@ -692,6 +692,13 @@ impl CdrStore for AnyCdrStore {
         match self {
             Self::Standalone(s) => s.update_submit_status(update).await,
             Self::Cluster(c) => c.update_submit_status(update).await,
+        }
+    }
+
+    async fn apply_cdr_batch(&self, ops: &[CdrBatchOp]) -> StoreResult<()> {
+        match self {
+            Self::Standalone(s) => s.apply_cdr_batch(ops).await,
+            Self::Cluster(c) => c.apply_cdr_batch(ops).await,
         }
     }
 

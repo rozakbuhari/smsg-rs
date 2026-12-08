@@ -23,6 +23,7 @@ compact_str.workspace = true
 fjall.workspace = true
 hex.workspace = true
 ipnet.workspace = true
+mimalloc.workspace = true
 opentelemetry.workspace = true
 opentelemetry-otlp.workspace = true
 opentelemetry_sdk.workspace = true

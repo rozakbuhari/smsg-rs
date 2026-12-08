@@ -29,6 +29,14 @@ use uuid::Uuid;
 
 const WAL_SEG_PREFIX: &str = "wal_seg_";
 const DLQ_KEYSPACE: &str = "dlq";
+/// Once total `fjall` disk usage (including active journals) exceeds this threshold after
+/// reaping deleted WAL segments, nudge `fjall`'s flush worker via `rotate_memtable()` so
+/// stale journal files (`0.jnl`, ...) rotate and get evicted from disk.
+const JOURNAL_ROTATE_THRESHOLD_BYTES: u64 = 72 * 1024 * 1024;
+const QUEUE_SHRINK_THRESHOLD: usize = 4_096;
+const QUEUE_SHRINK_TARGET: usize = 1_024;
+const MAP_SHRINK_THRESHOLD: usize = 16_384;
+const MAP_SHRINK_MIN_TARGET: usize = 2_048;
 
 #[derive(Debug, Clone)]
 struct StoredDlqRecord {
@@ -402,6 +410,28 @@ impl SharedState {
                 Err(err) => {
                     warn!(segment_id = id, error = %err, "failed to drop completed WAL segment");
                 }
+            }
+        }
+
+        // `fjall` only rotates and garbage-collects journals inside its background flush
+        // worker. Because `wal_seg_*` keyspaces rotate at 50k entries (< 64 MiB memtable
+        // threshold) and are then deleted, a flush might otherwise never run and `0.jnl`
+        // would grow unboundedly on disk. Nudging the active segment's memtable rotation
+        // once journal disk usage crosses 72 MiB triggers journal rotation + eviction.
+        if dropped > 0 && self.db.disk_space().unwrap_or(0) >= JOURNAL_ROTATE_THRESHOLD_BYTES {
+            let active_seg = {
+                let active_id = self.active_seg_id.load(Ordering::Acquire);
+                self.segments.lock().get(&active_id).cloned()
+            };
+            let _ = self.dlq.rotate_memtable();
+            if let Some(active) = active_seg
+                && let Err(err) = active.keyspace.rotate_memtable()
+            {
+                warn!(
+                    segment_id = active.id,
+                    error = %err,
+                    "failed to trigger WAL journal rotation via memtable flush"
+                );
             }
         }
         dropped
@@ -843,6 +873,9 @@ impl MessageLog for StandaloneMessageLog {
                         Some(item) => leased.push(item),
                         None => break,
                     }
+                }
+                if q.is_empty() && q.capacity() > QUEUE_SHRINK_THRESHOLD {
+                    q.shrink_to(QUEUE_SHRINK_TARGET);
                 }
             }
         }
@@ -1469,6 +1502,20 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
     }
     if decremented_segments || !rotated_segments.is_empty() {
         shared.try_reap_segments();
+
+        // Reclaim oversized HashMap capacity after large burst backlogs drain.
+        let mut r2s = shared.record_to_segment.lock();
+        if r2s.capacity() > MAP_SHRINK_THRESHOLD && r2s.len().saturating_mul(4) < r2s.capacity() {
+            let target = r2s.len().max(MAP_SHRINK_MIN_TARGET).saturating_mul(2);
+            r2s.shrink_to(target);
+        }
+        drop(r2s);
+
+        let mut inf = shared.in_flight.lock();
+        if inf.capacity() > MAP_SHRINK_THRESHOLD && inf.len().saturating_mul(4) < inf.capacity() {
+            let target = inf.len().max(MAP_SHRINK_MIN_TARGET).saturating_mul(2);
+            inf.shrink_to(target);
+        }
     }
 
     for item in completed_replies {

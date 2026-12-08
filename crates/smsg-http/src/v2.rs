@@ -191,7 +191,7 @@ fn classify_gateway_error(err: &GatewayError) -> (StatusCode, ProblemCode) {
             StatusCode::SERVICE_UNAVAILABLE,
             ProblemCode::ConnectorUnavailable,
         ),
-        GatewayError::InterceptorUnavailable(_) => (
+        GatewayError::InterceptorUnavailable(_) | GatewayError::QueueFull(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             ProblemCode::ServiceUnavailable,
         ),

@@ -52,6 +52,9 @@ pub enum GatewayError {
     #[error("User throughput exceeded")]
     ThroughputExceeded,
 
+    #[error("Message queue full: {0}")]
+    QueueFull(String),
+
     #[error("No route found")]
     RouteNotFound,
 
@@ -89,7 +92,7 @@ impl GatewayError {
             | Self::Validation(_)
             | Self::InterceptorFailed(_) => StatusCode::BAD_REQUEST,
             Self::RouteNotFound | Self::ConnectorNotFound => StatusCode::PRECONDITION_FAILED,
-            Self::InterceptorUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::InterceptorUnavailable(_) | Self::QueueFull(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::InterceptorRejected { http_status, .. } => {
                 StatusCode::from_u16(*http_status).unwrap_or(StatusCode::BAD_GATEWAY)
             }
@@ -116,6 +119,7 @@ impl GatewayError {
             | Self::InterceptorFailed(_) => smpp_status::ESME_RSYSERR,
             Self::Validation(_) => smpp_status::ESME_RX_T_APPN,
             Self::ThroughputExceeded => smpp_status::ESME_RTHROTTLED,
+            Self::QueueFull(_) => smpp_status::ESME_RMSGQFUL,
             Self::ConnectorNotFound => smpp_status::ESME_RSUBMITFAIL,
             Self::InterceptorRejected { smpp_status, .. } => *smpp_status,
             Self::Internal(_) => smpp_status::ESME_RUNKNOWNERR,
@@ -124,5 +128,18 @@ impl GatewayError {
 
     pub fn smpp_fatal_disconnect(&self) -> bool {
         matches!(self, Self::Validation(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_full_maps_to_esme_rmsgqful_and_503() {
+        let err = GatewayError::QueueFull("pending=1000000, max=1000000".into());
+        assert_eq!(err.smpp_status(), smpp_status::ESME_RMSGQFUL);
+        assert_eq!(err.http_status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!err.smpp_fatal_disconnect());
     }
 }

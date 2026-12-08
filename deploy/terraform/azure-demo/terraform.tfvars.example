@@ -1,0 +1,41 @@
+# Copy this file to terraform.tfvars and fill in your values.
+# Never commit terraform.tfvars (it is gitignored).
+
+# Optional: omit if using ARM_SUBSCRIPTION_ID env var or `az account set`.
+# subscription_id = "00000000-0000-0000-0000-000000000000"
+
+resource_group_name = "rg-smsg-demo"
+location            = "southeastasia"
+
+# Replace with your current public IP: curl -fsS https://api.ipify.org
+admin_ssh_cidrs = ["203.0.113.10/32"]
+
+# Path to your SSH public key (or set ssh_public_key = "ssh-ed25519 AAAA...")
+ssh_public_key_path = "~/.ssh/id_ed25519.pub"
+
+domain          = "smsg-rs.dev"
+gw_subdomain    = "gw"
+admin_subdomain = "admin"
+sim_subdomain   = "sim"
+
+smsg_version = "v0.5.4"
+
+# Budget demo tier (change to Standard_D4s_v5 / Standard_D2s_v5 for high-TPS benchmarks,
+# or Standard_D4ps_v5 / Standard_D2ps_v5 with *_arch = "arm64").
+gw_vm_size  = "Standard_B2ms"
+gw_arch     = "amd64"
+sim_vm_size = "Standard_B2s"
+sim_arch    = "amd64"
+
+# Expose public SMPP (:2775 / :2776) on gw.smsg-rs.dev
+expose_public_smpp = true
+enable_smpp_tls    = false
+
+# Protect https://sim.smsg-rs.dev with HTTP Basic Auth (password is auto-generated if omitted)
+sim_web_basic_auth_enabled = true
+sim_web_basic_auth_user    = "demo"
+
+# Daily Azure auto-shutdown to save credits when idle
+enable_auto_shutdown   = true
+auto_shutdown_time     = "2300"
+auto_shutdown_timezone = "SE Asia Standard Time"

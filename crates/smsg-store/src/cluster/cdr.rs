@@ -1,12 +1,12 @@
 use crate::error::{StoreError, StoreResult};
 use crate::migrations::run_postgres_migrations;
 use crate::traits::{
-    CdrAnalyticsFilter, CdrAnalyticsSummary, CdrStore, DailyCdrStats, SubmitLogEntry,
+    CdrAnalyticsFilter, CdrAnalyticsSummary, CdrBatchOp, CdrStore, DailyCdrStats, SubmitLogEntry,
     SubmitLogPage, SubmitLogQuery, SubmitLogStatusUpdate, SubmitLogUpsert,
 };
 use chrono::{DateTime, Utc};
 use compact_str::CompactString;
-use sqlx::{PgPool, Postgres, QueryBuilder, Row};
+use sqlx::{Executor, PgPool, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
 /// Runs all numbered PostgreSQL migrations under a session advisory lock.
@@ -160,19 +160,21 @@ fn push_analytics_filters<'a>(qb: &mut QueryBuilder<'a, Postgres>, f: &'a CdrAna
     }
 }
 
-impl CdrStore for ClusterCdrStore {
-    async fn upsert_submit_log(&self, entry: &SubmitLogUpsert) -> StoreResult<()> {
-        let tags_json =
-            serde_json::to_string(&entry.tags).map_err(|e| StoreError::Codec(e.to_string()))?;
-        let status_upper = entry.status.to_ascii_uppercase();
-        let initial_trials = if entry.increment_trials {
-            i32::try_from(entry.trials.max(1)).unwrap_or(i32::MAX)
-        } else {
-            i32::try_from(entry.trials).unwrap_or(i32::MAX)
-        };
+async fn exec_pg_upsert_submit_log<'e, E>(executor: E, entry: &SubmitLogUpsert) -> StoreResult<()>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let tags_json =
+        serde_json::to_string(&entry.tags).map_err(|e| StoreError::Codec(e.to_string()))?;
+    let status_upper = entry.status.to_ascii_uppercase();
+    let initial_trials = if entry.increment_trials {
+        i32::try_from(entry.trials.max(1)).unwrap_or(i32::MAX)
+    } else {
+        i32::try_from(entry.trials).unwrap_or(i32::MAX)
+    };
 
-        let sql = if entry.increment_trials {
-            r#"INSERT INTO submit_log (
+    let sql = if entry.increment_trials {
+        r#"INSERT INTO submit_log (
                 msg_id, server_msgid, client_ref, uid, gid, source_connector, routed_cid,
                 source_addr, destination_addr, parts, unit_rate_micros, total_charge_micros,
                 short_message, status, status_code, dlr_err, trials, tags_json, created_at, updated_at
@@ -193,8 +195,8 @@ impl CdrStore for ClusterCdrStore {
                 dlr_err = COALESCE(EXCLUDED.dlr_err, submit_log.dlr_err),
                 trials = GREATEST(submit_log.trials + 1, EXCLUDED.trials),
                 updated_at = GREATEST(submit_log.updated_at, EXCLUDED.updated_at)"#
-        } else {
-            r#"INSERT INTO submit_log (
+    } else {
+        r#"INSERT INTO submit_log (
                 msg_id, server_msgid, client_ref, uid, gid, source_connector, routed_cid,
                 source_addr, destination_addr, parts, unit_rate_micros, total_charge_micros,
                 short_message, status, status_code, dlr_err, trials, tags_json, created_at, updated_at
@@ -213,40 +215,46 @@ impl CdrStore for ClusterCdrStore {
                 trials = GREATEST(submit_log.trials, EXCLUDED.trials),
                 tags_json = CASE WHEN submit_log.tags_json = '[]' THEN EXCLUDED.tags_json ELSE submit_log.tags_json END,
                 updated_at = GREATEST(submit_log.updated_at, EXCLUDED.updated_at)"#
-        };
+    };
 
-        sqlx::query(sql)
-            .bind(entry.msg_id.to_string())
-            .bind(entry.server_msgid.as_deref())
-            .bind(entry.client_ref.as_deref())
-            .bind(entry.uid.as_deref())
-            .bind(entry.gid.as_deref())
-            .bind(entry.source_connector.as_str())
-            .bind(entry.routed_cid.as_deref())
-            .bind(entry.source_addr.as_str())
-            .bind(entry.destination_addr.as_str())
-            .bind(i32::from(entry.parts.max(1)))
-            .bind(entry.unit_rate_micros)
-            .bind(entry.total_charge_micros)
-            .bind(entry.short_message.as_deref())
-            .bind(status_upper.as_str())
-            .bind(entry.status_code.as_deref())
-            .bind(entry.dlr_err.as_deref())
-            .bind(initial_trials)
-            .bind(tags_json)
-            .bind(entry.ts)
-            .bind(entry.ts)
-            .execute(&self.pool)
-            .await?;
+    sqlx::query(sql)
+        .bind(entry.msg_id.to_string())
+        .bind(entry.server_msgid.as_deref())
+        .bind(entry.client_ref.as_deref())
+        .bind(entry.uid.as_deref())
+        .bind(entry.gid.as_deref())
+        .bind(entry.source_connector.as_str())
+        .bind(entry.routed_cid.as_deref())
+        .bind(entry.source_addr.as_str())
+        .bind(entry.destination_addr.as_str())
+        .bind(i32::from(entry.parts.max(1)))
+        .bind(entry.unit_rate_micros)
+        .bind(entry.total_charge_micros)
+        .bind(entry.short_message.as_deref())
+        .bind(status_upper.as_str())
+        .bind(entry.status_code.as_deref())
+        .bind(entry.dlr_err.as_deref())
+        .bind(initial_trials)
+        .bind(tags_json)
+        .bind(entry.ts)
+        .bind(entry.ts)
+        .execute(executor)
+        .await?;
 
-        Ok(())
-    }
+    Ok(())
+}
 
-    async fn update_submit_status(&self, update: &SubmitLogStatusUpdate) -> StoreResult<bool> {
-        let status_upper = update.status.to_ascii_uppercase();
-        let trials_opt = update.trials.map(|t| i32::try_from(t).unwrap_or(i32::MAX));
-        let res = sqlx::query(
-            r#"UPDATE submit_log
+async fn exec_pg_update_submit_status<'e, E>(
+    executor: E,
+    update: &SubmitLogStatusUpdate,
+) -> StoreResult<bool>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let status_upper = update.status.to_ascii_uppercase();
+    let trials_opt = update.trials.map(|t| i32::try_from(t).unwrap_or(i32::MAX));
+    let res = sqlx::query(
+        r#"UPDATE submit_log
                SET status = $1,
                    server_msgid = COALESCE($2, server_msgid),
                    status_code = COALESCE($3, status_code),
@@ -254,18 +262,51 @@ impl CdrStore for ClusterCdrStore {
                    trials = CASE WHEN $5 IS NOT NULL THEN GREATEST(trials, $5) ELSE trials END,
                    updated_at = GREATEST(updated_at, $6)
                WHERE msg_id = $7"#,
-        )
-        .bind(status_upper.as_str())
-        .bind(update.server_msgid.as_deref())
-        .bind(update.status_code.as_deref())
-        .bind(update.dlr_err.as_deref())
-        .bind(trials_opt)
-        .bind(update.ts)
-        .bind(update.msg_id.to_string())
-        .execute(&self.pool)
-        .await?;
+    )
+    .bind(status_upper.as_str())
+    .bind(update.server_msgid.as_deref())
+    .bind(update.status_code.as_deref())
+    .bind(update.dlr_err.as_deref())
+    .bind(trials_opt)
+    .bind(update.ts)
+    .bind(update.msg_id.to_string())
+    .execute(executor)
+    .await?;
 
-        Ok(res.rows_affected() > 0)
+    Ok(res.rows_affected() > 0)
+}
+
+impl CdrStore for ClusterCdrStore {
+    async fn upsert_submit_log(&self, entry: &SubmitLogUpsert) -> StoreResult<()> {
+        exec_pg_upsert_submit_log(&self.pool, entry).await
+    }
+
+    async fn update_submit_status(&self, update: &SubmitLogStatusUpdate) -> StoreResult<bool> {
+        exec_pg_update_submit_status(&self.pool, update).await
+    }
+
+    async fn apply_cdr_batch(&self, ops: &[CdrBatchOp]) -> StoreResult<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        for op in ops {
+            match op {
+                CdrBatchOp::Upsert(entry) => {
+                    exec_pg_upsert_submit_log(&mut *tx, entry).await?;
+                }
+                CdrBatchOp::UpdateStatus(update) => {
+                    let _ = exec_pg_update_submit_status(&mut *tx, update).await?;
+                }
+                CdrBatchOp::UpdateOrUpsert { update, fallback } => {
+                    if !exec_pg_update_submit_status(&mut *tx, update).await? {
+                        exec_pg_upsert_submit_log(&mut *tx, fallback).await?;
+                    }
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn get_submit_log(&self, msg_id: Uuid) -> StoreResult<Option<SubmitLogEntry>> {

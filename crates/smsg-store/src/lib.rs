@@ -25,7 +25,7 @@ pub use standalone::{
     WalConfig, init_cdr_schema, open_sqlite_pool, open_sqlite_pool_with_config,
 };
 pub use traits::{
-    ApiKeyRecord, BillingEvent, CdrAnalyticsFilter, CdrAnalyticsSummary, CdrStore,
+    ApiKeyRecord, BillingEvent, CdrAnalyticsFilter, CdrAnalyticsSummary, CdrBatchOp, CdrStore,
     ChargeReservation, ChargeSpec, ChargeToken, ConfigStore, DailyCdrStats, DlqEntry, DlrCdrMeta,
     DlrKey, DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition,
     EgressOutcome, FastCharge, FilterRecord, IngressEnvelope, InterceptorDirection,
