@@ -2,10 +2,14 @@
 set -euo pipefail
 
 # On-demand controller for the smsg-rs Azure demo VMs.
-# Keeps compute billing at $0 when idle and enforces a cloud-side Azure
-# auto-shutdown timer whenever you start a demo session.
+# Keeps compute billing at $0 when idle and enforces an automatic deallocate
+# timer (Azure cloud auto-shutdown where supported, or a local systemd user
+# timer in newer regions like indonesiacentral without DevTestLab/schedules).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_PATH="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
+LOCAL_TIMER_UNIT="smsg-demo-autostop"
+
 RG="${SMSG_AZURE_RG:-}"
 GW_VM="${SMSG_GW_VM:-vm-smsg-gw}"
 SIM_VM="${SMSG_SIM_VM:-vm-smsg-sim}"
@@ -48,10 +52,10 @@ usage() {
 Usage: $(basename "$0") <command> [args]
 
 Commands:
-  start [hours]    Start both demo VMs and set Azure auto-shutdown to now + <hours> (default: 4, max: 23).
-  extend [hours]   Push Azure auto-shutdown forward to now + <hours> (default: 2, max: 23).
+  start [hours]    Start both demo VMs and arm auto-deallocate for now + <hours> (default: 4, max: 23).
+  extend [hours]   Push auto-deallocate timer forward to now + <hours> (default: 2, max: 23).
   stop             Deallocate both VMs immediately (stops compute billing; keeps IPs & disks).
-  status           Show VM power states, public IPs, and scheduled auto-shutdown times.
+  status           Show VM power states, public IPs, and active auto-shutdown timers.
 
 Environment overrides:
   SMSG_AZURE_RG    Azure Resource Group (default from terraform.tfvars or 'rg-smsg-demo')
@@ -78,16 +82,48 @@ validate_hours() {
   fi
 }
 
+cancel_local_timer() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user stop "${LOCAL_TIMER_UNIT}.timer" >/dev/null 2>&1 || true
+    systemctl --user reset-failed "${LOCAL_TIMER_UNIT}.timer" "${LOCAL_TIMER_UNIT}.service" >/dev/null 2>&1 || true
+  fi
+}
+
+arm_local_timer() {
+  local hours="$1"
+  local stop_local="$2"
+  cancel_local_timer
+  if ! command -v systemd-run >/dev/null 2>&1; then
+    echo "Warning: systemd-run not found; remember to run './demo.sh stop' manually after ${hours}h." >&2
+    return 0
+  fi
+  systemd-run --user \
+    --unit="${LOCAL_TIMER_UNIT}" \
+    --description="Auto-deallocate smsg-rs Azure demo VMs" \
+    --on-active="${hours}h" \
+    --timer-property=AccuracySec=1min \
+    --setenv="PATH=${PATH}" \
+    --setenv="SMSG_AZURE_RG=${RG}" \
+    --setenv="SMSG_DOMAIN=${DOMAIN}" \
+    /bin/bash -lc "'${SCRIPT_PATH}' stop" >/dev/null
+  echo "Local systemd user timer armed (${LOCAL_TIMER_UNIT}.timer): VMs will deallocate at ${stop_local}."
+}
+
 set_auto_shutdown() {
   local hours="$1"
   local stop_utc stop_local
   stop_utc="$(date -u -d "+${hours} hours" +%H%M)"
   stop_local="$(date -d "+${hours} hours" '+%Y-%m-%d %H:%M %Z')"
 
-  echo "Setting Azure cloud auto-shutdown to ${stop_utc} UTC (${stop_local}) on both VMs..."
-  az vm auto-shutdown -g "$RG" -n "$GW_VM"  --time "$stop_utc" >/dev/null
-  az vm auto-shutdown -g "$RG" -n "$SIM_VM" --time "$stop_utc" >/dev/null
-  echo "Cloud auto-shutdown armed: VMs will automatically deallocate at ${stop_local}."
+  echo "Arming auto-deallocate for ${stop_utc} UTC (${stop_local})..."
+  if az vm auto-shutdown -g "$RG" -n "$GW_VM" --time "$stop_utc" >/dev/null 2>&1 \
+     && az vm auto-shutdown -g "$RG" -n "$SIM_VM" --time "$stop_utc" >/dev/null 2>&1; then
+    cancel_local_timer
+    echo "Azure cloud auto-shutdown armed: VMs will automatically deallocate at ${stop_local}."
+  else
+    echo "Azure cloud auto-shutdown unavailable in this region; falling back to local systemd user timer..."
+    arm_local_timer "$hours" "$stop_local"
+  fi
 }
 
 vm_ids() {
@@ -144,6 +180,7 @@ cmd_extend() {
 
 cmd_stop() {
   require_az
+  cancel_local_timer
 
   mapfile -t IDS < <(vm_ids)
   if [ "${#IDS[@]}" -eq 0 ]; then
@@ -165,14 +202,24 @@ cmd_status() {
 
   echo
   echo "=== Scheduled Auto-Shutdown ==="
+  local sub_id found_azure=0
+  sub_id="$(az account show --query id -o tsv)"
   for vm in "$GW_VM" "$SIM_VM"; do
-    sched_id="/subscriptions/$(az account show --query id -o tsv)/resourceGroups/${RG}/providers/Microsoft.DevTestLab/schedules/shutdown-computevm-${vm}"
+    sched_id="/subscriptions/${sub_id}/resourceGroups/${RG}/providers/Microsoft.DevTestLab/schedules/shutdown-computevm-${vm}"
     if sched_info="$(az resource show --ids "$sched_id" --query '[properties.status, properties.dailyRecurrence.time, properties.timeZoneId]' -o tsv 2>/dev/null)"; then
-      printf "  %-14s %s\n" "$vm" "$sched_info"
-    else
-      printf "  %-14s (no auto-shutdown configured)\n" "$vm"
+      printf "  Azure %-14s %s\n" "$vm" "$sched_info"
+      found_azure=1
     fi
   done
+  if [ "$found_azure" -eq 0 ]; then
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet "${LOCAL_TIMER_UNIT}.timer" 2>/dev/null; then
+      local next_trigger
+      next_trigger="$(systemctl --user show "${LOCAL_TIMER_UNIT}.timer" -p NextElapseUSecRealtime --value)"
+      echo "  Local systemd timer (${LOCAL_TIMER_UNIT}.timer): Active -> triggers at ${next_trigger}"
+    else
+      echo "  (no auto-shutdown timer active)"
+    fi
+  fi
 }
 
 case "${1:-}" in
