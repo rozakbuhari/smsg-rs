@@ -161,7 +161,7 @@ pub(crate) fn record_gateway_error(
                 .interceptor_error_count
                 .fetch_add(1, Ordering::Relaxed);
         }
-        GatewayError::Internal(_) => {
+        GatewayError::Internal(_) | GatewayError::QueueFull(_) => {
             engine
                 .http_stats
                 .server_error_count

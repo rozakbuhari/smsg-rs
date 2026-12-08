@@ -15,13 +15,14 @@ use compact_str::CompactString;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use smsg_core::CustomTlv;
-use smsg_store::{AnyCdrStore, CdrStore, SubmitLogStatusUpdate, SubmitLogUpsert};
+use smsg_store::{AnyCdrStore, CdrBatchOp, CdrStore, SubmitLogStatusUpdate, SubmitLogUpsert};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -31,7 +32,13 @@ use uuid::Uuid;
 pub const CDR_RING_CAPACITY: usize = 1_000;
 
 /// Bounded MPSC capacity for decoupling hot ingress/egress paths from CDR sinks.
-pub const CDR_CHANNEL_CAPACITY: usize = 16_384;
+pub const CDR_CHANNEL_CAPACITY: usize = 32_768;
+
+/// Maximum CDR events coalesced into a single JSONL write + SQL transaction batch.
+pub const CDR_BATCH_SIZE: usize = 256;
+
+/// Minimum interval (seconds) between repeated CDR drop warnings to avoid log storms.
+const CDR_DROP_WARN_INTERVAL_SECS: u64 = 10;
 
 /// Lifecycle event kind emitted by the SMS gateway engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -115,6 +122,7 @@ pub struct CdrPipeline {
     store: Option<Arc<AnyCdrStore>>,
     tx: Option<mpsc::Sender<CdrCommand>>,
     dropped: Arc<AtomicU64>,
+    last_drop_warn_secs: Arc<AtomicU64>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -129,6 +137,7 @@ impl CdrPipeline {
             store: None,
             tx: None,
             dropped: Arc::new(AtomicU64::new(0)),
+            last_drop_warn_secs: Arc::new(AtomicU64::new(0)),
             worker: Mutex::new(None),
         }
     }
@@ -183,6 +192,7 @@ impl CdrPipeline {
             store: effective_store,
             tx: Some(tx),
             dropped,
+            last_drop_warn_secs: Arc::new(AtomicU64::new(0)),
             worker: Mutex::new(handle),
         }
     }
@@ -238,7 +248,17 @@ impl CdrPipeline {
         };
         if tx.try_send(CdrCommand::Event(Box::new(event))).is_err() {
             let count = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-            if count == 1 || count.is_multiple_of(1_000) {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let prev = self.last_drop_warn_secs.load(Ordering::Relaxed);
+            if count == 1
+                || (now_secs.saturating_sub(prev) >= CDR_DROP_WARN_INTERVAL_SECS
+                    && self
+                        .last_drop_warn_secs
+                        .compare_exchange(prev, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok())
+            {
                 warn!(
                     dropped = count,
                     "CDR channel full or closed; dropping event"
@@ -324,91 +344,138 @@ async fn run_cdr_worker(
     nats: Option<async_nats::Client>,
     nats_prefix: String,
 ) {
-    while let Some(cmd) = rx.recv().await {
-        match cmd {
-            CdrCommand::Event(event) => {
-                process_cdr_event(
-                    *event,
-                    &ring,
-                    file.as_mut(),
-                    store.as_ref(),
-                    nats.as_ref(),
-                    &nats_prefix,
-                )
-                .await;
+    let mut cmds = Vec::with_capacity(CDR_BATCH_SIZE);
+    let mut events = Vec::with_capacity(CDR_BATCH_SIZE);
+    let mut flushes = Vec::new();
+    let mut store_ops = Vec::with_capacity(CDR_BATCH_SIZE);
+    let mut jsonl_buf = Vec::new();
+
+    loop {
+        cmds.clear();
+        let n = rx.recv_many(&mut cmds, CDR_BATCH_SIZE).await;
+        if n == 0 {
+            break;
+        }
+
+        events.clear();
+        flushes.clear();
+        for cmd in cmds.drain(..) {
+            match cmd {
+                CdrCommand::Event(event) => events.push(*event),
+                CdrCommand::Flush(reply) => flushes.push(reply),
             }
-            CdrCommand::Flush(reply) => {
-                if let Some(ref mut f) = file {
-                    let _ = f.flush();
-                }
+        }
+
+        if !events.is_empty() {
+            process_cdr_batch(
+                &mut events,
+                &mut store_ops,
+                &mut jsonl_buf,
+                &ring,
+                file.as_mut(),
+                store.as_ref(),
+                nats.as_ref(),
+                &nats_prefix,
+            )
+            .await;
+        }
+
+        if !flushes.is_empty() {
+            if let Some(ref mut f) = file {
+                let _ = f.flush();
+            }
+            for reply in flushes.drain(..) {
                 let _ = reply.send(());
             }
         }
     }
 }
 
-async fn process_cdr_event(
-    event: CdrEvent,
+#[allow(clippy::too_many_arguments)]
+async fn process_cdr_batch(
+    events: &mut Vec<CdrEvent>,
+    store_ops: &mut Vec<CdrBatchOp>,
+    jsonl_buf: &mut Vec<u8>,
     ring: &Arc<Mutex<VecDeque<CdrEvent>>>,
     file: Option<&mut File>,
     store: Option<&Arc<AnyCdrStore>>,
     nats: Option<&async_nats::Client>,
     nats_prefix: &str,
 ) {
-    debug!(
-        target: "smsg_cdr",
-        kind = event.kind.as_subject_suffix(),
-        msg_id = %event.msg_id,
-        server_msgid = ?event.server_msgid,
-        client_ref = ?event.client_ref,
-        uid = ?event.uid,
-        gid = ?event.gid,
-        source_connector = %event.source_connector,
-        routed_cid = ?event.routed_cid,
-        status = %event.status,
-        status_code = ?event.status_code,
-        trials = event.trials,
-        "cdr"
-    );
+    jsonl_buf.clear();
+    store_ops.clear();
 
-    // Serialize once if needed by JSONL and/or NATS.
-    let serialized = if file.is_some() || nats.is_some() {
-        match serde_json::to_string(&event) {
-            Ok(s) => Some(s),
-            Err(err) => {
-                warn!(error = %err, "failed to serialize CDR event to JSON");
-                None
+    for event in events.iter() {
+        debug!(
+            target: "smsg_cdr",
+            kind = event.kind.as_subject_suffix(),
+            msg_id = %event.msg_id,
+            server_msgid = ?event.server_msgid,
+            client_ref = ?event.client_ref,
+            uid = ?event.uid,
+            gid = ?event.gid,
+            source_connector = %event.source_connector,
+            routed_cid = ?event.routed_cid,
+            status = %event.status,
+            status_code = ?event.status_code,
+            trials = event.trials,
+            "cdr"
+        );
+
+        if file.is_some() || nats.is_some() {
+            match serde_json::to_string(event) {
+                Ok(json_str) => {
+                    if file.is_some() {
+                        jsonl_buf.extend_from_slice(json_str.as_bytes());
+                        jsonl_buf.push(b'\n');
+                    }
+                    if let Some(nats_client) = nats {
+                        let subject = format!("{nats_prefix}.{}", event.kind.as_subject_suffix());
+                        if let Err(err) =
+                            nats_client.publish(subject.clone(), json_str.into()).await
+                        {
+                            warn!(subject = %subject, error = %err, "failed to publish CDR event to NATS");
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to serialize CDR event to JSON");
+                }
             }
         }
-    } else {
-        None
-    };
 
-    if let (Some(f), Some(json_str)) = (file, serialized.as_deref()) {
-        let mut line = String::with_capacity(json_str.len() + 1);
-        line.push_str(json_str);
-        line.push('\n');
-        if let Err(err) = f.write_all(line.as_bytes()).and_then(|()| f.flush()) {
-            warn!(error = %err, "failed to append CDR event to JSONL file");
+        if store.is_some()
+            && let Some(op) = event_to_batch_op(event)
+        {
+            store_ops.push(op);
         }
     }
 
-    if let (Some(nats_client), Some(json_str)) = (nats, serialized) {
-        let subject = format!("{nats_prefix}.{}", event.kind.as_subject_suffix());
-        if let Err(err) = nats_client.publish(subject.clone(), json_str.into()).await {
-            warn!(subject = %subject, error = %err, "failed to publish CDR event to NATS");
-        }
+    if let Some(f) = file
+        && !jsonl_buf.is_empty()
+        && let Err(err) = f.write_all(jsonl_buf).and_then(|()| f.flush())
+    {
+        warn!(error = %err, "failed to append CDR batch to JSONL file");
     }
 
-    if let Some(cdr_store) = store {
-        persist_to_store(cdr_store, &event).await;
+    if let Some(cdr_store) = store
+        && !store_ops.is_empty()
+        && let Err(err) = cdr_store.apply_cdr_batch(store_ops).await
+    {
+        warn!(
+            batch_len = store_ops.len(),
+            error = %err,
+            "CdrStore::apply_cdr_batch failed"
+        );
     }
 
     let mut guard = ring.lock();
-    while guard.len() >= CDR_RING_CAPACITY {
-        guard.pop_front();
+    for event in events.drain(..) {
+        while guard.len() >= CDR_RING_CAPACITY {
+            guard.pop_front();
+        }
+        guard.push_back(event);
     }
-    guard.push_back(event);
 }
 
 fn event_to_upsert(event: &CdrEvent, increment_trials: bool) -> SubmitLogUpsert {
@@ -436,36 +503,21 @@ fn event_to_upsert(event: &CdrEvent, increment_trials: bool) -> SubmitLogUpsert 
     }
 }
 
-async fn persist_to_store(store: &Arc<AnyCdrStore>, event: &CdrEvent) {
+fn event_to_batch_op(event: &CdrEvent) -> Option<CdrBatchOp> {
     match event.kind {
-        CdrEventKind::Submitted => {
-            let upsert = event_to_upsert(event, false);
-            if let Err(err) = store.upsert_submit_log(&upsert).await {
-                warn!(msg_id = %event.msg_id, error = %err, "CdrStore::upsert_submit_log(Submitted) failed");
-            }
-        }
-        CdrEventKind::Acked => {
-            let upsert = event_to_upsert(event, true);
-            if let Err(err) = store.upsert_submit_log(&upsert).await {
-                warn!(msg_id = %event.msg_id, error = %err, "CdrStore::upsert_submit_log(Acked) failed");
-            }
-        }
-        CdrEventKind::DlrUpdated => {
-            let update = SubmitLogStatusUpdate {
-                msg_id: event.msg_id,
-                server_msgid: event.server_msgid.clone(),
-                status: event.status.clone(),
-                status_code: event.status_code.clone(),
-                dlr_err: event.dlr_err.clone(),
-                trials: None,
-                ts: event.ts,
-            };
-            if let Err(err) = store.update_submit_status(&update).await {
-                warn!(msg_id = %event.msg_id, error = %err, "CdrStore::update_submit_status(DlrUpdated) failed");
-            }
-        }
-        CdrEventKind::DeadLettered => {
-            let update = SubmitLogStatusUpdate {
+        CdrEventKind::Submitted => Some(CdrBatchOp::Upsert(event_to_upsert(event, false))),
+        CdrEventKind::Acked => Some(CdrBatchOp::Upsert(event_to_upsert(event, true))),
+        CdrEventKind::DlrUpdated => Some(CdrBatchOp::UpdateStatus(SubmitLogStatusUpdate {
+            msg_id: event.msg_id,
+            server_msgid: event.server_msgid.clone(),
+            status: event.status.clone(),
+            status_code: event.status_code.clone(),
+            dlr_err: event.dlr_err.clone(),
+            trials: None,
+            ts: event.ts,
+        })),
+        CdrEventKind::DeadLettered => Some(CdrBatchOp::UpdateOrUpsert {
+            update: SubmitLogStatusUpdate {
                 msg_id: event.msg_id,
                 server_msgid: event.server_msgid.clone(),
                 status: event.status.clone(),
@@ -473,23 +525,10 @@ async fn persist_to_store(store: &Arc<AnyCdrStore>, event: &CdrEvent) {
                 dlr_err: event.dlr_err.clone(),
                 trials: Some(event.trials),
                 ts: event.ts,
-            };
-            match store.update_submit_status(&update).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    let upsert = event_to_upsert(event, false);
-                    if let Err(err) = store.upsert_submit_log(&upsert).await {
-                        warn!(msg_id = %event.msg_id, error = %err, "CdrStore::upsert_submit_log(DeadLettered fallback) failed");
-                    }
-                }
-                Err(err) => {
-                    warn!(msg_id = %event.msg_id, error = %err, "CdrStore::update_submit_status(DeadLettered) failed");
-                }
-            }
-        }
-        CdrEventKind::MoReceived => {
-            // MO events are streamed to ring buffer, JSONL, and NATS; submit_log tracks MT submissions.
-        }
+            },
+            fallback: event_to_upsert(event, false),
+        }),
+        CdrEventKind::MoReceived => None,
     }
 }
 

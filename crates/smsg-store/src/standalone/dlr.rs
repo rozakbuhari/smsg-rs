@@ -231,6 +231,12 @@ impl StandaloneDlrStore {
                 }
             }
         }
+        if evicted > 0 && self.db.disk_space().unwrap_or(0) >= 72 * 1024 * 1024 {
+            let active_ks = self.hour_keyspaces.read().values().next_back().cloned();
+            if let Some(ks) = active_ks {
+                let _ = ks.rotate_memtable();
+            }
+        }
         Ok(evicted)
     }
 

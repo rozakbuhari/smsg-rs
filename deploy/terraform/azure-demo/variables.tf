@@ -198,7 +198,7 @@ variable "sim_smsc_dlr" {
 variable "gw_upstream_binds" {
   description = "Number of SMPP transceiver binds from vm-smsg-gw to vm-smsg-sim's mock SMSC."
   type        = number
-  default     = 4
+  default     = 8
 }
 
 variable "gw_demo_balance" {
