@@ -151,7 +151,7 @@ cmd_start() {
   echo "Waiting for https://${GW_FQDN}/ping ..."
   local ready=0
   for _ in $(seq 1 30); do
-    if curl -fsS --max-time 3 "https://${GW_FQDN}/ping" 2>/dev/null | grep -q "smsg-rs/PONG"; then
+    if curl -fsS --max-time 3 "https://${GW_FQDN}/ping" 2>/dev/null | grep -q "PONG"; then
       ready=1
       break
     fi
@@ -213,9 +213,9 @@ cmd_status() {
   done
   if [ "$found_azure" -eq 0 ]; then
     if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet "${LOCAL_TIMER_UNIT}.timer" 2>/dev/null; then
-      local next_trigger
-      next_trigger="$(systemctl --user show "${LOCAL_TIMER_UNIT}.timer" -p NextElapseUSecRealtime --value)"
-      echo "  Local systemd timer (${LOCAL_TIMER_UNIT}.timer): Active -> triggers at ${next_trigger}"
+      local timer_line
+      timer_line="$(systemctl --user list-timers "${LOCAL_TIMER_UNIT}.timer" --no-pager --no-legend | awk '{print $1, $2, $3, $4, "(" $5, $6 ")"}')"
+      echo "  Local systemd timer (${LOCAL_TIMER_UNIT}.timer): Active -> ${timer_line}"
     else
       echo "  (no auto-shutdown timer active)"
     fi
