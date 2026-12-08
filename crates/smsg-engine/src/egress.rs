@@ -481,6 +481,10 @@ impl ConnectorManager {
                 h.shutdown();
             }
         }
+        // Drain any remaining in-flight submit workers unblocked by forced session shutdown.
+        if pool.egress_tracker.active_count() > 0 {
+            pool.egress_tracker.drain(Duration::from_secs(3)).await;
+        }
 
         // 3. Stop inbound DLR/MO tasks after sessions have closed.
         pool.inbound_cancel.cancel();
@@ -676,6 +680,10 @@ impl ConnectorManager {
         {
             warn!(cid = %cid, slot, "cluster SMPP slot unbind timed out after 5s; forcing shutdown");
             entry.handle.shutdown();
+        }
+        // Drain any remaining in-flight submit workers unblocked by forced session shutdown.
+        if entry.egress_tracker.active_count() > 0 {
+            entry.egress_tracker.drain(Duration::from_secs(3)).await;
         }
 
         // 3. Stop inbound DLR/MO task.
