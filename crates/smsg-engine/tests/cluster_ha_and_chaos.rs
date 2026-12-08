@@ -168,6 +168,9 @@ impl DockerClusterInfra {
             self_fence_secs: 2.2,
             credit_lease_chunk: Money::from_f64_rounded(5.0),
             credit_lease_ttl_secs: 3,
+            mt_stream_max_bytes: 256 * 1024 * 1024,
+            dlq_stream_max_bytes: 128 * 1024 * 1024,
+            ..Default::default()
         }
     }
 
@@ -1129,6 +1132,9 @@ async fn test5_postgres_tls_require_and_verify_full() {
         self_fence_secs: 4.0,
         credit_lease_chunk: Money::from_f64_rounded(10.0),
         credit_lease_ttl_secs: 30,
+        mt_stream_max_bytes: 256 * 1024 * 1024,
+        dlq_stream_max_bytes: 128 * 1024 * 1024,
+        ..Default::default()
     };
 
     // Case A: plaintext `sslmode=disable` MUST be rejected by `hostssl`-only Postgres.

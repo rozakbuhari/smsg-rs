@@ -435,6 +435,7 @@ impl ClusterTomlConfig {
             self_fence_secs: self.self_fence_secs,
             credit_lease_chunk: Money::from_f64_rounded(self.credit_lease_chunk),
             credit_lease_ttl_secs: self.credit_lease_ttl_secs,
+            ..Default::default()
         }
     }
 }

@@ -1,4 +1,5 @@
 use crate::error::{StoreError, StoreResult};
+use crate::migrations::run_postgres_migrations;
 use crate::traits::{
     CdrAnalyticsFilter, CdrAnalyticsSummary, CdrStore, DailyCdrStats, SubmitLogEntry,
     SubmitLogPage, SubmitLogQuery, SubmitLogStatusUpdate, SubmitLogUpsert,
@@ -8,45 +9,9 @@ use compact_str::CompactString;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
-const PG_CDR_SCHEMA_STATEMENTS: &[&str] = &[
-    r#"CREATE TABLE IF NOT EXISTS submit_log (
-        msg_id TEXT PRIMARY KEY NOT NULL,
-        server_msgid TEXT,
-        client_ref TEXT,
-        uid TEXT,
-        gid TEXT,
-        source_connector TEXT NOT NULL,
-        routed_cid TEXT,
-        source_addr TEXT NOT NULL,
-        destination_addr TEXT NOT NULL,
-        parts INTEGER NOT NULL DEFAULT 1,
-        unit_rate_micros BIGINT NOT NULL DEFAULT 0,
-        total_charge_micros BIGINT NOT NULL DEFAULT 0,
-        short_message TEXT,
-        status TEXT NOT NULL,
-        status_code TEXT,
-        dlr_err TEXT,
-        trials INTEGER NOT NULL DEFAULT 0,
-        tags_json TEXT NOT NULL DEFAULT '[]',
-        created_at TIMESTAMPTZ NOT NULL,
-        updated_at TIMESTAMPTZ NOT NULL
-    )"#,
-    r#"CREATE INDEX IF NOT EXISTS idx_submit_log_created_at ON submit_log(created_at DESC)"#,
-    r#"CREATE INDEX IF NOT EXISTS idx_submit_log_uid_created ON submit_log(uid, created_at DESC)"#,
-    r#"CREATE INDEX IF NOT EXISTS idx_submit_log_gid_created ON submit_log(gid, created_at DESC)"#,
-    r#"CREATE INDEX IF NOT EXISTS idx_submit_log_cid_created ON submit_log(routed_cid, created_at DESC)"#,
-    r#"CREATE INDEX IF NOT EXISTS idx_submit_log_status ON submit_log(status)"#,
-    r#"CREATE INDEX IF NOT EXISTS idx_submit_log_client_ref ON submit_log(client_ref)"#,
-    r#"CREATE INDEX IF NOT EXISTS idx_submit_log_dest ON submit_log(destination_addr)"#,
-    r#"CREATE INDEX IF NOT EXISTS idx_submit_log_server_msgid ON submit_log(server_msgid)"#,
-];
-
-/// Ensures the PostgreSQL `submit_log` table and indexes exist.
+/// Runs all numbered PostgreSQL migrations under a session advisory lock.
 pub async fn init_pg_cdr_schema(pool: &PgPool) -> StoreResult<()> {
-    for stmt in PG_CDR_SCHEMA_STATEMENTS {
-        sqlx::query(stmt).execute(pool).await?;
-    }
-    Ok(())
+    run_postgres_migrations(pool).await
 }
 
 /// PostgreSQL-backed [`CdrStore`] for cluster deployments.
@@ -142,9 +107,7 @@ fn push_query_filters<'a>(qb: &mut QueryBuilder<'a, Postgres>, q: &'a SubmitLogQ
     }
     if let Some(ref status) = q.status {
         push_cond(qb);
-        qb.push("UPPER(status) = UPPER(")
-            .push_bind(status.as_str())
-            .push(")");
+        qb.push("status = ").push_bind(status.to_ascii_uppercase());
     }
     if let Some(ref dest) = q.destination_addr {
         push_cond(qb);
@@ -201,6 +164,7 @@ impl CdrStore for ClusterCdrStore {
     async fn upsert_submit_log(&self, entry: &SubmitLogUpsert) -> StoreResult<()> {
         let tags_json =
             serde_json::to_string(&entry.tags).map_err(|e| StoreError::Codec(e.to_string()))?;
+        let status_upper = entry.status.to_ascii_uppercase();
         let initial_trials = if entry.increment_trials {
             i32::try_from(entry.trials.max(1)).unwrap_or(i32::MAX)
         } else {
@@ -221,7 +185,7 @@ impl CdrStore for ClusterCdrStore {
                 routed_cid = COALESCE(EXCLUDED.routed_cid, submit_log.routed_cid),
                 short_message = COALESCE(submit_log.short_message, EXCLUDED.short_message),
                 status = CASE
-                    WHEN UPPER(submit_log.status) IN ('DELIVRD', 'UNDELIV', 'EXPIRED', 'REJECTD', 'DELETED', 'DEAD_LETTER')
+                    WHEN submit_log.status IN ('DELIVRD', 'UNDELIV', 'EXPIRED', 'REJECTD', 'DELETED', 'DEAD_LETTER')
                     THEN submit_log.status
                     ELSE EXCLUDED.status
                 END,
@@ -265,7 +229,7 @@ impl CdrStore for ClusterCdrStore {
             .bind(entry.unit_rate_micros)
             .bind(entry.total_charge_micros)
             .bind(entry.short_message.as_deref())
-            .bind(entry.status.as_str())
+            .bind(status_upper.as_str())
             .bind(entry.status_code.as_deref())
             .bind(entry.dlr_err.as_deref())
             .bind(initial_trials)
@@ -279,6 +243,7 @@ impl CdrStore for ClusterCdrStore {
     }
 
     async fn update_submit_status(&self, update: &SubmitLogStatusUpdate) -> StoreResult<bool> {
+        let status_upper = update.status.to_ascii_uppercase();
         let trials_opt = update.trials.map(|t| i32::try_from(t).unwrap_or(i32::MAX));
         let res = sqlx::query(
             r#"UPDATE submit_log
@@ -290,7 +255,7 @@ impl CdrStore for ClusterCdrStore {
                    updated_at = GREATEST(updated_at, $6)
                WHERE msg_id = $7"#,
         )
-        .bind(update.status.as_str())
+        .bind(status_upper.as_str())
         .bind(update.server_msgid.as_deref())
         .bind(update.status_code.as_deref())
         .bind(update.dlr_err.as_deref())
@@ -366,9 +331,9 @@ impl CdrStore for ClusterCdrStore {
         let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
             "SELECT \
                 COUNT(*)::BIGINT AS total_messages, \
-                COALESCE(SUM(CASE WHEN UPPER(status) = 'DELIVRD' THEN 1 ELSE 0 END), 0)::BIGINT AS delivered, \
-                COALESCE(SUM(CASE WHEN UPPER(status) IN ('SUBMITTED', 'ESME_ROK', 'ACCEPTD', 'ENROUTE') THEN 1 ELSE 0 END), 0)::BIGINT AS sent, \
-                COALESCE(SUM(CASE WHEN UPPER(status) IN ('UNDELIV', 'EXPIRED', 'REJECTD', 'DELETED', 'UNKNOWN', 'DEAD_LETTER') OR (UPPER(status) LIKE 'ESME_%' AND UPPER(status) != 'ESME_ROK') THEN 1 ELSE 0 END), 0)::BIGINT AS failed, \
+                COALESCE(SUM(CASE WHEN status = 'DELIVRD' THEN 1 ELSE 0 END), 0)::BIGINT AS delivered, \
+                COALESCE(SUM(CASE WHEN status IN ('SUBMITTED', 'ESME_ROK', 'ACCEPTD', 'ENROUTE') THEN 1 ELSE 0 END), 0)::BIGINT AS sent, \
+                COALESCE(SUM(CASE WHEN status IN ('UNDELIV', 'EXPIRED', 'REJECTD', 'DELETED', 'UNKNOWN', 'DEAD_LETTER') OR (status LIKE 'ESME_%' AND status != 'ESME_ROK') THEN 1 ELSE 0 END), 0)::BIGINT AS failed, \
                 COALESCE(SUM(total_charge_micros), 0)::BIGINT AS total_charge_micros \
              FROM submit_log",
         );
@@ -392,9 +357,9 @@ impl CdrStore for ClusterCdrStore {
             "SELECT \
                 to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day, \
                 COUNT(*)::BIGINT AS total_messages, \
-                COALESCE(SUM(CASE WHEN UPPER(status) = 'DELIVRD' THEN 1 ELSE 0 END), 0)::BIGINT AS delivered, \
-                COALESCE(SUM(CASE WHEN UPPER(status) IN ('SUBMITTED', 'ESME_ROK', 'ACCEPTD', 'ENROUTE') THEN 1 ELSE 0 END), 0)::BIGINT AS sent, \
-                COALESCE(SUM(CASE WHEN UPPER(status) IN ('UNDELIV', 'EXPIRED', 'REJECTD', 'DELETED', 'UNKNOWN', 'DEAD_LETTER') OR (UPPER(status) LIKE 'ESME_%' AND UPPER(status) != 'ESME_ROK') THEN 1 ELSE 0 END), 0)::BIGINT AS failed, \
+                COALESCE(SUM(CASE WHEN status = 'DELIVRD' THEN 1 ELSE 0 END), 0)::BIGINT AS delivered, \
+                COALESCE(SUM(CASE WHEN status IN ('SUBMITTED', 'ESME_ROK', 'ACCEPTD', 'ENROUTE') THEN 1 ELSE 0 END), 0)::BIGINT AS sent, \
+                COALESCE(SUM(CASE WHEN status IN ('UNDELIV', 'EXPIRED', 'REJECTD', 'DELETED', 'UNKNOWN', 'DEAD_LETTER') OR (status LIKE 'ESME_%' AND status != 'ESME_ROK') THEN 1 ELSE 0 END), 0)::BIGINT AS failed, \
                 COALESCE(SUM(total_charge_micros), 0)::BIGINT AS total_charge_micros \
              FROM submit_log",
         );

@@ -1,4 +1,5 @@
 use crate::error::StoreResult;
+use crate::migrations::run_postgres_migrations;
 use crate::standalone::ledger::compute_escrow_micros;
 use crate::traits::{
     BillingEvent, ChargeReservation, ChargeSpec, ChargeToken, FastCharge, Ledger, QuotaOp,
@@ -40,46 +41,9 @@ pub(crate) const PRUNE_SETTLED_BILLS_BATCH_SQL: &str = "DELETE FROM settled_bill
          LIMIT $2
      )";
 
-pub(crate) const PG_LEDGER_SCHEMA_STATEMENTS: &[&str] = &[
-    r#"CREATE TABLE IF NOT EXISTS user_quotas (
-        uid TEXT PRIMARY KEY NOT NULL,
-        balance_micros BIGINT,
-        sms_count BIGINT,
-        early_percent SMALLINT,
-        http_throughput DOUBLE PRECISION,
-        smpps_throughput DOUBLE PRECISION,
-        escrowed_balance BIGINT NOT NULL DEFAULT 0
-    )"#,
-    r#"ALTER TABLE user_quotas ADD COLUMN IF NOT EXISTS escrowed_balance BIGINT NOT NULL DEFAULT 0"#,
-    r#"CREATE TABLE IF NOT EXISTS credit_leases (
-        lease_id UUID PRIMARY KEY NOT NULL,
-        node_id TEXT NOT NULL,
-        uid TEXT NOT NULL,
-        granted_balance BIGINT NOT NULL,
-        spent_balance BIGINT NOT NULL DEFAULT 0,
-        granted_sms BIGINT NOT NULL,
-        spent_sms BIGINT NOT NULL DEFAULT 0,
-        expires_at TIMESTAMPTZ NOT NULL
-    )"#,
-    r#"CREATE INDEX IF NOT EXISTS idx_credit_leases_node_uid ON credit_leases(node_id, uid)"#,
-    r#"CREATE INDEX IF NOT EXISTS idx_credit_leases_expires_at ON credit_leases(expires_at)"#,
-    r#"CREATE TABLE IF NOT EXISTS settled_bills (
-        parent_msg_id UUID NOT NULL,
-        part_no SMALLINT NOT NULL,
-        uid TEXT NOT NULL,
-        amount_micros BIGINT NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        PRIMARY KEY (parent_msg_id, part_no)
-    )"#,
-    r#"CREATE INDEX IF NOT EXISTS idx_settled_bills_created_at ON settled_bills (created_at)"#,
-];
-
-/// Ensures the PostgreSQL ledger tables (`user_quotas`, `credit_leases`, `settled_bills`) exist.
+/// Runs all numbered PostgreSQL migrations under a session advisory lock.
 pub async fn init_pg_ledger_schema(pool: &PgPool) -> StoreResult<()> {
-    for stmt in PG_LEDGER_SCHEMA_STATEMENTS {
-        sqlx::query(stmt).execute(pool).await?;
-    }
-    Ok(())
+    run_postgres_migrations(pool).await
 }
 
 /// Computes a conservative local expiry deadline for a credit lease by subtracting a safety
@@ -1364,17 +1328,12 @@ mod tests {
 
     #[test]
     fn pg_ledger_schema_includes_settled_bills_created_at_index_after_table() {
-        let table_pos = PG_LEDGER_SCHEMA_STATEMENTS
-            .iter()
-            .position(|s| s.contains("CREATE TABLE IF NOT EXISTS settled_bills"))
+        let initial_sql = include_str!("../../migrations/postgres/0001_initial.sql");
+        let table_pos = initial_sql
+            .find("CREATE TABLE IF NOT EXISTS settled_bills")
             .expect("settled_bills table DDL must exist");
-        let idx_pos = PG_LEDGER_SCHEMA_STATEMENTS
-            .iter()
-            .position(|s| {
-                s.contains(
-                    "CREATE INDEX IF NOT EXISTS idx_settled_bills_created_at ON settled_bills (created_at)",
-                )
-            })
+        let idx_pos = initial_sql
+            .find("CREATE INDEX IF NOT EXISTS idx_settled_bills_created_at ON settled_bills (created_at)")
             .expect("idx_settled_bills_created_at DDL must exist");
         assert!(
             idx_pos > table_pos,

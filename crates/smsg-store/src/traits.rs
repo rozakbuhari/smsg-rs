@@ -341,6 +341,25 @@ pub struct InterceptorRecord {
     pub payload_json: String,
 }
 
+/// Revocable Bearer API key record bound to a gateway user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiKeyRecord {
+    pub key_id: String,
+    pub key_prefix: String,
+    pub key_hash: String,
+    pub uid: Uid,
+    pub name: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
+}
+
 /// Lock-free monotonic arrival counter paired with a Tokio [`Notify`] so egress workers
 /// can wake immediately when background pull streams deliver new messages without lost wakeups.
 #[derive(Debug, Clone, Default)]
@@ -585,6 +604,27 @@ pub trait ConfigStore: Send + Sync + 'static {
         direction: InterceptorDirection,
         order: u32,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    fn create_api_key(&self, record: &ApiKeyRecord)
+    -> impl Future<Output = StoreResult<()>> + Send;
+    fn get_api_key_by_prefix(
+        &self,
+        key_prefix: &str,
+    ) -> impl Future<Output = StoreResult<Option<ApiKeyRecord>>> + Send;
+    fn list_api_keys(
+        &self,
+        uid: Option<&Uid>,
+    ) -> impl Future<Output = StoreResult<Vec<ApiKeyRecord>>> + Send;
+    fn revoke_api_key(
+        &self,
+        key_id: &str,
+        revoked_at: i64,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    fn touch_api_key_last_used(
+        &self,
+        key_id: &str,
+        used_at: i64,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
 }
 
 /// Persisted `submit_log` row tracking an MT message through its lifecycle.
@@ -729,6 +769,20 @@ pub trait CdrStore: Send + Sync + 'static {
         &self,
         msg_id: Uuid,
     ) -> impl Future<Output = StoreResult<Option<SubmitLogEntry>>> + Send;
+
+    /// Convenience lookup by string message ID (returns `Ok(None)` if `msg_id` is not a valid UUID).
+    fn get_by_msg_id(
+        &self,
+        msg_id: &str,
+    ) -> impl Future<Output = StoreResult<Option<SubmitLogEntry>>> + Send {
+        let parsed = Uuid::parse_str(msg_id).ok();
+        async move {
+            match parsed {
+                Some(id) => self.get_submit_log(id).await,
+                None => Ok(None),
+            }
+        }
+    }
 
     fn query_submit_logs(
         &self,

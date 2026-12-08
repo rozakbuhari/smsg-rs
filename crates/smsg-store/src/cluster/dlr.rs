@@ -1,5 +1,10 @@
 use crate::error::{StoreError, StoreResult};
 use crate::traits::{DlrKey, DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore};
+use crate::wire::{
+    WireDlrDispatched, WireDlrEntry, WireDlrEntryState, WireDlrOrigin, WireDlrReceiptRecord,
+    WireDlrRegistration, WireEarlyReceipts, WirePendingOrigin, WireStoredDlrRegistration,
+    WireTimestamp,
+};
 use async_nats::jetstream::kv::{
     self, CreateErrorKind, Operation, Store as KvStore, UpdateErrorKind,
 };
@@ -7,37 +12,31 @@ use async_nats::jetstream::stream::StorageType;
 use async_nats::jetstream::{self};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec};
 use std::time::Duration;
+use tracing::warn;
 use uuid::Uuid;
 
 const DLR_BUCKET_NAME: &str = "SMSG_DLR";
 const DLR_PENDING_BUCKET_NAME: &str = "SMSG_DLR_PENDING";
-const DLR_MAX_AGE_SECS: u64 = 72 * 3600;
-const DLR_MAX_AGE: Duration = Duration::from_secs(DLR_MAX_AGE_SECS);
-const DLR_PENDING_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
-
-const TAG_REGISTERED: u8 = 0x00;
-const TAG_EARLY_RECEIPTS: u8 = 0x01;
-const TAG_REGISTERED_WITH_EXPIRY: u8 = 0x02;
-const TAG_DISPATCHED: u8 = 0xFF;
+const DEFAULT_DLR_TTL_HOURS: u64 = 72;
+const DEFAULT_DLR_PENDING_TTL_HOURS: u64 = 24;
 
 const MAX_EARLY_RECEIPTS: usize = 8;
 const MAX_CAS_RETRIES: usize = 32;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 struct StoredRegistration {
     reg: DlrRegistration,
     expires_at_unix: Option<i64>,
 }
 
 impl StoredRegistration {
-    fn new(reg: DlrRegistration, now_unix: i64) -> Self {
+    fn new(reg: DlrRegistration, now_unix: i64, default_ttl_secs: u64) -> Self {
         let ttl = if reg.expiry_secs > 0 {
             reg.expiry_secs
         } else {
-            DLR_MAX_AGE_SECS
+            default_ttl_secs
         };
         let ttl_i64 = i64::try_from(ttl).unwrap_or(i64::MAX / 2);
         Self {
@@ -60,60 +59,78 @@ enum DlrEntry {
 
 impl DlrEntry {
     fn encode(&self) -> StoreResult<Bytes> {
-        match self {
-            Self::Dispatched => Ok(Bytes::from_static(&[TAG_DISPATCHED])),
+        let state = match self {
+            Self::Dispatched => WireDlrEntryState::Dispatched(WireDlrDispatched {}),
             Self::Registered(stored) => {
-                let mut out = Vec::with_capacity(104);
-                out.push(TAG_REGISTERED_WITH_EXPIRY);
-                bincode::serialize_into(&mut out, stored)
-                    .map_err(|e| StoreError::Codec(e.to_string()))?;
-                Ok(Bytes::from(out))
+                WireDlrEntryState::Registered(Box::new(WireStoredDlrRegistration {
+                    reg: Some(WireDlrRegistration::from(&stored.reg)),
+                    expires_at_unix: stored.expires_at_unix,
+                }))
             }
-            Self::EarlyReceipts(receipts) => {
-                let mut out = Vec::with_capacity(128);
-                out.push(TAG_EARLY_RECEIPTS);
-                bincode::serialize_into(&mut out, receipts)
-                    .map_err(|e| StoreError::Codec(e.to_string()))?;
-                Ok(Bytes::from(out))
-            }
-        }
+            Self::EarlyReceipts(receipts) => WireDlrEntryState::EarlyReceipts(WireEarlyReceipts {
+                receipts: receipts.iter().map(WireDlrReceiptRecord::from).collect(),
+            }),
+        };
+        Ok(Bytes::from(
+            WireDlrEntry { state: Some(state) }.encode_dlr(),
+        ))
     }
 
     fn decode(bytes: &[u8]) -> StoreResult<Self> {
-        let Some((&tag, rest)) = bytes.split_first() else {
-            return Err(StoreError::Codec("empty DLR entry".into()));
-        };
-        match tag {
-            TAG_DISPATCHED => Ok(Self::Dispatched),
-            TAG_REGISTERED => {
-                let reg: DlrRegistration =
-                    bincode::deserialize(rest).map_err(|e| StoreError::Codec(e.to_string()))?;
+        let wire = WireDlrEntry::decode_dlr(bytes)?;
+        match wire.state {
+            Some(WireDlrEntryState::Dispatched(_)) => Ok(Self::Dispatched),
+            Some(WireDlrEntryState::Registered(stored)) => {
+                let reg = stored
+                    .reg
+                    .ok_or_else(|| StoreError::Codec("missing dlr.reg".into()))?
+                    .try_into()?;
                 Ok(Self::Registered(StoredRegistration {
                     reg,
-                    expires_at_unix: None,
+                    expires_at_unix: stored.expires_at_unix,
                 }))
             }
-            TAG_REGISTERED_WITH_EXPIRY => {
-                let stored: StoredRegistration =
-                    bincode::deserialize(rest).map_err(|e| StoreError::Codec(e.to_string()))?;
-                Ok(Self::Registered(stored))
-            }
-            TAG_EARLY_RECEIPTS => {
-                let receipts =
-                    bincode::deserialize(rest).map_err(|e| StoreError::Codec(e.to_string()))?;
+            Some(WireDlrEntryState::EarlyReceipts(early)) => {
+                let receipts = early
+                    .receipts
+                    .into_iter()
+                    .map(DlrReceiptRecord::from)
+                    .collect();
                 Ok(Self::EarlyReceipts(receipts))
             }
-            other => Err(StoreError::Codec(format!(
-                "unknown DLR entry tag {other:#x}"
-            ))),
+            None => Err(StoreError::Codec("missing WireDlrEntry state".into())),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 struct PendingOrigin {
     origin: DlrOrigin,
     expires_at: DateTime<Utc>,
+}
+
+impl PendingOrigin {
+    fn encode(&self) -> Vec<u8> {
+        WirePendingOrigin {
+            origin: Some(WireDlrOrigin::from(&self.origin)),
+            expires_at: Some(WireTimestamp::from(self.expires_at)),
+        }
+        .encode_pending()
+    }
+
+    fn decode(bytes: &[u8]) -> StoreResult<Self> {
+        let wire = WirePendingOrigin::decode_pending(bytes)?;
+        Ok(Self {
+            origin: wire
+                .origin
+                .ok_or_else(|| StoreError::Codec("missing pending.origin".into()))?
+                .try_into()?,
+            expires_at: wire
+                .expires_at
+                .ok_or_else(|| StoreError::Codec("missing pending.expires_at".into()))?
+                .try_into()?,
+        })
+    }
 }
 
 /// Distributed `DlrStore` backed by NATS JetStream KV buckets (`SMSG_DLR` and `SMSG_DLR_PENDING`)
@@ -122,19 +139,39 @@ struct PendingOrigin {
 pub struct ClusterDlrStore {
     dlr_kv: KvStore,
     pending_kv: KvStore,
+    dlr_default_ttl_secs: u64,
 }
 
 impl ClusterDlrStore {
     /// Ensures the `SMSG_DLR` (72h TTL) and `SMSG_DLR_PENDING` (24h TTL) KV buckets exist.
     pub async fn new(jetstream: jetstream::Context, stream_replicas: usize) -> StoreResult<Self> {
+        Self::new_with_ttls(
+            jetstream,
+            stream_replicas,
+            DEFAULT_DLR_TTL_HOURS,
+            DEFAULT_DLR_PENDING_TTL_HOURS,
+        )
+        .await
+    }
+
+    /// Ensures the `SMSG_DLR` and `SMSG_DLR_PENDING` KV buckets exist with explicit TTL hours,
+    /// reconciling existing buckets if `max_age` or `num_replicas` differs.
+    pub async fn new_with_ttls(
+        jetstream: jetstream::Context,
+        stream_replicas: usize,
+        dlr_ttl_hours: u64,
+        dlr_pending_ttl_hours: u64,
+    ) -> StoreResult<Self> {
         let replicas = stream_replicas.max(1);
+        let dlr_ttl_secs = dlr_ttl_hours.max(1).saturating_mul(3600);
+        let pending_ttl_secs = dlr_pending_ttl_hours.max(1).saturating_mul(3600);
 
         let dlr_kv = ensure_kv_bucket(
             &jetstream,
             kv::Config {
                 bucket: DLR_BUCKET_NAME.to_string(),
                 history: 1,
-                max_age: DLR_MAX_AGE,
+                max_age: Duration::from_secs(dlr_ttl_secs),
                 storage: StorageType::File,
                 num_replicas: replicas,
                 ..Default::default()
@@ -147,7 +184,7 @@ impl ClusterDlrStore {
             kv::Config {
                 bucket: DLR_PENDING_BUCKET_NAME.to_string(),
                 history: 1,
-                max_age: DLR_PENDING_MAX_AGE,
+                max_age: Duration::from_secs(pending_ttl_secs),
                 storage: StorageType::File,
                 num_replicas: replicas,
                 ..Default::default()
@@ -155,7 +192,11 @@ impl ClusterDlrStore {
         )
         .await?;
 
-        Ok(Self { dlr_kv, pending_kv })
+        Ok(Self {
+            dlr_kv,
+            pending_kv,
+            dlr_default_ttl_secs: dlr_ttl_secs,
+        })
     }
 
     /// Computes a strictly lowercase hex NATS KV key from `(cid, canonical_smsc_id)`.
@@ -191,7 +232,27 @@ async fn ensure_kv_bucket(
 ) -> StoreResult<KvStore> {
     let bucket_name = config.bucket.clone();
     match jetstream.get_key_value(&bucket_name).await {
-        Ok(store) => Ok(store),
+        Ok(store) => {
+            if let Ok(status) = store.status().await {
+                let cur_max_age = status.max_age();
+                let cur_replicas = status.info.config.num_replicas;
+                if cur_max_age != config.max_age || cur_replicas != config.num_replicas {
+                    match jetstream.update_key_value(config).await {
+                        Ok(updated) => return Ok(updated),
+                        Err(err) => {
+                            warn!(
+                                bucket = %bucket_name,
+                                cur_max_age_secs = cur_max_age.as_secs(),
+                                cur_replicas,
+                                error = %err,
+                                "failed to reconcile NATS KV bucket config; continuing with existing bucket"
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(store)
+        }
         Err(_) => jetstream
             .create_or_update_key_value(config)
             .await
@@ -206,7 +267,8 @@ impl DlrStore for ClusterDlrStore {
         reg: DlrRegistration,
     ) -> StoreResult<SmallVec<[DlrReceiptRecord; 1]>> {
         let kv_key = Self::encode_kv_key(&key);
-        let stored = StoredRegistration::new(reg, Utc::now().timestamp());
+        let stored =
+            StoredRegistration::new(reg, Utc::now().timestamp(), self.dlr_default_ttl_secs);
 
         for _ in 0..MAX_CAS_RETRIES {
             let existing = self
@@ -331,7 +393,7 @@ impl DlrStore for ClusterDlrStore {
         let expires_at =
             Utc::now() + chrono::Duration::seconds(i64::try_from(expiry_secs).unwrap_or(86_400));
         let payload = PendingOrigin { origin, expires_at };
-        let encoded = bincode::serialize(&payload).map_err(|e| StoreError::Codec(e.to_string()))?;
+        let encoded = payload.encode();
         let key = msg_id.simple().to_string();
         self.pending_kv
             .put(&key, Bytes::from(encoded))
@@ -357,8 +419,7 @@ impl DlrStore for ClusterDlrStore {
 
         let _ = self.pending_kv.delete(&key).await;
 
-        let pending: PendingOrigin =
-            bincode::deserialize(&entry.value).map_err(|e| StoreError::Codec(e.to_string()))?;
+        let pending = PendingOrigin::decode(&entry.value)?;
         if pending.expires_at < Utc::now() {
             return Ok(None);
         }

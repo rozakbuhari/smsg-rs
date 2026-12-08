@@ -287,15 +287,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
-name = "bincode"
-version = "1.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "bit-set"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3542,7 +3533,6 @@ dependencies = [
  "arc-swap",
  "async-nats",
  "axum",
- "bincode",
  "bytes",
  "chrono",
  "compact_str",
@@ -3555,6 +3545,7 @@ dependencies = [
  "metrics",
  "parking_lot",
  "proptest",
+ "prost",
  "rcgen",
  "regex",
  "reqwest 0.12.28",
@@ -3767,7 +3758,6 @@ name = "smsg-store"
 version = "0.5.3"
 dependencies = [
  "async-nats",
- "bincode",
  "blake3",
  "bytes",
  "chrono",
@@ -3778,6 +3768,7 @@ dependencies = [
  "futures-util",
  "moka",
  "parking_lot",
+ "prost",
  "serde",
  "serde_json",
  "smallvec",

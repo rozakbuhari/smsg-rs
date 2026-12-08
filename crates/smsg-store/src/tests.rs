@@ -2145,3 +2145,606 @@ async fn standalone_sqlite_schema_migrates_legacy_user_quotas_without_lease_seq(
     ledger.checkpoint_to_sqlite(10).await.unwrap();
     assert_eq!(ledger.checkpoint_wal_seq(), 10);
 }
+
+fn append_unknown_proto_field(buf: &mut Vec<u8>, field_number: u32, payload: &[u8]) {
+    // Wire type 2 (length-delimited): key = (field_number << 3) | 2
+    let mut key = (field_number << 3) | 2;
+    while key >= 0x80 {
+        buf.push(((key & 0x7F) as u8) | 0x80);
+        key >>= 7;
+    }
+    buf.push(key as u8);
+    let mut len = payload.len();
+    while len >= 0x80 {
+        buf.push(((len & 0x7F) as u8) | 0x80);
+        len >>= 7;
+    }
+    buf.push(len as u8);
+    buf.extend_from_slice(payload);
+}
+
+#[test]
+fn wire_roundtrip_forward_compat_and_version_rejection() {
+    use crate::wire::{
+        MAGIC_CLUSTER_MT, MAGIC_DLQ, MAGIC_DLR, MAGIC_DLR_PENDING, MAGIC_WAL,
+        SCHEMA_VERSION_HEADER, SCHEMA_VERSION_V1, WireChargeToken, WireDlqRecord, WireDlrEntry,
+        WireDlrEntryState, WireDlrOrigin, WireDlrRegistration, WireIngressEnvelope,
+        WirePendingOrigin, WireStoredDlrRegistration, WireTimestamp, WireWalEntry,
+        WireWalEntryKind, WireWalIngress, check_schema_version_header,
+    };
+    use crate::{ClusterQueuePayload, DlqEntry, DlrCdrMeta};
+    use smsg_core::{CustomTlv, TlvValueType};
+
+    let parent_id = Uuid::now_v7();
+    let mut part = sample_part("smpp_01", 2, parent_id, 1);
+    part.custom_tlvs.push(CustomTlv {
+        tag: 0x1400,
+        value_type: TlvValueType::COctetString,
+        value: Bytes::from_static(b"DLT_PE_12345\0"),
+    });
+    part.sar_ref = Some(42);
+    part.validity_period = Some(CompactString::new("000001000000000R"));
+    part.traceparent = Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into());
+    part.client_ref = Some(CompactString::new("camp-42"));
+    part.uid = Some(CompactString::new("u_wire"));
+    part.gid = Some(CompactString::new("g_wire"));
+    part.source_connector = Some(CompactString::new("v2"));
+    part.unit_rate_micros = 12_500;
+    part.total_charge_micros = 25_000;
+    part.tags = smallvec![CompactString::new("otp"), CompactString::new("priority")];
+
+    let charge = crate::ChargeToken {
+        uid: Uid::new("u_wire").unwrap(),
+        lease_id: Uuid::now_v7(),
+        lease_seq: 99,
+        early: Money::from_micros(12_500),
+        late: Money::from_micros(12_500),
+        parts: 2,
+    };
+    let origin = DlrOrigin::Smpps {
+        system_id: CompactString::new("esme_alpha"),
+        source_addr: CompactString::new("BRAND"),
+        destination_addr: CompactString::new("6281234567890"),
+        source_addr_ton: 5,
+        source_addr_npi: 0,
+        dest_addr_ton: 1,
+        dest_addr_npi: 1,
+        registered_delivery: 1,
+        sub_date: Utc::now(),
+    };
+
+    // 1. WAL framing (`SMGW\x01`) + forward-compat unknown protobuf field tag 99 + future version error.
+    let env = IngressEnvelope {
+        parent_msg_id: parent_id,
+        parts: smallvec![part.clone()],
+        charge: Some(charge.clone()),
+        dlr_origin: Some(origin.clone()),
+    };
+    let wire_wal = WireWalEntry {
+        kind: Some(WireWalEntryKind::Ingress(WireWalIngress {
+            base_record_id: 777,
+            env: Some(WireIngressEnvelope::from(&env)),
+        })),
+    };
+    let mut wal_bytes = wire_wal.encode_wal();
+    assert_eq!(&wal_bytes[..4], MAGIC_WAL);
+    assert_eq!(wal_bytes[4], 1);
+    assert_eq!(WireWalEntry::decode_wal(&wal_bytes).unwrap(), wire_wal);
+
+    append_unknown_proto_field(&mut wal_bytes, 99, b"v070_future_wal_field");
+    assert_eq!(
+        WireWalEntry::decode_wal(&wal_bytes).unwrap(),
+        wire_wal,
+        "older WAL reader must safely skip unknown protobuf field tags"
+    );
+
+    let mut future_wal = wal_bytes.clone();
+    future_wal[4] = 2;
+    let err = WireWalEntry::decode_wal(&future_wal).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unsupported SMGW wire schema version 2"),
+        "unexpected error: {err}"
+    );
+
+    // 2. DLQ framing (`SMDL\x01`) + forward-compat.
+    let dlq_entry = DlqEntry {
+        id: Uuid::now_v7().to_string(),
+        cid: Cid::new("smpp_01").unwrap(),
+        parent_msg_id: parent_id,
+        part_no: 1,
+        total_parts: 1,
+        uid: Uid::new("u_wire").unwrap(),
+        source_addr: part.source_addr.clone(),
+        destination_addr: part.destination_addr.clone(),
+        priority: 2,
+        reason: "ESME_RSUBMITFAIL".into(),
+        dead_lettered_at: Utc::now(),
+    };
+    let wire_dlq = WireDlqRecord::from_parts(&dlq_entry, &part, Some(&charge), Some(&origin));
+    let mut dlq_bytes = wire_dlq.encode_dlq();
+    assert_eq!(&dlq_bytes[..4], MAGIC_DLQ);
+    assert_eq!(dlq_bytes[4], 1);
+    append_unknown_proto_field(&mut dlq_bytes, 99, b"v070_dlq_meta");
+    let (dec_entry, dec_part, dec_charge, dec_origin) = WireDlqRecord::decode_dlq(&dlq_bytes)
+        .unwrap()
+        .into_parts()
+        .unwrap();
+    assert_eq!(dec_entry, dlq_entry);
+    assert_eq!(dec_part, part);
+    assert_eq!(dec_charge, Some(charge.clone()));
+    assert_eq!(dec_origin, Some(origin.clone()));
+
+    // 3. DLR framing (`SMDR\x01`) & PendingOrigin (`SMPO\x01`) + forward-compat.
+    let dlr_reg = DlrRegistration {
+        parent_msg_id: parent_id,
+        origin: sample_dlr_origin("smpp_01"),
+        expiry_secs: 3600,
+        cdr_meta: Some(DlrCdrMeta {
+            uid: Some(CompactString::new("u_wire")),
+            gid: Some(CompactString::new("g_wire")),
+            client_ref: Some(CompactString::new("camp-42")),
+            source_connector: Some(CompactString::new("v2")),
+            source_addr: part.source_addr.clone(),
+            destination_addr: part.destination_addr.clone(),
+            parts: 1,
+            unit_rate_micros: 12_500,
+            total_charge_micros: 12_500,
+            tags: smallvec![CompactString::new("otp")],
+        }),
+    };
+    let wire_dlr = WireDlrEntry {
+        state: Some(WireDlrEntryState::Registered(Box::new(
+            WireStoredDlrRegistration {
+                reg: Some(WireDlrRegistration::from(&dlr_reg)),
+                expires_at_unix: Some(1_800_000_000),
+            },
+        ))),
+    };
+    let mut dlr_bytes = wire_dlr.encode_dlr();
+    assert_eq!(&dlr_bytes[..4], MAGIC_DLR);
+    assert_eq!(dlr_bytes[4], 1);
+    append_unknown_proto_field(&mut dlr_bytes, 105, b"future_dlr_ext");
+    assert_eq!(WireDlrEntry::decode_dlr(&dlr_bytes).unwrap(), wire_dlr);
+
+    let wire_pending = WirePendingOrigin {
+        origin: Some(WireDlrOrigin::from(&origin)),
+        expires_at: Some(WireTimestamp::from(Utc::now())),
+    };
+    let mut pending_bytes = wire_pending.encode_pending();
+    assert_eq!(&pending_bytes[..4], MAGIC_DLR_PENDING);
+    assert_eq!(pending_bytes[4], 1);
+    append_unknown_proto_field(&mut pending_bytes, 77, b"future_pending_ext");
+    assert_eq!(
+        WirePendingOrigin::decode_pending(&pending_bytes).unwrap(),
+        wire_pending
+    );
+
+    // 4. Cluster MT payload (`SMMT\x01`) + forward-compat + NATS schema header check.
+    let cluster_payload = ClusterQueuePayload {
+        part: part.clone(),
+        charge: Some(charge),
+        dlr_origin: Some(origin),
+    };
+    let mut mt_bytes = cluster_payload.encode_wire();
+    assert_eq!(&mt_bytes[..4], MAGIC_CLUSTER_MT);
+    assert_eq!(mt_bytes[4], 1);
+    append_unknown_proto_field(&mut mt_bytes, 99, b"future_cluster_mt_tag");
+    assert_eq!(
+        ClusterQueuePayload::decode_wire(&mt_bytes).unwrap(),
+        cluster_payload
+    );
+
+    let mut hdrs = async_nats::HeaderMap::new();
+    assert!(check_schema_version_header(None, SCHEMA_VERSION_V1).is_ok());
+    hdrs.insert(SCHEMA_VERSION_HEADER, SCHEMA_VERSION_V1);
+    assert!(check_schema_version_header(Some(&hdrs), SCHEMA_VERSION_V1).is_ok());
+    let mut future_hdrs = async_nats::HeaderMap::new();
+    future_hdrs.insert(SCHEMA_VERSION_HEADER, "2");
+    let hdr_err = check_schema_version_header(Some(&future_hdrs), SCHEMA_VERSION_V1).unwrap_err();
+    assert!(
+        hdr_err.to_string().contains("X-Smsg-Schema-Version"),
+        "unexpected header error: {hdr_err}"
+    );
+    let _ = WireChargeToken::from(&cluster_payload.charge.unwrap());
+}
+
+#[tokio::test]
+async fn v053_sqlite_database_upgrades_cleanly_to_v060_without_sqlx_migrations() {
+    use crate::{
+        ApiKeyRecord, StandaloneStoreConfig, open_sqlite_pool_with_config,
+        run_sqlite_migrations_at_path,
+    };
+    use sqlx::Row;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("v053_prod.db");
+
+    // 1. Seed a legacy v0.5.3 SQLite DB using exact old CREATE TABLE DDL (no `_sqlx_migrations`,
+    //    no `tenant_id`, no `buy_rate_micros`/`margin_micros`, no `api_keys`).
+    let opts = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let legacy_pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(opts)
+        .await
+        .unwrap();
+
+    for ddl in [
+        "CREATE TABLE groups (gid TEXT PRIMARY KEY NOT NULL, enabled INTEGER NOT NULL)",
+        "CREATE TABLE users (
+            uid TEXT PRIMARY KEY NOT NULL,
+            gid TEXT NOT NULL,
+            username TEXT NOT NULL UNIQUE,
+            payload_json TEXT NOT NULL,
+            FOREIGN KEY (gid) REFERENCES groups(gid) ON DELETE CASCADE
+        )",
+        "CREATE INDEX idx_users_gid ON users(gid)",
+        "CREATE TABLE smpp_connectors (cid TEXT PRIMARY KEY NOT NULL, payload_json TEXT NOT NULL)",
+        "CREATE TABLE http_connectors (cid TEXT PRIMARY KEY NOT NULL, payload_json TEXT NOT NULL)",
+        "CREATE TABLE filters (fid TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL)",
+        "CREATE TABLE mt_routes (route_order INTEGER PRIMARY KEY NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL)",
+        "CREATE TABLE mo_routes (route_order INTEGER PRIMARY KEY NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL)",
+        "CREATE TABLE mt_interceptors (interceptor_order INTEGER PRIMARY KEY NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL)",
+        "CREATE TABLE mo_interceptors (interceptor_order INTEGER PRIMARY KEY NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL)",
+        "CREATE TABLE user_quotas (
+            uid TEXT PRIMARY KEY NOT NULL,
+            balance_micros INTEGER,
+            sms_count INTEGER,
+            early_percent INTEGER,
+            http_throughput REAL,
+            smpps_throughput REAL,
+            wal_seq INTEGER NOT NULL DEFAULT 0,
+            lease_seq INTEGER NOT NULL DEFAULT 0
+        )",
+        "CREATE TABLE settled_bills (
+            parent_msg_id TEXT NOT NULL,
+            part_no INTEGER NOT NULL,
+            settled_at INTEGER NOT NULL,
+            PRIMARY KEY (parent_msg_id, part_no)
+        )",
+        "CREATE TABLE submit_log (
+            msg_id TEXT PRIMARY KEY NOT NULL,
+            server_msgid TEXT,
+            client_ref TEXT,
+            uid TEXT,
+            gid TEXT,
+            source_connector TEXT NOT NULL,
+            routed_cid TEXT,
+            source_addr TEXT NOT NULL,
+            destination_addr TEXT NOT NULL,
+            parts INTEGER NOT NULL DEFAULT 1,
+            unit_rate_micros INTEGER NOT NULL DEFAULT 0,
+            total_charge_micros INTEGER NOT NULL DEFAULT 0,
+            short_message TEXT,
+            status TEXT NOT NULL,
+            status_code TEXT,
+            dlr_err TEXT,
+            trials INTEGER NOT NULL DEFAULT 0,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )",
+        "CREATE INDEX idx_submit_log_status ON submit_log(status)",
+    ] {
+        sqlx::query(ddl).execute(&legacy_pool).await.unwrap();
+    }
+
+    let seed_group = Group {
+        gid: Gid::new("corp").unwrap(),
+        enabled: true,
+    };
+    let seed_user = User::new(
+        Uid::new("u_legacy").unwrap(),
+        seed_group.gid.clone(),
+        "alice",
+        PasswordHash::hash_argon2("secret").unwrap(),
+    );
+    let seed_msg_id = Uuid::now_v7();
+    let now_rfc3339 = Utc::now().to_rfc3339();
+
+    sqlx::query("INSERT INTO groups (gid, enabled) VALUES (?1, ?2)")
+        .bind(seed_group.gid.as_str())
+        .bind(1i64)
+        .execute(&legacy_pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO users (uid, gid, username, payload_json) VALUES (?1, ?2, ?3, ?4)")
+        .bind(seed_user.uid.as_str())
+        .bind(seed_user.gid.as_str())
+        .bind(seed_user.username.as_str())
+        .bind(serde_json::to_string(&seed_user).unwrap())
+        .execute(&legacy_pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO user_quotas (uid, balance_micros, sms_count, wal_seq, lease_seq)
+         VALUES (?1, 9500000, 42, 11, 3)",
+    )
+    .bind(seed_user.uid.as_str())
+    .execute(&legacy_pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO submit_log (
+            msg_id, uid, gid, source_connector, source_addr, destination_addr,
+            parts, unit_rate_micros, total_charge_micros, status, trials, tags_json, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, 'http', 'SENDER', '6281234567890', 1, 10000, 10000, 'delivrd', 1, '[]', ?4, ?4)",
+    )
+    .bind(seed_msg_id.to_string())
+    .bind(seed_user.uid.as_str())
+    .bind(seed_group.gid.as_str())
+    .bind(&now_rfc3339)
+    .execute(&legacy_pool)
+    .await
+    .unwrap();
+
+    legacy_pool.close().await;
+
+    // 2. Open with new v0.6.0 Standalone stores (custom pool size) -> triggers sqlx::migrate!.
+    let pool = open_sqlite_pool_with_config(
+        &db_path,
+        &StandaloneStoreConfig {
+            sqlite_max_connections: 4,
+        },
+    )
+    .await
+    .unwrap();
+    let cfg_store = StandaloneConfigStore::from_pool(pool.clone())
+        .await
+        .unwrap();
+    let ledger = StandaloneLedger::from_pool(pool.clone()).await.unwrap();
+    let cdr_store = StandaloneCdrStore::from_pool(pool.clone()).await.unwrap();
+
+    // 3. Verify legacy rows survived intact.
+    assert_eq!(
+        cfg_store.get_group(&seed_group.gid).await.unwrap(),
+        Some(seed_group.clone())
+    );
+    assert_eq!(
+        cfg_store
+            .get_user(&seed_user.uid)
+            .await
+            .unwrap()
+            .unwrap()
+            .username,
+        "alice"
+    );
+    let q = ledger.get_quotas(&seed_user.uid).unwrap();
+    assert_eq!(q.balance, Some(Money::from_micros(9_500_000)));
+    assert_eq!(q.submit_sm_count, Some(42));
+
+    // Legacy lowercase `delivrd` status was normalized to uppercase `DELIVRD`.
+    let migrated_cdr = cdr_store
+        .get_by_msg_id(&seed_msg_id.to_string())
+        .await
+        .unwrap()
+        .expect("seeded submit_log row must survive migration");
+    assert_eq!(migrated_cdr.status.as_str(), "DELIVRD");
+    assert!(
+        cdr_store
+            .get_by_msg_id("not-a-uuid")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 4. Verify `tenant_id = 'default'` on groups, users, submit_log + nullable margin columns.
+    let g_tenant: String = sqlx::query("SELECT tenant_id FROM groups WHERE gid = ?1")
+        .bind(seed_group.gid.as_str())
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .try_get(0)
+        .unwrap();
+    assert_eq!(g_tenant, "default");
+
+    let u_tenant: String = sqlx::query("SELECT tenant_id FROM users WHERE uid = ?1")
+        .bind(seed_user.uid.as_str())
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .try_get(0)
+        .unwrap();
+    assert_eq!(u_tenant, "default");
+
+    let cdr_row = sqlx::query(
+        "SELECT tenant_id, buy_rate_micros, margin_micros FROM submit_log WHERE msg_id = ?1",
+    )
+    .bind(seed_msg_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(cdr_row.try_get::<String, _>(0).unwrap(), "default");
+    assert_eq!(cdr_row.try_get::<Option<i64>, _>(1).unwrap(), None);
+    assert_eq!(cdr_row.try_get::<Option<i64>, _>(2).unwrap(), None);
+
+    sqlx::query(
+        "UPDATE submit_log SET buy_rate_micros = 7000, margin_micros = 3000 WHERE msg_id = ?1",
+    )
+    .bind(seed_msg_id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let updated_margin: (Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT buy_rate_micros, margin_micros FROM submit_log WHERE msg_id = ?1")
+            .bind(seed_msg_id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(updated_margin, (Some(7000), Some(3000)));
+
+    // 5. Verify `_sqlx_migrations` recorded both 0001 and 0002.
+    let applied_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(applied_count, 2);
+
+    // 6. Verify `api_keys` CRUD works end-to-end.
+    let key = ApiKeyRecord {
+        key_id: "key_01".into(),
+        key_prefix: "smsg_live_abcd1234".into(),
+        key_hash: "blake3:deadbeef".into(),
+        uid: seed_user.uid.clone(),
+        name: "prod-v2-api".into(),
+        scopes: vec!["messages:write".into(), "messages:read".into()],
+        created_at: 1_760_000_000,
+        expires_at: Some(1_790_000_000),
+        revoked_at: None,
+        last_used_at: None,
+    };
+    cfg_store.create_api_key(&key).await.unwrap();
+    assert_eq!(
+        cfg_store
+            .get_api_key_by_prefix("smsg_live_abcd1234")
+            .await
+            .unwrap(),
+        Some(key.clone())
+    );
+    assert_eq!(
+        cfg_store.list_api_keys(Some(&seed_user.uid)).await.unwrap(),
+        vec![key.clone()]
+    );
+    assert_eq!(cfg_store.list_api_keys(None).await.unwrap().len(), 1);
+    assert!(
+        cfg_store
+            .touch_api_key_last_used("key_01", 1_760_000_123)
+            .await
+            .unwrap()
+    );
+    assert!(
+        cfg_store
+            .revoke_api_key("key_01", 1_760_000_999)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !cfg_store
+            .revoke_api_key("key_01", 1_760_001_000)
+            .await
+            .unwrap()
+    );
+
+    let loaded_key = cfg_store
+        .get_api_key_by_prefix("smsg_live_abcd1234")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded_key.last_used_at, Some(1_760_000_123));
+    assert_eq!(loaded_key.revoked_at, Some(1_760_000_999));
+
+    // 7. Verify `run_sqlite_migrations_at_path` is idempotent on already-migrated DB.
+    pool.close().await;
+    run_sqlite_migrations_at_path(&db_path).await.unwrap();
+}
+
+#[tokio::test]
+async fn cdr_status_normalization_and_index_usage() {
+    use sqlx::Row;
+
+    let dir = tempdir().unwrap();
+    let pool = open_sqlite_pool(dir.path().join("cdr_norm.db"))
+        .await
+        .unwrap();
+    let cdr = StandaloneCdrStore::from_pool(pool.clone()).await.unwrap();
+
+    let msg_id = Uuid::now_v7();
+    let ts = Utc::now();
+    cdr.upsert_submit_log(&SubmitLogUpsert {
+        msg_id,
+        server_msgid: None,
+        client_ref: Some(CompactString::new("ref-1")),
+        uid: Some(CompactString::new("u1")),
+        gid: Some(CompactString::new("g1")),
+        source_connector: CompactString::new("v2"),
+        routed_cid: Some(CompactString::new("smpp_01")),
+        source_addr: CompactString::new("SRC"),
+        destination_addr: CompactString::new("628111111111"),
+        parts: 1,
+        unit_rate_micros: 1000,
+        total_charge_micros: 1000,
+        short_message: Some("hi".into()),
+        status: CompactString::new("submitted"),
+        status_code: None,
+        dlr_err: None,
+        trials: 0,
+        increment_trials: false,
+        tags: vec![],
+        ts,
+    })
+    .await
+    .unwrap();
+
+    let row = cdr.get_submit_log(msg_id).await.unwrap().unwrap();
+    assert_eq!(row.status.as_str(), "SUBMITTED");
+
+    cdr.update_submit_status(&SubmitLogStatusUpdate {
+        msg_id,
+        server_msgid: Some(CompactString::new("smsc-99")),
+        status: CompactString::new("delivrd"),
+        status_code: Some(CompactString::new("0")),
+        dlr_err: Some(CompactString::new("000")),
+        trials: Some(1),
+        ts: ts + ChronoDuration::seconds(1),
+    })
+    .await
+    .unwrap();
+
+    let page = cdr
+        .query_submit_logs(&SubmitLogQuery {
+            status: Some("delivrd".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].status.as_str(), "DELIVRD");
+
+    // Verify SQLite query planner uses `idx_submit_log_status` when filtering by normalized `status = ?`.
+    let plan_rows =
+        sqlx::query("EXPLAIN QUERY PLAN SELECT msg_id FROM submit_log WHERE status = ?1")
+            .bind("DELIVRD")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let plan_text: String = plan_rows
+        .iter()
+        .filter_map(|r| r.try_get::<String, _>(3).ok())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        plan_text.contains("idx_submit_log_status"),
+        "expected query planner to use idx_submit_log_status, got: {plan_text}"
+    );
+}
+
+#[test]
+fn cluster_store_config_serde_defaults_for_v060_governance() {
+    use crate::ClusterStoreConfig;
+
+    let legacy_json = r#"{
+        "node_id": "node-a",
+        "nats_urls": ["nats://127.0.0.1:4222"],
+        "postgres_url": "postgres://smsg:smsg@127.0.0.1:5432/smsg",
+        "stream_replicas": 3,
+        "lease_ttl_secs": 15,
+        "lease_renew_secs": 5,
+        "self_fence_secs": 10.0,
+        "credit_lease_chunk": 10000000,
+        "credit_lease_ttl_secs": 60
+    }"#;
+    let cfg: ClusterStoreConfig = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(cfg.mt_stream_max_bytes, 4 * 1024 * 1024 * 1024);
+    assert_eq!(cfg.mt_stream_max_msgs, 10_000_000);
+    assert_eq!(cfg.mt_stream_max_age_secs, 7 * 86_400);
+    assert_eq!(cfg.dlq_stream_max_bytes, 2 * 1024 * 1024 * 1024);
+    assert_eq!(cfg.dlq_stream_max_msgs, 5_000_000);
+    assert_eq!(cfg.dlq_stream_max_age_secs, 30 * 86_400);
+    assert_eq!(cfg.dlr_ttl_hours, 72);
+    assert_eq!(cfg.dlr_pending_ttl_hours, 24);
+    assert_eq!(cfg.pg_max_connections, 32);
+}

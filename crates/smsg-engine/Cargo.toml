@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 arc-swap.workspace = true
 async-nats.workspace = true
-bincode.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 compact_str.workspace = true
@@ -20,6 +19,7 @@ http.workspace = true
 ipnet.workspace = true
 metrics.workspace = true
 parking_lot.workspace = true
+prost.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
