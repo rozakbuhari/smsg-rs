@@ -94,10 +94,12 @@ const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-
     </div>
 
     <div class="hw-wasm-footer">
-      <span class="hw-wasm-badge">v0.6.0 Roadmap</span>
+      <span id="smsg-wasm-badge" class="hw-wasm-badge" data-state="fallback">JS Preview</span>
       <span>
-        Full Rust/WASM <code>smsg-sms</code> inspector + SMPP PDU hex decoder shipping in
-        <a href="/project/roadmap/">v0.6.0</a>.
+        Full Rust/WASM tools:
+        <a href="/tools/sms-calculator/">SMS Calculator</a>
+        ·
+        <a href="/tools/smpp-decoder/">SMPP Decoder</a>
       </span>
     </div>
   </div>
@@ -452,6 +454,13 @@ const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-
     background: var(--noc-surface-2);
     border: 1px solid var(--noc-border-strong);
     color: var(--noc-text-muted);
+    transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+  }
+
+  .hw-wasm-badge[data-state='ready'] {
+    background: var(--noc-emerald-soft);
+    border-color: var(--noc-emerald-border);
+    color: var(--noc-emerald);
   }
 
   .hw-term-block {
@@ -505,6 +514,12 @@ const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-
 </style>
 
 <script>
+  import {
+    analyzeSms as analyzeSmsWasm,
+    loadSmsgWasm,
+    type AnalyzeSmsResult,
+  } from '../lib/wasm-loader';
+
   // Accurate 3GPP TS 23.038 GSM-7 default basic alphabet (excluding 0x1B ESC)
   const GSM7_BASIC = new Set([
     '@', '£', '$', '¥', 'è', 'é', 'ù', 'ì', 'ò', 'Ç', '\n', 'Ø', 'ø', '\r', 'Å', 'å',
@@ -694,8 +709,69 @@ const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-
     const banner = document.getElementById('smsg-trap-banner');
     const trapMsg = document.getElementById('smsg-trap-msg');
     const sanitizeBtn = document.getElementById('smsg-sanitize-btn');
+    const wasmBadge = document.getElementById('smsg-wasm-badge');
 
-    const update = () => {
+    let wasmReady = false;
+    let wasmLoadStarted = false;
+    let lastWasmResult: AnalyzeSmsResult | null = null;
+    let renderSeq = 0;
+
+    const renderFromWasm = (text: string, res: AnalyzeSmsResult) => {
+      if (!preview || !encVal || !segVal || !limitVal || !unitsVal || !banner || !trapMsg || !sanitizeBtn) {
+        return;
+      }
+      lastWasmResult = res;
+      const isUcs2 = res.data_coding === 8;
+      const bombByIdx = new Map(res.cost_bombs.map((b) => [b.char_index, b]));
+      const extByIdx = new Map(res.extended_gsm7_chars.map((e) => [e.char_index, e]));
+
+      const html = Array.from(text)
+        .map((ch, idx) => {
+          const bomb = bombByIdx.get(idx);
+          if (bomb) {
+            const visible = ch === '\u00A0' ? 'NBSP' : escapeHtml(ch);
+            return `<span class="ch-trap" title="UCS-2 trap · ${escapeHtml(bomb.codepoint)} · ${escapeHtml(bomb.unicode_name_hint)}">${visible}</span>`;
+          }
+          const ext = extByIdx.get(idx);
+          if (ext) {
+            return `<span class="ch-ext" title="GSM-7 0x1B extension (${escapeHtml(ext.escape_hex)}, 2 septets) · ${escapeHtml(ext.codepoint)}">${escapeHtml(ch)}</span>`;
+          }
+          return escapeHtml(ch);
+        })
+        .join('');
+      preview.innerHTML = html || '<span style="opacity:0.45">Type an SMS payload above…</span>';
+
+      const perSegLimit = res.segment_count > 1 ? res.multipart_limit : res.single_limit;
+      const capacity = res.segment_count > 0 ? res.segment_count * perSegLimit : res.single_limit;
+
+      encVal.textContent = res.encoding;
+      encVal.classList.toggle('is-ucs2', isUcs2);
+      encVal.classList.toggle('is-gsm7', !isUcs2);
+      segVal.textContent = String(res.segment_count);
+      limitVal.textContent = isUcs2 ? `${perSegLimit} chars` : `${perSegLimit} septets`;
+      unitsVal.textContent = `${res.unit_count} / ${capacity}`;
+
+      if (res.cost_bombs.length > 0) {
+        const segSaved = res.sanitized.saved_segments;
+        banner.className = 'hw-alert hw-alert-red';
+        const savingsCopy =
+          segSaved > 0
+            ? ` Sanitizing saves <strong>${segSaved} segment${segSaved > 1 ? 's' : ''} per SMS</strong> (${res.segment_count} → ${res.sanitized.segment_count}).`
+            : ' Capacity drops from 160 → 70 chars/segment (2.29× cost risk above 70 chars).';
+        trapMsg.innerHTML = `<strong>${res.cost_bombs.length} Unicode trap char${res.cost_bombs.length > 1 ? 's' : ''}</strong> forced UCS-2.${savingsCopy}`;
+        sanitizeBtn.hidden = res.sanitized.replacements_count === 0;
+      } else {
+        banner.className = 'hw-alert hw-alert-emerald';
+        const extNote =
+          res.extended_gsm7_chars.length > 0
+            ? ` Includes ${res.extended_gsm7_chars.length} GSM-7 0x1B extension char${res.extended_gsm7_chars.length > 1 ? 's' : ''} (2 septets each).`
+            : '';
+        trapMsg.innerHTML = `<strong>Clean ${escapeHtml(res.encoding)} payload</strong> — optimal 160/153-septet carrier rate.${extNote}`;
+        sanitizeBtn.hidden = true;
+      }
+    };
+
+    const updateFallback = () => {
       if (!input || !preview || !encVal || !segVal || !limitVal || !unitsVal || !banner || !trapMsg || !sanitizeBtn) {
         return;
       }
@@ -747,22 +823,75 @@ const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-
       }
     };
 
-    input?.addEventListener('input', update);
+    const update = () => {
+      if (!input) return;
+      if (!wasmReady) {
+        updateFallback();
+        return;
+      }
+      const seq = ++renderSeq;
+      const text = input.value;
+      void analyzeSmsWasm(text, {})
+        .then((res) => {
+          if (seq === renderSeq) {
+            renderFromWasm(text, res);
+          }
+        })
+        .catch(() => {
+          if (seq === renderSeq) {
+            updateFallback();
+          }
+        });
+    };
+
+    const ensureWasmLoaded = () => {
+      if (wasmLoadStarted) return;
+      wasmLoadStarted = true;
+      void loadSmsgWasm()
+        .then(() => {
+          wasmReady = true;
+          if (wasmBadge) {
+            wasmBadge.dataset.state = 'ready';
+            wasmBadge.textContent = 'Rust/WASM ready';
+          }
+          update();
+        })
+        .catch((err) => {
+          console.warn('HeroWidget smsg-wasm lazy load fallback:', err);
+        });
+    };
+
+    input?.addEventListener('focus', ensureWasmLoaded, { once: true });
+    input?.addEventListener('input', () => {
+      ensureWasmLoaded();
+      update();
+    });
     sanitizeBtn?.addEventListener('click', () => {
       if (!input) return;
-      input.value = sanitizeToGsm7(input.value);
+      ensureWasmLoaded();
+      input.value =
+        wasmReady && lastWasmResult && lastWasmResult.sanitized.replacements_count > 0
+          ? lastWasmResult.sanitized.text
+          : sanitizeToGsm7(input.value);
       update();
     });
 
     root.querySelectorAll<HTMLButtonElement>('[data-preset]').forEach((btn) => {
       btn.addEventListener('click', () => {
         if (!input) return;
+        ensureWasmLoaded();
         const key = btn.dataset.preset ?? 'trap';
         input.value = PRESETS[key] ?? PRESETS.trap;
         update();
       });
     });
 
-    update();
+    // Instant fallback render first, then lazy-load compiled Rust WASM during idle time
+    updateFallback();
+    if ('requestIdleCallback' in window) {
+      window.requestIdleCallback(() => ensureWasmLoaded(), { timeout: 1200 });
+    } else {
+      setTimeout(() => ensureWasmLoaded(), 250);
+    }
   }
 </script>

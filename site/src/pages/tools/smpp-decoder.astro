@@ -1,0 +1,1616 @@
+---
+import '../../styles/custom.css';
+import SiteNav from '../../components/SiteNav.astro';
+import SiteFooter from '../../components/SiteFooter.astro';
+
+const siteUrl = (import.meta.env.SITE || 'https://smsg-rs.dev').replace(/\/$/, '');
+const pageTitle = 'SMPP v3.4 / v5.0 PDU Hex Decoder & DLR Parser (Rust/WASM) — smsg-rs';
+const pageDesc =
+  'Interactive browser-side SMPP v3.4/v5.0 PDU hex decoder and delivery receipt parser powered by smsg-smpp compiled to WebAssembly. Hover-linked hex-to-field inspection, TLV decoding (v3.4, v5.0, USSD, SAR, TRAI DLT), multi-PDU streams, and hex/decimal SMSC ID conversion.';
+
+const defaultPduHex =
+  '00 00 00 AA 00 00 00 04 00 00 00 00 00 00 00 65 4F 54 50 00 05 00 41 43 4D 45 2D 4F 54 50 00 01 01 36 32 38 31 32 33 34 35 36 37 38 39 30 00 03 00 01 00 00 01 00 00 00 3B 59 6F 75 72 20 41 43 4D 45 20 76 65 72 69 66 69 63 61 74 69 6F 6E 20 63 6F 64 65 20 69 73 20 34 38 32 39 31 30 2E 20 56 61 6C 69 64 20 66 6F 72 20 35 20 6D 69 6E 75 74 65 73 2E 02 04 00 02 12 34 14 00 00 14 31 31 30 31 35 34 32 33 39 30 30 30 30 30 31 32 33 34 35 00 14 01 00 14 31 31 30 37 31 36 38 39 32 33 34 35 36 37 38 39 30 31 32 00';
+
+const defaultDlrText =
+  'id:01A2B3C4 sub:001 dlvrd:001 submit date:2612080510 done date:2612080511 stat:DELIVRD err:000 text:Your ACME verif';
+---
+
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{pageTitle}</title>
+    <meta name="description" content={pageDesc} />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="canonical" href={`${siteUrl}/tools/smpp-decoder/`} />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={pageTitle} />
+    <meta property="og:description" content={pageDesc} />
+    <meta property="og:image" content={`${siteUrl}/og-card.svg`} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#090C10" />
+    <script is:inline>
+      (function () {
+        const saved = localStorage.getItem('starlight-theme');
+        document.documentElement.dataset.theme = saved === 'light' ? 'light' : 'dark';
+      })();
+    </script>
+  </head>
+  <body class="noc-page">
+    <SiteNav />
+
+    <main>
+      <section class="dec-hero noc-grid-bg">
+        <div class="noc-container">
+          <div class="dec-breadcrumb noc-mono">
+            <a href="/tools/">Tools</a>
+            <span aria-hidden="true">/</span>
+            <span>SMPP PDU Decoder</span>
+            <span class="dec-sep" aria-hidden="true">·</span>
+            <a href="/tools/sms-calculator/" class="dec-switch-link">Switch to SMS Calculator →</a>
+          </div>
+
+          <div class="dec-hero-row">
+            <div class="dec-hero-copy">
+              <span class="noc-kicker">SMPP v3.4 &amp; v5.0 · smsg-smpp + smsg-sms</span>
+              <h1 class="dec-title">SMPP PDU Hex Decoder &amp; DLR Parser</h1>
+              <p class="dec-lead">
+                Paste raw hex, colon/<code>0x</code> bytes, or Wireshark / <code>hexdump -C</code>
+                captures to dissect concatenated SMPP frames with hover-linked byte offsets, TLV
+                decoding (SAR, USSD, v5.0, TRAI DLT), and automatic DLR receipt extraction.
+              </p>
+            </div>
+
+            <div class="dec-engine-pill noc-mono" id="dec-wasm-pill" data-state="loading">
+              <span class="dec-status-dot"></span>
+              <span id="dec-wasm-text">Loading Rust/WASM…</span>
+            </div>
+          </div>
+
+          <!-- Top-level tool mode tabs -->
+          <div class="dec-mode-tabs" role="tablist" aria-label="SMPP decoder mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected="true"
+              class="dec-mode-tab is-active"
+              data-mode-tab="pdu"
+            >
+              PDU Hex Frame Decoder
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected="false"
+              class="dec-mode-tab"
+              data-mode-tab="dlr"
+            >
+              DLR Receipt Parser &amp; Hex↔Dec ID Converter
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section class="dec-workspace">
+        <div class="noc-container">
+          <!-- Mode 1: PDU Hex Decoder -->
+          <div id="panel-pdu" class="dec-stack" data-mode-panel="pdu">
+            <div class="dec-panel noc-card">
+              <div class="dec-panel-head">
+                <label for="pdu-hex-input" class="dec-panel-title">
+                  SMPP Hex / Wireshark Dump Input
+                </label>
+                <div class="dec-input-actions">
+                  <button type="button" id="btn-copy-hex" class="dec-ghost-btn noc-mono">Copy Hex</button>
+                  <button type="button" id="btn-clear-hex" class="dec-ghost-btn noc-mono">Clear</button>
+                </div>
+              </div>
+
+              <div class="dec-presets" role="group" aria-label="Sample SMPP PDUs">
+                <button type="button" class="dec-preset-btn is-active" data-pdu-preset="submit_otp">
+                  1. submit_sm (OTP + DLT TLVs)
+                </button>
+                <button type="button" class="dec-preset-btn" data-pdu-preset="submit_sar_ucs2">
+                  2. submit_sm (UCS-2 + SAR)
+                </button>
+                <button type="button" class="dec-preset-btn" data-pdu-preset="deliver_dlr">
+                  3. deliver_sm (DLR + TLVs)
+                </button>
+                <button type="button" class="dec-preset-btn" data-pdu-preset="bind_v5">
+                  4. bind_transceiver (v5.0)
+                </button>
+                <button type="button" class="dec-preset-btn" data-pdu-preset="data_sm_ussd">
+                  5. data_sm (USSD + 0x0424)
+                </button>
+                <button type="button" class="dec-preset-btn" data-pdu-preset="multi_stream">
+                  6. Multi-PDU Stream (3)
+                </button>
+                <button type="button" class="dec-preset-btn" data-pdu-preset="truncated">
+                  7. Truncated PDU
+                </button>
+              </div>
+
+              <textarea
+                id="pdu-hex-input"
+                class="dec-textarea noc-mono"
+                rows="4"
+                spellcheck="false"
+                placeholder="Paste raw hex (00 00 00 10 ...), 0x-prefixed bytes, colon-separated bytes, or full Wireshark / hexdump -C output…"
+              >{defaultPduHex}</textarea>
+
+              <div class="dec-summary-bar noc-mono" id="pdu-summary-bar">
+                <span id="pdu-summary-bytes">0 bytes</span>
+                <span aria-hidden="true">·</span>
+                <span id="pdu-summary-count">0 PDUs</span>
+                <span aria-hidden="true">·</span>
+                <span class="dec-hint-inline">Hover or click any byte or field row to cross-highlight</span>
+              </div>
+            </div>
+
+            <div id="pdu-input-error" class="dec-error-card noc-card" hidden></div>
+
+            <div id="pdu-jump-bar" class="dec-jump-bar noc-mono" hidden></div>
+
+            <div id="pdu-results" class="dec-stack" aria-live="polite"></div>
+          </div>
+
+          <!-- Mode 2: Standalone DLR Parser & Hex↔Dec ID Converter -->
+          <div id="panel-dlr" class="dec-stack" data-mode-panel="dlr" hidden>
+            <div class="dec-panel noc-card">
+              <div class="dec-panel-head">
+                <label for="dlr-text-input" class="dec-panel-title">
+                  SMPP Delivery Receipt Text or Bare SMSC Message ID
+                </label>
+                <button type="button" id="btn-clear-dlr" class="dec-ghost-btn noc-mono">Clear</button>
+              </div>
+
+              <div class="dec-presets" role="group" aria-label="Sample DLR receipts">
+                <button type="button" class="dec-preset-btn is-active" data-dlr-preset="hex_delivrd">
+                  DELIVRD (Hex ID)
+                </button>
+                <button type="button" class="dec-preset-btn" data-dlr-preset="dec_delivrd">
+                  DELIVRD (Decimal ID)
+                </button>
+                <button type="button" class="dec-preset-btn" data-dlr-preset="undeliv">
+                  UNDELIV (err:027)
+                </button>
+                <button type="button" class="dec-preset-btn" data-dlr-preset="bare_hex">
+                  Bare Hex ID (0x1A2B3C4D)
+                </button>
+                <button type="button" class="dec-preset-btn" data-dlr-preset="bare_dec">
+                  Bare Dec ID (439041101)
+                </button>
+              </div>
+
+              <textarea
+                id="dlr-text-input"
+                class="dec-textarea noc-mono"
+                rows="3"
+                spellcheck="false"
+                placeholder="Paste a DLR short_message (id:... sub:... dlvrd:... stat:DELIVRD ...) or a bare hex/decimal SMSC message ID…"
+              >{defaultDlrText}</textarea>
+            </div>
+
+            <div id="dlr-standalone-output" class="dec-stack" aria-live="polite"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <SiteFooter />
+  </body>
+</html>
+
+<style>
+  .dec-hero {
+    padding-block: 2.5rem 0;
+    border-bottom: 1px solid var(--noc-border);
+  }
+
+  .dec-breadcrumb {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    font-size: 0.78rem;
+    color: var(--noc-text-dim);
+    margin-bottom: 0.85rem;
+  }
+
+  .dec-breadcrumb a {
+    color: var(--noc-text-muted);
+    text-decoration: none;
+  }
+
+  .dec-breadcrumb a:hover {
+    color: var(--noc-amber);
+  }
+
+  .dec-sep {
+    opacity: 0.5;
+  }
+
+  .dec-switch-link {
+    color: var(--noc-amber) !important;
+    font-weight: 600;
+  }
+
+  .dec-hero-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1.25rem;
+    flex-wrap: wrap;
+    margin-bottom: 1.5rem;
+  }
+
+  .dec-hero-copy {
+    min-width: 0;
+    flex: 1 1 540px;
+  }
+
+  .dec-title {
+    margin: 0 0 0.6rem;
+    font-size: clamp(1.7rem, 3.2vw, 2.45rem);
+    line-height: 1.15;
+    letter-spacing: -0.025em;
+    font-weight: 800;
+    color: var(--noc-text);
+  }
+
+  .dec-lead {
+    margin: 0;
+    font-size: 0.98rem;
+    color: var(--noc-text-muted);
+    max-width: 780px;
+  }
+
+  .dec-lead code {
+    font-family: var(--sl-font-mono);
+    font-size: 0.86em;
+    padding: 0.08rem 0.32rem;
+    border-radius: 0.3rem;
+    background: var(--noc-surface-2);
+    border: 1px solid var(--noc-border);
+    color: var(--noc-text);
+  }
+
+  .dec-engine-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.42rem 0.78rem;
+    border-radius: 999px;
+    font-size: 0.76rem;
+    font-weight: 600;
+    background: var(--noc-surface);
+    border: 1px solid var(--noc-border-strong);
+    color: var(--noc-text-muted);
+    flex-shrink: 0;
+  }
+
+  .dec-engine-pill[data-state='ready'] {
+    background: var(--noc-emerald-soft);
+    border-color: var(--noc-emerald-border);
+    color: var(--noc-emerald);
+  }
+
+  .dec-engine-pill[data-state='error'] {
+    background: var(--noc-red-soft);
+    border-color: var(--noc-red-border);
+    color: var(--noc-red);
+  }
+
+  .dec-status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--noc-amber);
+  }
+
+  .dec-engine-pill[data-state='ready'] .dec-status-dot {
+    background: var(--noc-emerald);
+  }
+
+  .dec-engine-pill[data-state='error'] .dec-status-dot {
+    background: var(--noc-red);
+  }
+
+  .dec-mode-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  .dec-mode-tab {
+    padding: 0.65rem 1.05rem;
+    border: 1px solid transparent;
+    border-bottom: none;
+    border-radius: 0.6rem 0.6rem 0 0;
+    background: transparent;
+    color: var(--noc-text-muted);
+    font-size: 0.86rem;
+    font-weight: 600;
+    cursor: pointer;
+    position: relative;
+    bottom: -1px;
+  }
+
+  .dec-mode-tab:hover {
+    color: var(--noc-text);
+  }
+
+  .dec-mode-tab.is-active {
+    background: var(--noc-bg);
+    border-color: var(--noc-border);
+    color: var(--noc-amber);
+  }
+
+  .dec-workspace {
+    padding-block: 1.75rem 4rem;
+  }
+
+  .dec-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 1.25rem;
+    min-width: 0;
+  }
+
+  .dec-stack[hidden] {
+    display: none;
+  }
+
+  .dec-panel {
+    min-width: 0;
+    padding: 1.15rem 1.25rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+    box-shadow: none;
+  }
+
+  .dec-panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  .dec-panel-title {
+    font-size: 0.86rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--noc-text);
+  }
+
+  .dec-input-actions {
+    display: flex;
+    gap: 0.4rem;
+  }
+
+  .dec-ghost-btn {
+    padding: 0.24rem 0.6rem;
+    border-radius: 0.4rem;
+    background: transparent;
+    border: 1px solid var(--noc-border-strong);
+    color: var(--noc-text-muted);
+    font-size: 0.74rem;
+    cursor: pointer;
+  }
+
+  .dec-ghost-btn:hover {
+    border-color: var(--noc-amber);
+    color: var(--noc-text);
+  }
+
+  .dec-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+
+  .dec-preset-btn {
+    padding: 0.34rem 0.68rem;
+    border-radius: 0.45rem;
+    border: 1px solid var(--noc-border-strong);
+    background: var(--noc-bg-elevated);
+    color: var(--noc-text-muted);
+    font-size: 0.76rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+  }
+
+  .dec-preset-btn:hover {
+    border-color: var(--noc-amber);
+    color: var(--noc-text);
+  }
+
+  .dec-preset-btn.is-active {
+    background: var(--noc-amber-soft);
+    border-color: var(--noc-amber-border);
+    color: var(--noc-amber);
+  }
+
+  .dec-textarea {
+    width: 100%;
+    min-width: 0;
+    padding: 0.78rem 0.9rem;
+    border-radius: 0.6rem;
+    border: 1px solid var(--noc-border-strong);
+    background: var(--noc-bg);
+    color: var(--noc-text);
+    font-size: 0.82rem;
+    line-height: 1.55;
+    resize: vertical;
+  }
+
+  .dec-textarea:focus {
+    outline: none;
+    border-color: var(--noc-amber);
+  }
+
+  .dec-summary-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.55rem;
+    font-size: 0.76rem;
+    color: var(--noc-text-muted);
+  }
+
+  .dec-hint-inline {
+    color: var(--noc-text-dim);
+  }
+
+  .dec-error-card {
+    padding: 0.95rem 1.15rem;
+    background: var(--noc-red-soft);
+    border-color: var(--noc-red-border);
+    color: var(--noc-text);
+    font-size: 0.88rem;
+    box-shadow: none;
+  }
+
+  .dec-error-card[hidden],
+  .dec-jump-bar[hidden] {
+    display: none;
+  }
+
+  .dec-jump-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    font-size: 0.76rem;
+  }
+
+  .dec-jump-bar :global(.pdu-jump-link) {
+    padding: 0.3rem 0.65rem;
+    border-radius: 0.45rem;
+    background: var(--noc-surface);
+    border: 1px solid var(--noc-border-strong);
+    color: var(--noc-text);
+    text-decoration: none;
+    font-weight: 600;
+  }
+
+  .dec-jump-bar :global(.pdu-jump-link:hover) {
+    border-color: var(--noc-amber);
+    color: var(--noc-amber);
+  }
+
+  /* Decoded PDU card (dynamic DOM via :global) */
+  #pdu-results :global(.pdu-card) {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    box-shadow: none;
+  }
+
+  #pdu-results :global(.pdu-head) {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.65rem 1rem;
+    padding: 0.9rem 1.15rem;
+    background: var(--noc-bg-elevated);
+    border-bottom: 1px solid var(--noc-border);
+  }
+
+  #pdu-results :global(.pdu-head-left) {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.55rem;
+    min-width: 0;
+  }
+
+  #pdu-results :global(.pdu-idx) {
+    font-size: 0.74rem;
+    font-weight: 700;
+    padding: 0.16rem 0.5rem;
+    border-radius: 0.35rem;
+    background: var(--noc-amber-soft);
+    border: 1px solid var(--noc-amber-border);
+    color: var(--noc-amber);
+  }
+
+  #pdu-results :global(.pdu-cmd) {
+    font-size: 1.05rem;
+    font-weight: 700;
+    color: var(--noc-text);
+  }
+
+  #pdu-results :global(.pdu-cmd-hex),
+  #pdu-results :global(.pdu-meta) {
+    font-size: 0.76rem;
+    color: var(--noc-text-dim);
+  }
+
+  #pdu-results :global(.pdu-head-right) {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  #pdu-results :global(.pdu-body) {
+    padding: 1.1rem 1.15rem;
+    display: flex;
+    flex-direction: column;
+    gap: 1.1rem;
+    min-width: 0;
+  }
+
+  #pdu-results :global(.pdu-parse-err) {
+    padding: 0.75rem 0.95rem;
+    border-radius: 0.55rem;
+    background: var(--noc-red-soft);
+    border: 1px solid var(--noc-red-border);
+    color: var(--noc-text);
+    font-size: 0.84rem;
+  }
+
+  #pdu-results :global(.pdu-callout) {
+    padding: 0.9rem 1rem;
+    border-radius: 0.65rem;
+    background: var(--noc-bg);
+    border: 1px solid var(--noc-border-strong);
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    min-width: 0;
+  }
+
+  #pdu-results :global(.pdu-callout-dlr) {
+    background: var(--noc-emerald-soft);
+    border-color: var(--noc-emerald-border);
+  }
+
+  #pdu-results :global(.pdu-callout-head) {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    font-size: 0.78rem;
+  }
+
+  #pdu-results :global(.pdu-callout-title) {
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--noc-text);
+  }
+
+  #pdu-results :global(.pdu-sm-text) {
+    padding: 0.7rem 0.85rem;
+    border-radius: 0.5rem;
+    background: var(--noc-surface);
+    border: 1px solid var(--noc-border);
+    font-size: 0.88rem;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--noc-text);
+  }
+
+  /* DLR key-value grid (used both inside PDU card and standalone DLR tab) */
+  #pdu-results :global(.dlr-grid),
+  #dlr-standalone-output :global(.dlr-grid) {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr));
+    gap: 0.55rem;
+  }
+
+  #pdu-results :global(.dlr-cell),
+  #dlr-standalone-output :global(.dlr-cell) {
+    min-width: 0;
+    padding: 0.55rem 0.7rem;
+    border-radius: 0.48rem;
+    background: var(--noc-surface);
+    border: 1px solid var(--noc-border);
+    display: flex;
+    flex-direction: column;
+    gap: 0.14rem;
+  }
+
+  #pdu-results :global(.dlr-k),
+  #dlr-standalone-output :global(.dlr-k) {
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--noc-text-dim);
+  }
+
+  #pdu-results :global(.dlr-v),
+  #dlr-standalone-output :global(.dlr-v) {
+    font-size: 0.84rem;
+    font-weight: 700;
+    color: var(--noc-text);
+    overflow-wrap: anywhere;
+  }
+
+  /* Hover-linked split layout: Hex Dump <-> Field Tree */
+  #pdu-results :global(.pdu-split) {
+    display: grid;
+    grid-template-columns: minmax(0, 1.02fr) minmax(0, 1.25fr);
+    gap: 1rem;
+    align-items: start;
+  }
+
+  #pdu-results :global(.pdu-pane) {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+  }
+
+  #pdu-results :global(.pdu-pane-head) {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    font-size: 0.74rem;
+  }
+
+  #pdu-results :global(.pdu-pane-title) {
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--noc-text-muted);
+  }
+
+  #pdu-results :global(.hex-legend) {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0.55rem;
+    font-size: 0.7rem;
+    color: var(--noc-text-dim);
+  }
+
+  #pdu-results :global(.hex-legend span) {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.28rem;
+  }
+
+  #pdu-results :global(.hex-dot) {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+  }
+
+  #pdu-results :global(.hd-header) {
+    background: var(--noc-amber);
+  }
+
+  #pdu-results :global(.hd-body) {
+    background: var(--noc-emerald);
+  }
+
+  #pdu-results :global(.hd-tlv) {
+    background: var(--noc-sky);
+  }
+
+  #pdu-results :global(.hex-hover-bar) {
+    padding: 0.48rem 0.7rem;
+    border-radius: 0.48rem;
+    background: var(--noc-bg-elevated);
+    border: 1px solid var(--noc-border);
+    font-size: 0.74rem;
+    color: var(--noc-text-muted);
+    min-height: 2.15rem;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    overflow-wrap: anywhere;
+  }
+
+  #pdu-results :global(.hex-grid-wrap) {
+    padding: 0.75rem;
+    border-radius: 0.55rem;
+    background: var(--noc-bg);
+    border: 1px solid var(--noc-border);
+    display: flex;
+    flex-direction: column;
+    gap: 0.28rem;
+    max-height: 460px;
+    overflow: auto;
+  }
+
+  #pdu-results :global(.hex-row) {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-width: max-content;
+  }
+
+  #pdu-results :global(.hex-off) {
+    width: 3rem;
+    flex-shrink: 0;
+    font-size: 0.71rem;
+    color: var(--noc-text-dim);
+    user-select: none;
+  }
+
+  #pdu-results :global(.hex-bytes) {
+    display: flex;
+    gap: 0.22rem;
+  }
+
+  #pdu-results :global(.hex-byte) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.65rem;
+    height: 1.48rem;
+    border-radius: 0.28rem;
+    font-size: 0.74rem;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: transform 0.08s ease, background-color 0.08s ease, border-color 0.08s ease;
+    user-select: none;
+  }
+
+  #pdu-results :global(.hex-byte.sec-header) {
+    background: var(--noc-amber-soft);
+    color: var(--noc-amber);
+  }
+
+  #pdu-results :global(.hex-byte.sec-body) {
+    background: var(--noc-emerald-soft);
+    color: var(--noc-emerald);
+  }
+
+  #pdu-results :global(.hex-byte.sec-tlv) {
+    background: color-mix(in srgb, var(--noc-sky) 15%, transparent);
+    color: var(--noc-sky);
+  }
+
+  #pdu-results :global(.hex-byte.sec-unknown) {
+    background: var(--noc-surface-2);
+    color: var(--noc-text-dim);
+  }
+
+  #pdu-results :global(.hex-byte.is-hl) {
+    background: var(--noc-amber) !important;
+    color: #090c10 !important;
+    border-color: var(--noc-text);
+    font-weight: 800;
+    transform: translateY(-1px);
+  }
+
+  #pdu-results :global(.hex-ascii) {
+    margin-left: 0.45rem;
+    padding-left: 0.55rem;
+    border-left: 1px solid var(--noc-border);
+    font-size: 0.72rem;
+    color: var(--noc-text-dim);
+    letter-spacing: 0.04em;
+    user-select: none;
+  }
+
+  /* Field tree & TLV tables */
+  #pdu-results :global(.field-table-wrap),
+  #pdu-results :global(.tlv-table-wrap) {
+    width: 100%;
+    overflow-x: auto;
+    border-radius: 0.55rem;
+    border: 1px solid var(--noc-border);
+    background: var(--noc-bg);
+  }
+
+  #pdu-results :global(.field-table-wrap) {
+    max-height: 460px;
+    overflow-y: auto;
+  }
+
+  #pdu-results :global(.dec-table) {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.78rem;
+  }
+
+  #pdu-results :global(.dec-table th),
+  #pdu-results :global(.dec-table td) {
+    text-align: left;
+    padding: 0.46rem 0.6rem;
+    border-bottom: 1px solid var(--noc-border);
+    vertical-align: top;
+  }
+
+  #pdu-results :global(.dec-table th) {
+    position: sticky;
+    top: 0;
+    background: var(--noc-bg-elevated);
+    font-family: var(--sl-font-mono);
+    font-size: 0.69rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--noc-text-dim);
+    white-space: nowrap;
+    z-index: 1;
+  }
+
+  #pdu-results :global(.dec-table tbody tr) {
+    cursor: pointer;
+    transition: background-color 0.08s ease;
+  }
+
+  #pdu-results :global(.dec-table tbody tr:last-child td) {
+    border-bottom: none;
+  }
+
+  #pdu-results :global(.dec-table tbody tr.is-hl) {
+    background: var(--noc-amber-soft);
+  }
+
+  #pdu-results :global(.dec-table tbody tr.is-hl td:first-child) {
+    box-shadow: inset 3px 0 0 var(--noc-amber);
+  }
+
+  #pdu-results :global(.sec-tag) {
+    display: inline-block;
+    padding: 0.08rem 0.36rem;
+    border-radius: 0.28rem;
+    font-size: 0.66rem;
+    font-weight: 700;
+    text-transform: uppercase;
+  }
+
+  #pdu-results :global(.sec-tag-header) {
+    background: var(--noc-amber-soft);
+    color: var(--noc-amber);
+  }
+
+  #pdu-results :global(.sec-tag-body) {
+    background: var(--noc-emerald-soft);
+    color: var(--noc-emerald);
+  }
+
+  #pdu-results :global(.sec-tag-tlv) {
+    background: color-mix(in srgb, var(--noc-sky) 15%, transparent);
+    color: var(--noc-sky);
+  }
+
+  #pdu-results :global(.field-desc) {
+    display: block;
+    font-size: 0.72rem;
+    color: var(--noc-text-dim);
+    margin-top: 0.12rem;
+  }
+
+  #pdu-results :global(.mono-break) {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  /* Standalone DLR output cards */
+  #dlr-standalone-output :global(.dlr-card) {
+    padding: 1.1rem 1.2rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+    box-shadow: none;
+  }
+
+  #dlr-standalone-output :global(.dlr-card-head) {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  #dlr-standalone-output :global(.dlr-card-title) {
+    font-size: 0.86rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--noc-text);
+  }
+
+  #dlr-standalone-output :global(.dlr-note) {
+    margin: 0;
+    font-size: 0.84rem;
+    color: var(--noc-text-muted);
+  }
+
+  @media (max-width: 980px) {
+    #pdu-results :global(.pdu-split) {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>
+
+<script>
+  import {
+    decodeSmppHex,
+    parseDlrText,
+    loadSmsgWasm,
+    type DecodeSmppHexResult,
+    type DecodedPduJson,
+    type DlrJson,
+    type StandaloneDlrResult,
+  } from '../../lib/wasm-loader';
+
+  // All 7 genuine SMPP v3.4 / v5.0 PDU hex frames verified against compiled smsg-wasm
+  const PDU_PRESETS: Record<string, string> = {
+    submit_otp:
+      '00 00 00 AA 00 00 00 04 00 00 00 00 00 00 00 65 4F 54 50 00 05 00 41 43 4D 45 2D 4F 54 50 00 01 01 36 32 38 31 32 33 34 35 36 37 38 39 30 00 03 00 01 00 00 01 00 00 00 3B 59 6F 75 72 20 41 43 4D 45 20 76 65 72 69 66 69 63 61 74 69 6F 6E 20 63 6F 64 65 20 69 73 20 34 38 32 39 31 30 2E 20 56 61 6C 69 64 20 66 6F 72 20 35 20 6D 69 6E 75 74 65 73 2E 02 04 00 02 12 34 14 00 00 14 31 31 30 31 35 34 32 33 39 30 30 30 30 30 31 32 33 34 35 00 14 01 00 14 31 31 30 37 31 36 38 39 32 33 34 35 36 37 38 39 30 31 32 00',
+    submit_sar_ucs2:
+      '00 00 00 B3 00 00 00 04 00 00 00 00 00 00 00 66 00 05 00 53 50 45 4B 54 52 4F 4F 4D 00 01 01 36 32 38 31 32 39 38 37 36 35 34 33 32 00 00 00 00 00 00 01 00 08 00 6C 00 48 00 61 00 6C 00 6F 00 21 00 20 00 50 00 72 00 6F 00 6D 00 6F 00 20 00 73 00 70 00 65 00 73 00 69 00 61 00 6C 00 20 00 68 00 61 00 72 00 69 00 20 00 69 00 6E 00 69 00 3A 00 20 00 64 00 69 00 73 00 6B 00 6F 6E 00 20 00 35 00 30 00 25 00 20 D8 3D DE 80 00 20 00 28 00 50 00 61 00 72 00 74 00 20 00 31 00 2F 00 32 00 29 02 0C 00 02 00 2A 02 0E 00 01 02 02 0F 00 01 01',
+    deliver_dlr:
+      '00 00 00 C2 00 00 00 05 00 00 00 00 00 00 00 CC 00 01 01 36 32 38 31 32 33 34 35 36 37 38 39 30 00 05 00 41 43 4D 45 2D 4F 54 50 00 04 00 00 00 00 00 00 00 00 73 69 64 3A 30 31 41 32 42 33 43 34 20 73 75 62 3A 30 30 31 20 64 6C 76 72 64 3A 30 30 31 20 73 75 62 6D 69 74 20 64 61 74 65 3A 32 36 31 32 30 38 30 35 31 30 20 64 6F 6E 65 20 64 61 74 65 3A 32 36 31 32 30 38 30 35 31 31 20 73 74 61 74 3A 44 45 4C 49 56 52 44 20 65 72 72 3A 30 30 30 20 74 65 78 74 3A 59 6F 75 72 20 41 43 4D 45 20 76 65 72 69 66 00 1E 00 09 30 31 41 32 42 33 43 34 00 04 27 00 01 02 04 23 00 03 03 00 00',
+    bind_v5:
+      '00 00 00 32 00 00 00 09 00 00 00 00 00 00 00 01 65 73 6D 65 5F 70 72 6F 64 5F 30 31 00 73 33 63 72 33 74 50 40 73 73 00 53 4D 50 50 35 00 50 00 00 00',
+    data_sm_ussd:
+      '00 00 00 6D 00 00 01 03 00 00 00 00 00 00 01 F9 55 53 53 44 00 05 00 4D 59 54 45 4C 43 4F 00 01 01 36 32 38 31 31 30 30 30 30 31 32 33 34 00 00 00 00 05 01 00 01 02 13 83 00 02 07 04 04 24 00 2C 31 2E 20 43 68 65 63 6B 20 42 61 6C 61 6E 63 65 0A 32 2E 20 42 75 79 20 44 61 74 61 20 50 61 63 6B 0A 33 2E 20 53 75 70 70 6F 72 74',
+    multi_stream:
+      '00 00 00 32 00 00 00 09 00 00 00 00 00 00 00 01 65 73 6D 65 5F 70 72 6F 64 5F 30 31 00 73 33 63 72 33 74 50 40 73 73 00 53 4D 50 50 35 00 50 00 00 00 00 00 00 3B 00 00 00 04 00 00 00 00 00 00 00 02 00 05 00 42 41 4E 4B 00 01 01 36 32 38 31 32 33 34 35 36 37 38 39 00 00 00 00 00 00 01 00 00 00 0A 4F 54 50 20 39 39 32 38 31 37 00 00 00 1E 80 00 00 04 00 00 00 00 00 00 00 02 30 31 41 32 42 33 43 34 00 04 28 00 01 23',
+    truncated:
+      '00 00 00 3B 00 00 00 04 00 00 00 00 00 00 00 63 00 05 00 42 41 4E 4B 00 01 01',
+  };
+
+  const DLR_PRESETS: Record<string, string> = {
+    hex_delivrd:
+      'id:01A2B3C4 sub:001 dlvrd:001 submit date:2612080510 done date:2612080511 stat:DELIVRD err:000 text:Your ACME verif',
+    dec_delivrd:
+      'id:27440068 sub:001 dlvrd:001 submit date:2612080510 done date:2612080511 stat:DELIVRD err:000 text:OTP 482910',
+    undeliv:
+      'id:004F9A12 sub:001 dlvrd:000 submit date:2612080510 done date:2612080515 stat:UNDELIV err:027 text:Unknown sub',
+    bare_hex: '0x1A2B3C4D',
+    bare_dec: '439041101',
+  };
+
+  function escapeHtml(s: string): string {
+    return s
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;');
+  }
+
+  function hexByteToAscii(hex: string): string {
+    const n = Number.parseInt(hex, 16);
+    return n >= 0x20 && n <= 0x7e ? String.fromCharCode(n) : '.';
+  }
+
+  function renderDlrFieldsHtml(dlr: DlrJson): string {
+    const idConv =
+      dlr.id_as_dec && dlr.id_as_dec !== dlr.id
+        ? `Dec: ${dlr.id_as_dec}`
+        : dlr.id_as_hex && dlr.id_as_hex !== dlr.id
+          ? `Hex: 0x${dlr.id_as_hex}`
+          : '—';
+    const statTone =
+      dlr.stat === 'DELIVRD'
+        ? 'noc-pill-emerald'
+        : dlr.is_terminal
+          ? 'noc-pill-red'
+          : 'noc-pill-amber';
+
+    return `
+      <div class="dlr-grid">
+        <div class="dlr-cell">
+          <span class="dlr-k">Message ID${dlr.id_from_tlv ? ' (TLV 0x001E)' : ''}</span>
+          <span class="dlr-v noc-mono">${escapeHtml(dlr.id)}</span>
+        </div>
+        <div class="dlr-cell">
+          <span class="dlr-k">Hex ↔ Dec ID</span>
+          <span class="dlr-v noc-mono">${escapeHtml(idConv)}</span>
+        </div>
+        <div class="dlr-cell">
+          <span class="dlr-k">Status / State</span>
+          <span class="dlr-v noc-mono">
+            <span class="noc-pill ${statTone}">${escapeHtml(dlr.stat)}</span>
+            <span style="margin-left:0.35rem;font-size:0.74rem;opacity:0.8">state=${dlr.message_state} · ${dlr.is_terminal ? 'Terminal' : 'Non-terminal'}</span>
+          </span>
+        </div>
+        <div class="dlr-cell">
+          <span class="dlr-k">Error Code</span>
+          <span class="dlr-v noc-mono">${escapeHtml(dlr.err || '000')}</span>
+        </div>
+        <div class="dlr-cell">
+          <span class="dlr-k">sub / dlvrd</span>
+          <span class="dlr-v noc-mono">${escapeHtml(dlr.sub || '—')} / ${escapeHtml(dlr.dlvrd || '—')}</span>
+        </div>
+        <div class="dlr-cell">
+          <span class="dlr-k">Submit Date</span>
+          <span class="dlr-v noc-mono">${escapeHtml(dlr.submit_date || '—')}</span>
+        </div>
+        <div class="dlr-cell">
+          <span class="dlr-k">Done Date</span>
+          <span class="dlr-v noc-mono">${escapeHtml(dlr.done_date || '—')}</span>
+        </div>
+        <div class="dlr-cell">
+          <span class="dlr-k">Receipt Excerpt</span>
+          <span class="dlr-v noc-mono">${escapeHtml(dlr.text || '(none)')}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderPduCard(pdu: DecodedPduJson): string {
+    const isOk = pdu.command_status === 0;
+    const statusPillClass =
+      pdu.command_status === null
+        ? 'noc-pill-amber'
+        : isOk
+          ? 'noc-pill-emerald'
+          : 'noc-pill-red';
+
+    // Map each byte offset -> owning field for color coding & hover linking
+    const byteFieldMap: Array<{ fieldIdx: number; section: string } | null> = new Array(
+      pdu.raw_hex.length,
+    ).fill(null);
+
+    pdu.fields.forEach((f, idx) => {
+      const start = Math.max(0, f.offset_start);
+      const end = Math.min(pdu.raw_hex.length, f.offset_end);
+      for (let b = start; b < end; b++) {
+        byteFieldMap[b] = { fieldIdx: idx, section: f.section };
+      }
+    });
+
+    // Build 16-byte rows for hex dump
+    const hexRows: string[] = [];
+    for (let rowStart = 0; rowStart < pdu.raw_hex.length; rowStart += 16) {
+      const rowEnd = Math.min(pdu.raw_hex.length, rowStart + 16);
+      const byteSpans: string[] = [];
+      let ascii = '';
+      for (let i = rowStart; i < rowEnd; i++) {
+        const hex = pdu.raw_hex[i];
+        const info = byteFieldMap[i];
+        const sec = info ? info.section : 'unknown';
+        const fIdxAttr = info ? ` data-field-idx="${info.fieldIdx}"` : '';
+        byteSpans.push(
+          `<span class="hex-byte sec-${sec}" data-byte-idx="${i}"${fIdxAttr}>${hex}</span>`,
+        );
+        ascii += hexByteToAscii(hex);
+      }
+      hexRows.push(
+        `<div class="hex-row">
+          <span class="hex-off">${rowStart.toString(16).toUpperCase().padStart(4, '0')}</span>
+          <span class="hex-bytes">${byteSpans.join('')}</span>
+          <span class="hex-ascii">${escapeHtml(ascii)}</span>
+        </div>`,
+      );
+    }
+
+    // Build field tree rows
+    const fieldRows = pdu.fields
+      .map((f, idx) => {
+        const rangeLabel = `${f.offset_start.toString(16).toUpperCase().padStart(2, '0')}..${f.offset_end.toString(16).toUpperCase().padStart(2, '0')}`;
+        const secTagClass =
+          f.section === 'header'
+            ? 'sec-tag-header'
+            : f.section === 'tlv'
+              ? 'sec-tag-tlv'
+              : 'sec-tag-body';
+        return `<tr data-field-idx="${idx}" data-offset-start="${f.offset_start}" data-offset-end="${f.offset_end}">
+          <td class="noc-mono" style="white-space:nowrap">${rangeLabel}</td>
+          <td><span class="sec-tag ${secTagClass} noc-mono">${escapeHtml(f.section)}</span></td>
+          <td class="noc-mono"><strong>${escapeHtml(f.name)}</strong></td>
+          <td class="mono-break">
+            <span class="noc-mono">${escapeHtml(f.display)}</span>
+            ${f.description ? `<span class="field-desc">${escapeHtml(f.description)}</span>` : ''}
+          </td>
+        </tr>`;
+      })
+      .join('');
+
+    // Build TLV inspector rows
+    const tlvSection =
+      pdu.tlvs.length > 0
+        ? `<div class="pdu-callout">
+            <div class="pdu-callout-head">
+              <span class="pdu-callout-title">TLV Optional Parameters (${pdu.tlvs.length})</span>
+              <span class="noc-mono" style="font-size:0.72rem;color:var(--noc-text-dim)">Hover any TLV row to highlight its bytes</span>
+            </div>
+            <div class="tlv-table-wrap">
+              <table class="dec-table">
+                <thead>
+                  <tr>
+                    <th>Tag</th>
+                    <th>Parameter Name</th>
+                    <th>Len</th>
+                    <th>Raw Value Hex</th>
+                    <th>Decoded Value</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${pdu.tlvs
+                    .map(
+                      (t) => `<tr data-offset-start="${t.offset_start}" data-offset-end="${t.offset_end}" data-tlv-name="${escapeHtml(t.tag_name)}" data-tlv-val="${escapeHtml(t.decoded)}">
+                        <td class="noc-mono" style="white-space:nowrap"><strong>${escapeHtml(t.tag_hex)}</strong></td>
+                        <td class="noc-mono">${escapeHtml(t.tag_name)}</td>
+                        <td class="noc-mono" style="white-space:nowrap">${t.length} B</td>
+                        <td class="noc-mono mono-break">${escapeHtml(t.value_hex || '(empty)')}</td>
+                        <td class="noc-mono mono-break">${escapeHtml(t.decoded)}</td>
+                      </tr>`,
+                    )
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>`
+        : '';
+
+    // Short message / message_payload decoded preview
+    const sm = pdu.short_message_decoded;
+    const smSection = sm
+      ? `<div class="pdu-callout">
+          <div class="pdu-callout-head">
+            <span class="pdu-callout-title">Decoded Message Payload</span>
+            <div style="display:flex;flex-wrap:wrap;gap:0.4rem">
+              <span class="noc-pill">${escapeHtml(sm.source)}</span>
+              <span class="noc-pill noc-pill-amber">${escapeHtml(sm.data_coding_hex)} · ${escapeHtml(sm.data_coding_name)}</span>
+              <span class="noc-pill">${sm.byte_length} bytes</span>
+              ${sm.multipart ? `<span class="noc-pill noc-pill-emerald">Part ${sm.multipart.seq}/${sm.multipart.total} · ref=${sm.multipart.ref_num}</span>` : ''}
+              ${sm.has_udh ? `<span class="noc-pill">UDH: ${escapeHtml(sm.udh_hex)}</span>` : ''}
+            </div>
+          </div>
+          <div class="pdu-sm-text noc-mono">${escapeHtml(sm.text)}</div>
+        </div>`
+      : '';
+
+    // Auto DLR card
+    const dlrSection = pdu.dlr
+      ? `<div class="pdu-callout pdu-callout-dlr">
+          <div class="pdu-callout-head">
+            <span class="pdu-callout-title">Automatic Delivery Receipt (DLR) Detected</span>
+            <span class="noc-pill ${pdu.dlr.is_terminal ? 'noc-pill-emerald' : 'noc-pill-amber'}">${escapeHtml(pdu.dlr.stat)} · ${pdu.dlr.is_terminal ? 'Terminal State' : 'Intermediate'}</span>
+          </div>
+          ${renderDlrFieldsHtml(pdu.dlr)}
+        </div>`
+      : '';
+
+    const errSection = pdu.parse_error
+      ? `<div class="pdu-parse-err noc-mono">
+          <strong>Partial Decode Warning:</strong> ${escapeHtml(pdu.parse_error)}
+        </div>`
+      : '';
+
+    return `<article class="pdu-card noc-card" id="pdu-frame-${pdu.pdu_index}" data-pdu-card="${pdu.pdu_index}">
+      <div class="pdu-head">
+        <div class="pdu-head-left">
+          <span class="pdu-idx noc-mono">PDU #${pdu.pdu_index + 1}</span>
+          <span class="pdu-cmd noc-mono">${escapeHtml(pdu.command_name)}</span>
+          ${pdu.command_id_hex ? `<span class="pdu-cmd-hex noc-mono">${escapeHtml(pdu.command_id_hex)}</span>` : ''}
+        </div>
+        <div class="pdu-head-right">
+          <span class="noc-pill ${statusPillClass}" title="${escapeHtml(pdu.status_description)}">
+            ${escapeHtml(pdu.status_name)}${pdu.command_status_hex ? ` (${escapeHtml(pdu.command_status_hex)})` : ''}
+          </span>
+          ${pdu.sequence_number !== null ? `<span class="noc-pill">seq=${pdu.sequence_number}</span>` : ''}
+          <span class="pdu-meta noc-mono">${pdu.byte_length} B @ +${pdu.byte_offset}</span>
+        </div>
+      </div>
+
+      <div class="pdu-body">
+        ${errSection}
+        ${dlrSection}
+        ${smSection}
+
+        <div class="pdu-split">
+          <div class="pdu-pane">
+            <div class="pdu-pane-head">
+              <span class="pdu-pane-title">Interactive Hex Dump</span>
+              <span class="hex-legend noc-mono">
+                <span><i class="hex-dot hd-header"></i>Header</span>
+                <span><i class="hex-dot hd-body"></i>Body</span>
+                <span><i class="hex-dot hd-tlv"></i>TLV</span>
+              </span>
+            </div>
+            <div class="hex-hover-bar noc-mono" data-hover-bar>
+              Hover or click any byte or field row to inspect exact byte offsets.
+            </div>
+            <div class="hex-grid-wrap noc-mono" data-hex-grid>
+              ${hexRows.join('')}
+            </div>
+          </div>
+
+          <div class="pdu-pane">
+            <div class="pdu-pane-head">
+              <span class="pdu-pane-title">Decoded Fields (${pdu.fields.length})</span>
+              <span class="noc-mono" style="font-size:0.72rem;color:var(--noc-text-dim)">${escapeHtml(pdu.status_description)}</span>
+            </div>
+            <div class="field-table-wrap">
+              <table class="dec-table">
+                <thead>
+                  <tr>
+                    <th>Bytes</th>
+                    <th>Part</th>
+                    <th>Field</th>
+                    <th>Decoded Value</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${fieldRows}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        ${tlvSection}
+      </div>
+    </article>`;
+  }
+
+  function attachPduHoverLinking(card: HTMLElement, pdu: DecodedPduJson) {
+    const hoverBar = card.querySelector<HTMLElement>('[data-hover-bar]');
+    const byteEls = Array.from(card.querySelectorAll<HTMLElement>('[data-byte-idx]'));
+    const fieldRows = Array.from(card.querySelectorAll<HTMLTableRowElement>('tr[data-offset-start]'));
+
+    let pinnedRange: { start: number; end: number; label: string } | null = null;
+
+    const applyHighlight = (start: number | null, end: number | null, label: string | null) => {
+      for (const el of byteEls) {
+        const idx = Number(el.dataset.byteIdx);
+        const on = start !== null && end !== null && idx >= start && idx < end;
+        el.classList.toggle('is-hl', on);
+      }
+      for (const row of fieldRows) {
+        const rs = Number(row.dataset.offsetStart);
+        const re = Number(row.dataset.offsetEnd);
+        const on = start !== null && end !== null && rs === start && re === end;
+        row.classList.toggle('is-hl', on);
+      }
+      if (hoverBar) {
+        hoverBar.innerHTML =
+          label ?? 'Hover or click any byte or field row to inspect exact byte offsets.';
+      }
+    };
+
+    const describeField = (fIdx: number) => {
+      const f = pdu.fields[fIdx];
+      if (!f) return null;
+      return {
+        start: f.offset_start,
+        end: f.offset_end,
+        label: `<strong>${escapeHtml(f.name)}</strong> <span>[${f.offset_start}..${f.offset_end})</span> · <span>${escapeHtml(f.display)}</span>`,
+      };
+    };
+
+    card.addEventListener('mouseover', (e) => {
+      const target = e.target as HTMLElement | null;
+      const byteEl = target?.closest<HTMLElement>('[data-byte-idx]');
+      if (byteEl && byteEl.dataset.fieldIdx !== undefined) {
+        const info = describeField(Number(byteEl.dataset.fieldIdx));
+        if (info) {
+          applyHighlight(info.start, info.end, info.label);
+          return;
+        }
+      }
+      const row = target?.closest<HTMLTableRowElement>('tr[data-offset-start]');
+      if (row) {
+        const start = Number(row.dataset.offsetStart);
+        const end = Number(row.dataset.offsetEnd);
+        if (row.dataset.fieldIdx !== undefined) {
+          const info = describeField(Number(row.dataset.fieldIdx));
+          if (info) {
+            applyHighlight(info.start, info.end, info.label);
+            return;
+          }
+        }
+        const tlvName = row.dataset.tlvName ?? 'tlv';
+        const tlvVal = row.dataset.tlvVal ?? '';
+        applyHighlight(
+          start,
+          end,
+          `<strong>tlv:${escapeHtml(tlvName)}</strong> <span>[${start}..${end})</span> · <span>${escapeHtml(tlvVal)}</span>`,
+        );
+      }
+    });
+
+    card.addEventListener('mouseleave', () => {
+      if (pinnedRange) {
+        applyHighlight(pinnedRange.start, pinnedRange.end, `${pinnedRange.label} <em>(pinned)</em>`);
+      } else {
+        applyHighlight(null, null, null);
+      }
+    });
+
+    card.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      const byteEl = target?.closest<HTMLElement>('[data-byte-idx]');
+      const row = target?.closest<HTMLTableRowElement>('tr[data-offset-start]');
+
+      let next: { start: number; end: number; label: string } | null = null;
+      if (byteEl && byteEl.dataset.fieldIdx !== undefined) {
+        next = describeField(Number(byteEl.dataset.fieldIdx));
+      } else if (row) {
+        const start = Number(row.dataset.offsetStart);
+        const end = Number(row.dataset.offsetEnd);
+        if (row.dataset.fieldIdx !== undefined) {
+          next = describeField(Number(row.dataset.fieldIdx));
+        } else {
+          next = {
+            start,
+            end,
+            label: `<strong>tlv:${escapeHtml(row.dataset.tlvName ?? 'tlv')}</strong> <span>[${start}..${end})</span>`,
+          };
+        }
+      }
+
+      if (!next) return;
+      if (pinnedRange && pinnedRange.start === next.start && pinnedRange.end === next.end) {
+        pinnedRange = null;
+        applyHighlight(null, null, null);
+      } else {
+        pinnedRange = next;
+        applyHighlight(next.start, next.end, `${next.label} <em>(pinned — click again to clear)</em>`);
+      }
+    });
+  }
+
+  // DOM Elements
+  const wasmPill = document.getElementById('dec-wasm-pill');
+  const wasmText = document.getElementById('dec-wasm-text');
+
+  const modeTabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-mode-tab]'));
+  const modePanels = Array.from(document.querySelectorAll<HTMLElement>('[data-mode-panel]'));
+
+  const pduInput = document.getElementById('pdu-hex-input') as HTMLTextAreaElement | null;
+  const pduPresetBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-pdu-preset]'));
+  const btnCopyHex = document.getElementById('btn-copy-hex');
+  const btnClearHex = document.getElementById('btn-clear-hex');
+  const summaryBytes = document.getElementById('pdu-summary-bytes');
+  const summaryCount = document.getElementById('pdu-summary-count');
+  const pduErrorBox = document.getElementById('pdu-input-error');
+  const pduJumpBar = document.getElementById('pdu-jump-bar');
+  const pduResults = document.getElementById('pdu-results');
+
+  const dlrInput = document.getElementById('dlr-text-input') as HTMLTextAreaElement | null;
+  const dlrPresetBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-dlr-preset]'));
+  const btnClearDlr = document.getElementById('btn-clear-dlr');
+  const dlrOutput = document.getElementById('dlr-standalone-output');
+
+  function renderPduResults(res: DecodeSmppHexResult) {
+    if (summaryBytes) summaryBytes.textContent = `${res.total_bytes} bytes`;
+    if (summaryCount) summaryCount.textContent = `${res.pdu_count} ${res.pdu_count === 1 ? 'PDU' : 'PDUs'}`;
+
+    if (pduErrorBox) {
+      if (res.input_error) {
+        pduErrorBox.hidden = false;
+        pduErrorBox.innerHTML = `<strong>Hex Parse Error:</strong> ${escapeHtml(res.input_error)}`;
+      } else {
+        pduErrorBox.hidden = true;
+        pduErrorBox.innerHTML = '';
+      }
+    }
+
+    if (pduJumpBar) {
+      if (res.pdus.length > 1) {
+        pduJumpBar.hidden = false;
+        pduJumpBar.innerHTML =
+          `<span style="color:var(--noc-text-dim)">Frames in stream:</span>` +
+          res.pdus
+            .map(
+              (p) =>
+                `<a href="#pdu-frame-${p.pdu_index}" class="pdu-jump-link">#${p.pdu_index + 1} ${escapeHtml(p.command_name)} (${p.byte_length} B)</a>`,
+            )
+            .join('');
+      } else {
+        pduJumpBar.hidden = true;
+        pduJumpBar.innerHTML = '';
+      }
+    }
+
+    if (pduResults) {
+      if (res.pdus.length === 0) {
+        pduResults.innerHTML = res.input_error
+          ? ''
+          : '<div class="dec-panel noc-card" style="color:var(--noc-text-dim);font-size:0.88rem">Paste SMPP hex bytes or pick one of the 7 verified sample PDUs above to decode.</div>';
+        return;
+      }
+
+      pduResults.innerHTML = res.pdus.map((p) => renderPduCard(p)).join('');
+      res.pdus.forEach((p) => {
+        const card = pduResults.querySelector<HTMLElement>(`[data-pdu-card="${p.pdu_index}"]`);
+        if (card) attachPduHoverLinking(card, p);
+      });
+    }
+  }
+
+  function renderStandaloneDlr(res: StandaloneDlrResult) {
+    if (!dlrOutput) return;
+    const blocks: string[] = [];
+
+    if (res.id_conversion) {
+      const conv = res.id_conversion;
+      blocks.push(`
+        <div class="dlr-card noc-card">
+          <div class="dlr-card-head">
+            <span class="dlr-card-title">SMSC Message ID Hex ↔ Decimal Converter</span>
+            <span class="noc-pill noc-pill-amber">smsg-sms::normalize_smsc_id</span>
+          </div>
+          <div class="dlr-grid">
+            <div class="dlr-cell">
+              <span class="dlr-k">Input ID</span>
+              <span class="dlr-v noc-mono">${escapeHtml(conv.input)}</span>
+            </div>
+            <div class="dlr-cell">
+              <span class="dlr-k">As Decimal (Base 10)</span>
+              <span class="dlr-v noc-mono">${escapeHtml(conv.as_decimal ?? 'N/A (not valid hex)')}</span>
+            </div>
+            <div class="dlr-cell">
+              <span class="dlr-k">As Hexadecimal (Base 16)</span>
+              <span class="dlr-v noc-mono">${conv.as_hex ? `0x${escapeHtml(conv.as_hex)} (${escapeHtml(conv.as_hex)})` : 'N/A (not decimal)'}</span>
+            </div>
+          </div>
+        </div>
+      `);
+    }
+
+    if (res.valid && res.dlr) {
+      blocks.push(`
+        <div class="dlr-card noc-card">
+          <div class="dlr-card-head">
+            <span class="dlr-card-title">Parsed SMPP Delivery Receipt</span>
+            <span class="noc-pill ${res.dlr.is_terminal ? 'noc-pill-emerald' : 'noc-pill-amber'}">${escapeHtml(res.dlr.stat)} · state=${res.dlr.message_state}</span>
+          </div>
+          ${renderDlrFieldsHtml(res.dlr)}
+        </div>
+      `);
+    } else if (res.error) {
+      blocks.push(`
+        <div class="dlr-card noc-card" style="border-color:var(--noc-amber-border)">
+          <div class="dlr-card-head">
+            <span class="dlr-card-title">${res.id_conversion ? 'Bare Message ID Detected' : 'Not a Full DLR Receipt'}</span>
+            <span class="noc-pill noc-pill-amber">Parser Notice</span>
+          </div>
+          <p class="dlr-note">${escapeHtml(res.error)}</p>
+        </div>
+      `);
+    }
+
+    dlrOutput.innerHTML = blocks.join('');
+  }
+
+  async function runPduDecode() {
+    if (!pduInput) return;
+    try {
+      const res = await decodeSmppHex(pduInput.value);
+      renderPduResults(res);
+    } catch (err) {
+      console.error('smsg-wasm decodeSmppHex error:', err);
+    }
+  }
+
+  async function runDlrParse() {
+    if (!dlrInput) return;
+    try {
+      const res = await parseDlrText(dlrInput.value);
+      renderStandaloneDlr(res);
+    } catch (err) {
+      console.error('smsg-wasm parseDlrText error:', err);
+    }
+  }
+
+  // Tab switching
+  modeTabs.forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const target = tab.dataset.modeTab;
+      modeTabs.forEach((t) => {
+        const active = t.dataset.modeTab === target;
+        t.classList.toggle('is-active', active);
+        t.setAttribute('aria-selected', String(active));
+      });
+      modePanels.forEach((p) => {
+        p.hidden = p.dataset.modePanel !== target;
+      });
+      if (target === 'dlr') {
+        void runDlrParse();
+      }
+    });
+  });
+
+  // PDU input events
+  pduInput?.addEventListener('input', () => {
+    pduPresetBtns.forEach((b) => b.classList.remove('is-active'));
+    void runPduDecode();
+  });
+
+  pduPresetBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!pduInput) return;
+      const key = btn.dataset.pduPreset;
+      if (!key || !(key in PDU_PRESETS)) return;
+      pduInput.value = PDU_PRESETS[key];
+      pduPresetBtns.forEach((b) => b.classList.toggle('is-active', b === btn));
+      void runPduDecode();
+    });
+  });
+
+  btnCopyHex?.addEventListener('click', async () => {
+    if (!pduInput || !btnCopyHex) return;
+    try {
+      await navigator.clipboard.writeText(pduInput.value);
+      btnCopyHex.textContent = 'Copied!';
+      setTimeout(() => {
+        btnCopyHex.textContent = 'Copy Hex';
+      }, 1200);
+    } catch {
+      btnCopyHex.textContent = 'Failed';
+    }
+  });
+
+  btnClearHex?.addEventListener('click', () => {
+    if (!pduInput) return;
+    pduInput.value = '';
+    pduPresetBtns.forEach((b) => b.classList.remove('is-active'));
+    void runPduDecode();
+  });
+
+  // DLR input events
+  dlrInput?.addEventListener('input', () => {
+    dlrPresetBtns.forEach((b) => b.classList.remove('is-active'));
+    void runDlrParse();
+  });
+
+  dlrPresetBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!dlrInput) return;
+      const key = btn.dataset.dlrPreset;
+      if (!key || !(key in DLR_PRESETS)) return;
+      dlrInput.value = DLR_PRESETS[key];
+      dlrPresetBtns.forEach((b) => b.classList.toggle('is-active', b === btn));
+      void runDlrParse();
+    });
+  });
+
+  btnClearDlr?.addEventListener('click', () => {
+    if (!dlrInput) return;
+    dlrInput.value = '';
+    dlrPresetBtns.forEach((b) => b.classList.remove('is-active'));
+    void runDlrParse();
+  });
+
+  // Boot WASM
+  loadSmsgWasm()
+    .then(() => {
+      if (wasmPill) wasmPill.dataset.state = 'ready';
+      if (wasmText) wasmText.textContent = 'Rust/WASM Ready · 0 bytes uploaded';
+      return Promise.all([runPduDecode(), runDlrParse()]);
+    })
+    .catch((err) => {
+      console.error('Failed to load smsg-wasm:', err);
+      if (wasmPill) wasmPill.dataset.state = 'error';
+      if (wasmText) wasmText.textContent = 'WASM load error';
+    });
+</script>
