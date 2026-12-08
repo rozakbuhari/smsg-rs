@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec > >(tee /var/log/smsg-cloud-init.log | logger -t smsg-cloud-init) 2>&1
+
+export DEBIAN_FRONTEND=noninteractive
+
+echo "[1/7] Applying kernel tuning..."
+cat >/etc/sysctl.d/99-smsg.conf <<'EOF'
+fs.file-max = 2097152
+net.core.somaxconn = 65535
+net.core.netdev_max_backlog = 65535
+net.ipv4.tcp_max_syn_backlog = 65535
+net.ipv4.ip_local_port_range = 10240 65535
+net.ipv4.tcp_tw_reuse = 1
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+EOF
+sysctl --system
+
+echo "[2/7] Installing base packages and Caddy..."
+apt-get update -y
+apt-get install -y --no-install-recommends \
+  ca-certificates curl gnupg openssl debian-keyring debian-archive-keyring apt-transport-https
+
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
+  | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
+  > /etc/apt/sources.list.d/caddy-stable.list
+apt-get update -y
+apt-get install -y --no-install-recommends caddy
+
+echo "[3/7] Installing smsg and smsgctl (${smsg_version})..."
+VERSION="${smsg_version}"
+ARCH="$(uname -m)"
+case "$ARCH" in
+  aarch64) ASSET="linux-arm64-static" ;;
+  x86_64)  ASSET="linux-amd64-static" ;;
+  *) echo "Unsupported arch: $ARCH" >&2; exit 1 ;;
+esac
+
+TMPDIR="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR"' EXIT
+BASE_URL="https://github.com/rozakbuhari/smsg-rs/releases/download/$VERSION"
+TARBALL="smsg-$VERSION-$ASSET.tar.gz"
+
+curl -fsSL "$BASE_URL/$TARBALL" -o "$TMPDIR/$TARBALL"
+curl -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$TMPDIR/SHA256SUMS.txt"
+(cd "$TMPDIR" && sha256sum -c SHA256SUMS.txt --ignore-missing)
+tar -xzf "$TMPDIR/$TARBALL" -C "$TMPDIR"
+install -m 0755 "$TMPDIR/smsg-$VERSION-$ASSET/smsg" /usr/local/bin/smsg
+install -m 0755 "$TMPDIR/smsg-$VERSION-$ASSET/smsgctl" /usr/local/bin/smsgctl
+
+echo "[4/7] Creating smsg user, directories, and secrets..."
+mkdir -p /var/lib/smsg /var/log/smsg /etc/smsg /etc/smsg/tls
+id -u smsg >/dev/null 2>&1 || useradd --system --home-dir /var/lib/smsg --shell /usr/sbin/nologin smsg
+chown -R smsg:smsg /var/lib/smsg /var/log/smsg /etc/smsg/tls
+
+cat >/etc/smsg/smsg.env <<'EOF'
+SMSG_ADMIN_TOKEN=${admin_token}
+SMSG_WEBHOOK_SIGNING_SECRET=${webhook_secret}
+SMSG_AUDIT_LOG_PATH=/var/log/smsg/audit.jsonl
+RUST_LOG=info
+EOF
+chown root:smsg /etc/smsg/smsg.env
+chmod 0640 /etc/smsg/smsg.env
+
+DEMO_HASH="$(printf '%s' '${demo_password_b64}' | base64 -d | /usr/local/bin/smsg user hash-password --stdin)"
+
+%{ if enable_smpp_tls }
+echo "[4b/7] Seeding initial SMPP TLS cert (replaced automatically once Caddy ACME cert is ready)..."
+openssl req -x509 -newkey rsa:2048 -nodes -days 7 \
+  -subj "/CN=${gw_fqdn}" \
+  -keyout /etc/smsg/tls/privkey.pem \
+  -out /etc/smsg/tls/fullchain.pem
+chown root:smsg /etc/smsg/tls/fullchain.pem /etc/smsg/tls/privkey.pem
+chmod 0640 /etc/smsg/tls/fullchain.pem /etc/smsg/tls/privkey.pem
+%{ endif }
+
+echo "[5/7] Writing /etc/smsg/smsg.toml and validating config..."
+cat >/etc/smsg/smsg.toml <<EOF
+mode = "standalone"
+data_dir = "/var/lib/smsg"
+
+[http]
+legacy_bind = "127.0.0.1:1401"
+rest_bind = "127.0.0.1:1402"
+expose_metrics = false
+metrics_bind = "127.0.0.1:9100"
+
+[smpp_server]
+bind = "0.0.0.0:2775"
+%{ if enable_smpp_tls ~}
+tls_bind = "0.0.0.0:2776"
+cert_path = "/etc/smsg/tls/fullchain.pem"
+key_path = "/etc/smsg/tls/privkey.pem"
+%{ endif ~}
+system_id = "smsg-demo"
+bind_timeout_secs = 30
+enquire_link_interval_secs = 30
+inactivity_timeout_secs = 300
+response_timeout_secs = 60
+pdu_read_timeout_secs = 10
+max_unauthenticated_conns = 256
+
+[grpc]
+bind = "${gw_private_ip}:50051"
+
+[admin]
+bind = "127.0.0.1:8991"
+insecure_dev_admin = false
+cors_allowed_origins = []
+
+[security]
+allow_private_webhooks = false
+allowed_webhook_cidrs = ["${sim_private_ip}/32"]
+trusted_proxies = ["127.0.0.1/32"]
+
+[compat]
+jasmin_rest_quirks = true
+long_content_max_parts = 5
+long_content_split = "sar"
+dlr_pdu_mode = "deliver_sm"
+billing_http = true
+billing_smpps = true
+refund_on_permanent_failure = true
+
+[logging]
+level = "info"
+json = true
+log_privacy = true
+
+[cdr]
+enabled = true
+store_enabled = true
+retention_days = 7
+log_body = false
+
+[[bootstrap.groups]]
+gid = "demo"
+enabled = true
+
+[[bootstrap.users]]
+uid = "demo-user"
+gid = "demo"
+username = "${demo_username}"
+password = "$DEMO_HASH"
+enabled = true
+balance = ${gw_demo_balance}
+http_throughput = ${gw_demo_http_tps}
+smpps_throughput = ${gw_demo_smpp_tps}
+max_bindings = 32
+
+[[bootstrap.smpp_connectors]]
+cid = "sim_smsc"
+host = "${sim_private_ip}"
+port = 2776
+binds = ${gw_upstream_binds}
+max_window = 512
+username = "smsg-gw"
+password = "${smsc_connector_password}"
+submit_throughput = 0.0
+enabled = true
+
+[[bootstrap.mt_routes]]
+order = 0
+kind = "default"
+cid = "sim_smsc"
+rate = 0.01
+EOF
+chown root:smsg /etc/smsg/smsg.toml
+chmod 0640 /etc/smsg/smsg.toml
+
+su -s /bin/bash smsg -c 'set -a; . /etc/smsg/smsg.env; set +a; /usr/local/bin/smsg config check -c /etc/smsg/smsg.toml'
+
+echo "[6/7] Installing smsg systemd service..."
+cat >/etc/systemd/system/smsg.service <<'EOF'
+[Unit]
+Description=smsg-rs High-Performance SMS Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=smsg
+Group=smsg
+EnvironmentFile=/etc/smsg/smsg.env
+ExecStart=/usr/local/bin/smsg run --config /etc/smsg/smsg.toml
+Restart=on-failure
+RestartSec=3s
+KillSignal=SIGTERM
+TimeoutStopSec=45s
+LimitNOFILE=1048576
+LimitNPROC=65536
+TasksMax=infinity
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+UMask=0077
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/smsg /var/log/smsg
+ReadOnlyPaths=/etc/smsg
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+%{ if enable_smpp_tls }
+cat >/usr/local/bin/sync-smsg-tls.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+SRC="/var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/${gw_fqdn}"
+if [ -f "$SRC/${gw_fqdn}.crt" ] && [ -f "$SRC/${gw_fqdn}.key" ]; then
+  install -o root -g smsg -m 0640 "$SRC/${gw_fqdn}.crt" /etc/smsg/tls/fullchain.pem
+  install -o root -g smsg -m 0640 "$SRC/${gw_fqdn}.key" /etc/smsg/tls/privkey.pem
+fi
+EOF
+chmod 0755 /usr/local/bin/sync-smsg-tls.sh
+
+cat >/etc/systemd/system/smsg-tls-sync.service <<'EOF'
+[Unit]
+Description=Sync Caddy Let's Encrypt certificate to smsg SMPP TLS directory
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sync-smsg-tls.sh
+EOF
+
+cat >/etc/systemd/system/smsg-tls-sync.timer <<'EOF'
+[Unit]
+Description=Periodically sync Caddy Let's Encrypt certificate for smsg SMPP TLS
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+%{ endif }
+
+echo "[7/7] Configuring Caddy and starting services..."
+cat >/etc/caddy/Caddyfile <<'EOF'
+${admin_fqdn} {
+    reverse_proxy 127.0.0.1:8991
+}
+
+${gw_fqdn} {
+    @rest path /secure/* /v2/*
+    handle @rest {
+        reverse_proxy 127.0.0.1:1402
+    }
+
+    @legacy path /send /rate /balance /ping
+    handle @legacy {
+        reverse_proxy 127.0.0.1:1401
+    }
+
+    handle {
+        respond "smsg-rs demo gateway - see https://${domain}" 200
+    }
+}
+EOF
+
+systemctl daemon-reload
+systemctl enable --now smsg
+%{ if enable_smpp_tls ~}
+systemctl enable --now smsg-tls-sync.timer
+%{ endif ~}
+systemctl enable --now caddy
+systemctl reload caddy || systemctl restart caddy
+
+echo "vm-smsg-gw cloud-init complete."

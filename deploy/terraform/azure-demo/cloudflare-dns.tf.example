@@ -1,0 +1,45 @@
+# Optional: Automatic Cloudflare DNS management for gw/admin/sim.<domain>.
+#
+# To enable automatic A-record creation on `terraform apply` and cleanup on `terraform destroy`:
+#   1. Copy this file to `cloudflare-dns.tf` (gitignored).
+#   2. Export your Cloudflare API token (Zone:DNS:Edit permission on smsg-rs.dev):
+#        export CLOUDFLARE_API_TOKEN="your-cloudflare-api-token"
+#   3. Add `cloudflare_zone_id = "<your-zone-id>"` to `terraform.tfvars`.
+#   4. Run `terraform init -upgrade && terraform apply`.
+
+provider "cloudflare" {}
+
+variable "cloudflare_zone_id" {
+  description = "Cloudflare Zone ID for var.domain (found on the Cloudflare dashboard Overview tab)."
+  type        = string
+}
+
+resource "cloudflare_dns_record" "gw" {
+  zone_id = var.cloudflare_zone_id
+  name    = var.gw_subdomain
+  type    = "A"
+  content = azurerm_public_ip.gw.ip_address
+  ttl     = 60
+  proxied = false
+  comment = "smsg-rs Azure demo gateway (managed by Terraform)"
+}
+
+resource "cloudflare_dns_record" "admin" {
+  zone_id = var.cloudflare_zone_id
+  name    = var.admin_subdomain
+  type    = "A"
+  content = azurerm_public_ip.gw.ip_address
+  ttl     = 60
+  proxied = false
+  comment = "smsg-rs Azure demo Admin UI (managed by Terraform)"
+}
+
+resource "cloudflare_dns_record" "sim" {
+  zone_id = var.cloudflare_zone_id
+  name    = var.sim_subdomain
+  type    = "A"
+  content = azurerm_public_ip.sim.ip_address
+  ttl     = 60
+  proxied = false
+  comment = "smsg-rs Azure demo SMPP Load Test UI (managed by Terraform)"
+}
