@@ -236,7 +236,7 @@ async fn sendbatch_and_v2_batch_enforce_http_bulk_independent_of_http_balance() 
         )
         .await
         .unwrap();
-    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
     let txt = body_str(r).await;
     assert!(
         txt.to_ascii_lowercase().contains("http_bulk")

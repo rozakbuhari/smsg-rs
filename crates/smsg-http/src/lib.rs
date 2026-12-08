@@ -4,12 +4,14 @@
 //!   `/balance`, `/rate`, `/send`.
 //! - [`rest_router`]: Jasmin REST API + modern v2 JSON API (`:1402`) — `/ping`,
 //!   `/secure/balance`, `/secure/rate`, `/secure/send`, `/secure/sendbatch`,
-//!   `/v2/messages`, `/v2/messages:batch`.
+//!   `/v2/messages`, `/v2/messages:batch`, `/v2/messages/{id}`, `/v2/balance`,
+//!   `/v2/rate`, `/openapi.json`, `/v2/openapi.json`.
 //! - [`admin_router`]: Admin REST API (`127.0.0.1:8991`) — constant-time Bearer auth +
-//!   full CRUD for groups, users, quotas, connectors, filters, routes, interceptors, stats.
+//!   full CRUD for groups, users, API keys, quotas, connectors, filters, routes, interceptors, stats.
 
 pub mod admin;
 pub mod legacy;
+pub mod openapi;
 pub mod proxy;
 pub mod rest;
 pub mod tls;
@@ -580,7 +582,7 @@ mod tests {
                     lineno + 1
                 );
                 assert!(
-                    matches!(kind, "counter" | "gauge"),
+                    matches!(kind, "counter" | "gauge" | "histogram"),
                     "line {}: unexpected TYPE kind '{kind}' for {name}",
                     lineno + 1
                 );
@@ -606,22 +608,43 @@ mod tests {
                 let metric_key = parts.next().expect("sample key");
                 let val_str = parts.next().expect("sample value");
                 assert!(parts.next().is_none(), "unexpected extra token on '{line}'");
-                let val: u64 = val_str.parse().unwrap_or_else(|e| {
-                    panic!("invalid numeric value '{val_str}' on '{line}': {e}")
-                });
                 let base_name = metric_key.split('{').next().unwrap();
+                let family_name = if seen_type.contains_key(base_name) {
+                    base_name
+                } else if let Some(parent) = base_name
+                    .strip_suffix("_bucket")
+                    .or_else(|| base_name.strip_suffix("_sum"))
+                    .or_else(|| base_name.strip_suffix("_count"))
+                    && seen_type.get(parent).map(String::as_str) == Some("histogram")
+                {
+                    parent
+                } else {
+                    panic!("sample '{metric_key}' emitted without prior # HELP and # TYPE");
+                };
                 assert!(
-                    seen_help.contains(base_name) && seen_type.contains_key(base_name),
+                    seen_help.contains(family_name) && seen_type.contains_key(family_name),
                     "sample '{metric_key}' emitted without prior # HELP and # TYPE"
                 );
-                samples.insert(metric_key.to_string(), val);
+                if base_name.ends_with("_sum")
+                    && seen_type.get(family_name).map(String::as_str) == Some("histogram")
+                {
+                    let val: f64 = val_str.parse().unwrap_or_else(|e| {
+                        panic!("invalid float histogram _sum '{val_str}' on '{line}': {e}")
+                    });
+                    assert!(val.is_finite() && val >= 0.0);
+                } else {
+                    let val: u64 = val_str.parse().unwrap_or_else(|e| {
+                        panic!("invalid numeric value '{val_str}' on '{line}': {e}")
+                    });
+                    samples.insert(metric_key.to_string(), val);
+                }
             }
         }
 
         assert!(pending_help_for.is_none(), "dangling # HELP at EOF");
-        // 10 httpapi_* + 14 smppsapi_* + 16 smppc_* + 9 smsg_* = 49 metric families.
-        assert_eq!(seen_help.len(), 49);
-        assert_eq!(seen_type.len(), 49);
+        // 10 httpapi_* + 14 smppsapi_* + 16 smppc_* + 9 smsg_* + 6 histograms + 23 telemetry = 78 metric families.
+        assert_eq!(seen_help.len(), 78);
+        assert_eq!(seen_type.len(), 78);
 
         // Timestamps and current gauges are typed as gauge (not counter).
         assert_eq!(
@@ -937,7 +960,7 @@ mod tests {
         assert!(v["id"].as_str().is_some());
         assert_eq!(v["parts"], 1);
 
-        // POST /v2/messages:batch -> 400 when http_bulk is false (default)
+        // POST /v2/messages:batch -> 403 Forbidden (RFC 9457) when http_bulk is false (default)
         let r = app
             .clone()
             .oneshot(
@@ -955,7 +978,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
 
         // Enable http_bulk for alice -> POST /v2/messages:batch -> 202 Accepted
         let uid = Uid::new("u1").unwrap();
