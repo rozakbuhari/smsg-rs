@@ -11,6 +11,7 @@ members = [
     "crates/smsg-grpc",
     "crates/smsg-sim",
     "crates/smsg",
+    "crates/smsg-wasm",
 ]
 
 [workspace.package]
@@ -96,6 +97,7 @@ clap = { version = "4.5", features = ["derive"] }
 url = "2"
 base64 = "0.22"
 tempfile = "3"
+wasm-bindgen = "0.2"
 # dev-dependencies
 proptest = "1"
 criterion = { version = "0.5", features = ["async_tokio"] }

@@ -1,14 +1,20 @@
 use crate::ids::{Gid, Uid};
 use crate::money::Money;
+#[cfg(feature = "runtime")]
 use argon2::password_hash::SaltString;
+#[cfg(feature = "runtime")]
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use compact_str::CompactString;
 use ipnet::IpNet;
+#[cfg(feature = "runtime")]
 use md5::{Digest, Md5};
+#[cfg(feature = "runtime")]
 use rand::RngCore;
+#[cfg(feature = "runtime")]
 use regex::bytes::Regex as BytesRegex;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
+#[cfg(feature = "runtime")]
 use subtle::ConstantTimeEq;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +24,7 @@ pub enum PasswordHash {
 }
 
 impl PasswordHash {
+    #[cfg(feature = "runtime")]
     pub fn hash_argon2(plain: &str) -> Result<Self, argon2::password_hash::Error> {
         let mut raw_salt = [0u8; 16];
         rand::rng().fill_bytes(&mut raw_salt);
@@ -28,6 +35,7 @@ impl PasswordHash {
         Ok(Self::Argon2id(hash))
     }
 
+    #[cfg(feature = "runtime")]
     pub fn from_legacy_md5_plain(plain: &str) -> Self {
         let digest: [u8; 16] = Md5::digest(plain.as_bytes()).into();
         Self::LegacyMd5(digest)
@@ -43,6 +51,7 @@ impl PasswordHash {
         matches!(self, Self::LegacyMd5(_))
     }
 
+    #[cfg(feature = "runtime")]
     pub fn verify(&self, plain: &str) -> bool {
         match self {
             Self::Argon2id(phc) => {
@@ -119,6 +128,7 @@ impl Default for MtValueFilters {
     }
 }
 
+#[cfg(feature = "runtime")]
 #[derive(Debug, Clone)]
 pub struct CompiledValueFilters {
     pub destination_address: Option<BytesRegex>,
@@ -128,6 +138,7 @@ pub struct CompiledValueFilters {
     pub content: Option<BytesRegex>,
 }
 
+#[cfg(feature = "runtime")]
 fn compile_prefix_anchored(
     pattern: &str,
     default_pattern: &str,
@@ -140,6 +151,7 @@ fn compile_prefix_anchored(
     Ok(Some(BytesRegex::new(&anchored)?))
 }
 
+#[cfg(feature = "runtime")]
 impl MtValueFilters {
     pub fn compile(&self) -> Result<CompiledValueFilters, regex::Error> {
         Ok(CompiledValueFilters {

@@ -9,6 +9,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use compact_str::CompactString;
 use std::io;
 use thiserror::Error;
+#[cfg(feature = "session")]
 use tokio_util::codec::{Decoder, Encoder};
 
 pub const DEFAULT_MAX_FRAME: usize = 65_536;
@@ -78,89 +79,118 @@ impl SmppCodec {
 
     pub fn encode_to_bytes(&mut self, pdu: &Pdu) -> Result<Bytes, CodecError> {
         let mut buf = BytesMut::with_capacity(64);
-        self.encode(pdu, &mut buf)?;
+        encode_frame_with_max(pdu, &mut buf, self.max_frame)?;
         Ok(buf.freeze())
     }
 
     pub fn decode_from_bytes(&mut self, data: &[u8]) -> Result<Option<Pdu>, CodecError> {
         let mut buf = BytesMut::from(data);
-        self.decode(&mut buf)
+        decode_frame_with_max(&mut buf, self.max_frame)
     }
 }
 
+/// Pure, runtime-free SMPP frame decoder using [`DEFAULT_MAX_FRAME`].
+pub fn decode_frame(src: &mut BytesMut) -> Result<Option<Pdu>, CodecError> {
+    decode_frame_with_max(src, DEFAULT_MAX_FRAME)
+}
+
+/// Pure, runtime-free SMPP frame decoder with an explicit maximum frame size.
+pub fn decode_frame_with_max(
+    src: &mut BytesMut,
+    max_frame: usize,
+) -> Result<Option<Pdu>, CodecError> {
+    if src.len() < 4 {
+        return Ok(None);
+    }
+
+    // Validate 4-byte command_length prefix BEFORE reserving/allocating anything.
+    let cmd_len = u32::from_be_bytes([src[0], src[1], src[2], src[3]]);
+    let cmd_len_usize = cmd_len as usize;
+    if cmd_len < PduHeader::LEN as u32 || cmd_len_usize > max_frame {
+        return Err(CodecError::InvalidCommandLength {
+            length: cmd_len,
+            max_frame,
+        });
+    }
+
+    if src.len() < cmd_len_usize {
+        src.reserve(cmd_len_usize - src.len());
+        return Ok(None);
+    }
+
+    // Zero-copy split of the exact frame.
+    let frame = src.split_to(cmd_len_usize).freeze();
+    decode_complete_frame(frame).map(Some)
+}
+
+/// Pure, runtime-free SMPP frame encoder using [`DEFAULT_MAX_FRAME`].
+pub fn encode_frame(pdu: &Pdu, dst: &mut BytesMut) -> Result<(), CodecError> {
+    encode_frame_with_max(pdu, dst, DEFAULT_MAX_FRAME)
+}
+
+/// Pure, runtime-free SMPP frame encoder with an explicit maximum frame size.
+pub fn encode_frame_with_max(
+    item: &Pdu,
+    dst: &mut BytesMut,
+    max_frame: usize,
+) -> Result<(), CodecError> {
+    let start = dst.len();
+    // Reserve 16-byte header; command_length will be patched at the end.
+    dst.put_u32(0);
+    dst.put_u32(item.header.command_id.as_u32());
+    dst.put_u32(item.header.command_status.as_u32());
+    dst.put_u32(item.header.sequence_number);
+
+    // Carrier leniency rule #2:
+    // Outbound bind_*_resp and submit_sm_resp with status != ESME_ROK write 16-byte header only.
+    let no_body_on_error = !item.header.command_status.is_ok()
+        && (item.header.command_id.is_bind_response()
+            || item.header.command_id == CommandId::SubmitSmResp);
+
+    if !no_body_on_error && let Err(err) = encode_body(item.header.command_id, &item.body, dst) {
+        dst.truncate(start);
+        return Err(err);
+    }
+
+    let total_len = dst.len() - start;
+    if total_len > max_frame {
+        dst.truncate(start);
+        return Err(CodecError::FrameTooLarge {
+            len: total_len,
+            max_frame,
+        });
+    }
+
+    let len_bytes = (total_len as u32).to_be_bytes();
+    dst[start..start + 4].copy_from_slice(&len_bytes);
+    Ok(())
+}
+
+#[cfg(feature = "session")]
 impl Decoder for SmppCodec {
     type Item = Pdu;
     type Error = CodecError;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if src.len() < 4 {
-            return Ok(None);
-        }
-
-        // Validate 4-byte command_length prefix BEFORE reserving/allocating anything.
-        let cmd_len = u32::from_be_bytes([src[0], src[1], src[2], src[3]]);
-        let cmd_len_usize = cmd_len as usize;
-        if cmd_len < PduHeader::LEN as u32 || cmd_len_usize > self.max_frame {
-            return Err(CodecError::InvalidCommandLength {
-                length: cmd_len,
-                max_frame: self.max_frame,
-            });
-        }
-
-        if src.len() < cmd_len_usize {
-            src.reserve(cmd_len_usize - src.len());
-            return Ok(None);
-        }
-
-        // Zero-copy split of the exact frame.
-        let frame = src.split_to(cmd_len_usize).freeze();
-        decode_frame(frame).map(Some)
+        decode_frame_with_max(src, self.max_frame)
     }
 }
 
+#[cfg(feature = "session")]
 impl Encoder<&Pdu> for SmppCodec {
     type Error = CodecError;
 
     fn encode(&mut self, item: &Pdu, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        let start = dst.len();
-        // Reserve 16-byte header; command_length will be patched at the end.
-        dst.put_u32(0);
-        dst.put_u32(item.header.command_id.as_u32());
-        dst.put_u32(item.header.command_status.as_u32());
-        dst.put_u32(item.header.sequence_number);
-
-        // Carrier leniency rule #2:
-        // Outbound bind_*_resp and submit_sm_resp with status != ESME_ROK write 16-byte header only.
-        let no_body_on_error = !item.header.command_status.is_ok()
-            && (item.header.command_id.is_bind_response()
-                || item.header.command_id == CommandId::SubmitSmResp);
-
-        if !no_body_on_error && let Err(err) = encode_body(item.header.command_id, &item.body, dst)
-        {
-            dst.truncate(start);
-            return Err(err);
-        }
-
-        let total_len = dst.len() - start;
-        if total_len > self.max_frame {
-            dst.truncate(start);
-            return Err(CodecError::FrameTooLarge {
-                len: total_len,
-                max_frame: self.max_frame,
-            });
-        }
-
-        let len_bytes = (total_len as u32).to_be_bytes();
-        dst[start..start + 4].copy_from_slice(&len_bytes);
-        Ok(())
+        encode_frame_with_max(item, dst, self.max_frame)
     }
 }
 
+#[cfg(feature = "session")]
 impl Encoder<Pdu> for SmppCodec {
     type Error = CodecError;
 
     fn encode(&mut self, item: Pdu, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        <Self as Encoder<&Pdu>>::encode(self, &item, dst)
+        encode_frame_with_max(&item, dst, self.max_frame)
     }
 }
 
@@ -301,7 +331,7 @@ impl SliceCursor {
     }
 }
 
-fn decode_frame(frame: Bytes) -> Result<Pdu, CodecError> {
+fn decode_complete_frame(frame: Bytes) -> Result<Pdu, CodecError> {
     let command_id =
         CommandId::from_u32(u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]));
     let command_status = CommandStatus::from_u32(u32::from_be_bytes([

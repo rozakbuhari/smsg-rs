@@ -3748,16 +3748,12 @@ name = "smsg-sms"
 version = "0.5.3"
 dependencies = [
  "bytes",
- "chrono",
  "compact_str",
  "criterion",
  "encoding_rs",
- "parking_lot",
  "proptest",
- "regex",
  "scc",
  "serde",
- "smallvec",
  "smsg-core",
  "thiserror",
 ]
@@ -3789,6 +3785,19 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "smsg-wasm"
+version = "0.5.3"
+dependencies = [
+ "bytes",
+ "serde",
+ "serde_json",
+ "smsg-core",
+ "smsg-smpp",
+ "smsg-sms",
+ "wasm-bindgen",
 ]
 
 [[package]]
