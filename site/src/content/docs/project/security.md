@@ -9,8 +9,8 @@ description: Supported versions, private vulnerability reporting guidelines, res
 
 | Version | Supported |
 |---|---|
-| `0.5.x` (latest: `v0.5.3`) | **Supported** |
-| `< 0.5.0` | **Unsupported** — please upgrade to the latest `0.5.x` release |
+| `0.6.x` (latest: `v0.6.0`) | **Supported** |
+| `< 0.6.0` | **Unsupported** — please upgrade to the latest `0.6.x` release |
 
 Once `v1.0.0` is released, supported LTS release lines will be tracked here.
 

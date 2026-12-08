@@ -37,7 +37,7 @@
 
     <rect x="234" y="10" width="444" height="36" rx="18" fill="#11161F" stroke="#2A3649" stroke-width="1.2"/>
     <circle cx="256" cy="28" r="5" fill="#10B981"/>
-    <text x="272" y="33" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="600">v0.5.3 · MIT / Apache-2.0 · Standalone or HA</text>
+    <text x="272" y="33" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="600">v0.6.0 · MIT / Apache-2.0 · Standalone or HA</text>
   </g>
 
   <!-- Main Headline -->

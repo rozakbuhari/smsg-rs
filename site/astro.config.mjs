@@ -87,6 +87,9 @@ export default defineConfig({
             '/benchmarks',
             '/benchmarks/',
             '/benchmarks/**',
+            '/tools',
+            '/tools/',
+            '/tools/**',
             '/reference/api-playground',
             '/reference/api-playground/',
           ],
@@ -109,6 +112,27 @@ export default defineConfig({
             { slug: 'guides/security-hardening' },
             { slug: 'guides/cluster-ha-runbook' },
             { slug: 'guides/deploy-aws-ec2' },
+          ],
+        },
+        {
+          label: 'Interactive Tools',
+          items: [
+            {
+              label: 'WASM Tools Hub',
+              link: '/tools/',
+            },
+            {
+              label: 'SMS Segment Calculator',
+              link: '/tools/sms-calculator/',
+            },
+            {
+              label: 'SMPP PDU Decoder',
+              link: '/tools/smpp-decoder/',
+            },
+            {
+              label: 'OpenAPI 3.1 Playground',
+              link: '/reference/api-playground/',
+            },
           ],
         },
         {

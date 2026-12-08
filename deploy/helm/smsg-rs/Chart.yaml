@@ -2,8 +2,8 @@ apiVersion: v2
 name: smsg-rs
 description: High-performance active-active Rust SMS Gateway (smsg-rs)
 type: application
-version: 0.5.3
-appVersion: "0.5.3"
+version: 0.6.0
+appVersion: "0.6.0"
 keywords:
   - sms
   - smpp

@@ -29,7 +29,7 @@ All notable changes to `smsg-rs` are documented here following [Keep a Changelog
 ### Changed
 
 - Removed unmaintained `bincode 1.3` (`RUSTSEC-2025-0141`) from the entire workspace and `deny.toml` ignore list.
-- Replaced legacy `/ping` banner `Jasmin/PONG` with `smsg-rs/PONG` across HTTP and gRPC endpoints.
+- Replaced the legacy Jasmin `/ping` banner with `smsg-rs/PONG` across HTTP and gRPC endpoints.
 - Strict `/v2/*` and gRPC Bearer authentication now requires revocable `smsg_live_...` API keys (use HTTP Basic auth for username/password).
 
 ---

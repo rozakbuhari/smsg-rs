@@ -1,9 +1,9 @@
 ---
 title: Deploying on AWS EC2
-description: Step-by-step production deployment guide for smsg-rs v0.5.3 on AWS EC2 in Standalone mode (single Graviton instance) and Multi-AZ Active-Active Cluster mode (NLB, 3-AZ NATS R3, RDS PostgreSQL 17).
+description: Step-by-step production deployment guide for smsg-rs v0.6.0 on AWS EC2 in Standalone mode (single Graviton instance) and Multi-AZ Active-Active Cluster mode (NLB, 3-AZ NATS R3, RDS PostgreSQL 17).
 ---
 
-This guide covers deploying **`smsg-rs` (`v0.5.3`)** on **AWS EC2** in two production topologies:
+This guide covers deploying **`smsg-rs` (`v0.6.0`)** on **AWS EC2** in two production topologies:
 
 1. **Standalone Mode** — Single static binary on one EC2 instance using local `fjall` WAL + SQLite (zero external databases or brokers; ~**120k msg/s** sustained 0-backlog parity and up to **254k msg/s** durable WAL ingest burst on 8 vCPUs).
 2. **Multi-AZ Active-Active Cluster** — Horizontally scalable cluster across 3 Availability Zones backed by **3-node NATS 2.11 JetStream R3** and **Amazon RDS PostgreSQL 17 Multi-AZ** behind an **AWS Network Load Balancer (NLB)**.
@@ -56,10 +56,10 @@ EOF
 sudo sysctl --system
 ```
 
-### 1.2 Install `smsg` & `smsgctl` (`v0.5.3`)
+### 1.2 Install `smsg` & `smsgctl` (`v0.6.0`)
 
 ```bash
-VERSION="v0.5.3"
+VERSION="v0.6.0"
 ARCH=$(uname -m)
 [ "$ARCH" = "aarch64" ] && ASSET="linux-arm64-static" || ASSET="linux-amd64-static"
 BASE_URL="https://github.com/rozakbuhari/smsg-rs/releases/download/${VERSION}"

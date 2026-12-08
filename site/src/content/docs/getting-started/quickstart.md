@@ -1,6 +1,6 @@
 ---
 title: 60-Second Standalone Quickstart
-description: Install smsg-rs v0.5.3 via static binary, Docker, or source, start a local mock carrier SMSC, send your first SMS across HTTP/REST/gRPC/SMPP, and explore the embedded Web Admin UI.
+description: Install smsg-rs v0.6.0 via static binary, Docker, or source, start a local mock carrier SMSC, send your first SMS across HTTP/REST/gRPC/SMPP, and explore the embedded Web Admin UI.
 ---
 
 `smsg-rs` runs out of the box in **Standalone Mode** with zero external dependencies—no RabbitMQ, Redis, PostgreSQL, or Python required. It embeds a rotating `fjall` WAL (`SyncData` fsync enabled) and SQLite WAL config/ledger store inside a single static binary.
@@ -14,7 +14,7 @@ Choose the option that fits your environment:
 Download a prebuilt archive from [GitHub Releases](https://github.com/rozakbuhari/smsg-rs/releases) and verify its SHA-256 checksum:
 
 ```bash
-VERSION="v0.5.3"
+VERSION="v0.6.0"
 ARCH=$(uname -m)
 case "$ARCH" in
   aarch64|arm64) ASSET="linux-arm64-static" ;;
@@ -38,7 +38,7 @@ smsg --version
 ### Option B: Docker (Multi-Arch `amd64` + `arm64`)
 
 ```bash
-docker pull ghcr.io/rozakbuhari/smsg-rs:v0.5.3
+docker pull ghcr.io/rozakbuhari/smsg-rs:v0.6.0
 ```
 
 ### Option C: Build from Source

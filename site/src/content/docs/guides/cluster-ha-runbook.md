@@ -3,7 +3,7 @@ title: Active-Active Cluster HA Runbook
 description: Operations runbook for deploying, sizing, monitoring, rolling-upgrading, and recovering active-active smsg-rs clusters backed by NATS JetStream R3 and PostgreSQL.
 ---
 
-This runbook covers operating multi-node active-active `smsg-rs` (`v0.5.3`) clusters backed by **NATS JetStream** and **PostgreSQL** across Docker Compose, Kubernetes (Helm), and bare-metal VMs.
+This runbook covers operating multi-node active-active `smsg-rs` (`v0.6.0`) clusters backed by **NATS JetStream** and **PostgreSQL** across Docker Compose, Kubernetes (Helm), and bare-metal VMs.
 
 ---
 

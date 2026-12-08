@@ -6,8 +6,8 @@
 
 | Version | Supported |
 |---|---|
-| `0.5.x` (latest) | :white_check_mark: Supported |
-| `< 0.5.0` | :x: Unsupported — please upgrade to the latest `0.5.x` release |
+| `0.6.x` (latest) | :white_check_mark: Supported |
+| `< 0.6.0` | :x: Unsupported — please upgrade to the latest `0.6.x` release |
 
 Once `v1.0.0` is released, supported LTS release lines will be tracked in this table.
 
