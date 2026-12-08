@@ -105,6 +105,31 @@ Then open:
 
 ---
 
+## On-Demand Demo Workflow (`demo.sh` — 4 hrs/day Credit Saver)
+
+Once provisioned with `terraform apply`, keep compute costs near zero between demos using [`demo.sh`](demo.sh):
+
+```bash
+# Start both VMs and arm Azure cloud auto-shutdown for 4 hours from now (default: 4h)
+./demo.sh start
+
+# Or start for a custom duration (1..23 hours)
+./demo.sh start 2
+
+# Push the cloud auto-shutdown timer forward by 2 hours if a demo runs long
+./demo.sh extend 2
+
+# Check VM power states, IPs, and scheduled auto-shutdown time
+./demo.sh status
+
+# Deallocate immediately when your demo ends early (stops compute billing; keeps static IPs & DNS)
+./demo.sh stop
+```
+
+> Because `./demo.sh start` updates Azure's native **cloud-side** `auto-shutdown` schedule on both VMs, Azure automatically deallocates them after 4 hours even if you close your terminal or power off your laptop.
+
+---
+
 ## Tear Down Everything
 
 ```bash

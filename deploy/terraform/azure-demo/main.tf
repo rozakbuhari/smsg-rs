@@ -156,6 +156,11 @@ resource "azurerm_dev_test_global_vm_shutdown_schedule" "gw" {
   notification_settings {
     enabled = false
   }
+
+  # Allow ./demo.sh start/extend to update the shutdown clock without Terraform drift.
+  lifecycle {
+    ignore_changes = [daily_recurrence_time, timezone]
+  }
 }
 
 resource "azurerm_dev_test_global_vm_shutdown_schedule" "sim" {
@@ -169,5 +174,10 @@ resource "azurerm_dev_test_global_vm_shutdown_schedule" "sim" {
 
   notification_settings {
     enabled = false
+  }
+
+  # Allow ./demo.sh start/extend to update the shutdown clock without Terraform drift.
+  lifecycle {
+    ignore_changes = [daily_recurrence_time, timezone]
   }
 }
