@@ -3488,7 +3488,7 @@ dependencies = [
 
 [[package]]
 name = "smsg"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -3527,7 +3527,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-core"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "argon2",
  "bitflags",
@@ -3556,7 +3556,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-engine"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "arc-swap",
  "async-nats",
@@ -3601,7 +3601,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-grpc"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -3634,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-http"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "arc-swap",
  "axum",
@@ -3675,7 +3675,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-router"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -3697,7 +3697,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-sim"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "axum",
  "bytes",
@@ -3727,7 +3727,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-smpp"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -3764,7 +3764,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-sms"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "bytes",
  "chrono",
@@ -3783,7 +3783,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-store"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "async-nats",
  "bincode",

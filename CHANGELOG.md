@@ -8,8 +8,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+---
+
+## [0.5.4] - 2026-12-08
+
+### Added
+- **Azure two-VM demo Terraform stack (`deploy/terraform/azure-demo/`):** Turnkey Terraform setup provisioning separate Gateway (`vm-smsg-gw`) and Simulator (`vm-smsg-sim`) Ubuntu 24.04 LTS VMs with automatic Caddy HTTPS, cloud-init hardening, optional Cloudflare DNS management, and an on-demand `demo.sh` start/stop/auto-shutdown controller ([#9](https://github.com/rozakbuhari/smsg-rs/pull/9)).
+- **Bootstrap `http_bulk` authorization:** Support optional `http_bulk = true` on `[[bootstrap.users]]` (and `migrate jasmin` round-trip) so bootstrapped accounts can use gRPC `StreamSubmit` out of the box ([#9](https://github.com/rozakbuhari/smsg-rs/pull/9)).
+- **Documentation site (`site/`):** Astro 5 + Starlight documentation site deployed to `https://smsg-rs.dev` via Cloudflare Pages ([#6](https://github.com/rozakbuhari/smsg-rs/pull/6), [#7](https://github.com/rozakbuhari/smsg-rs/pull/7)).
+
 ### Changed
+- **Global `mimalloc` allocator:** Switched `smsg` to `mimalloc` (`0.1`, MIT), cutting post-burst RSS by 70–83% (eliminating glibc cross-thread arena bloat) while improving sustained SMPP+DLR throughput by +31% and halving p99 latency ([#9](https://github.com/rozakbuhari/smsg-rs/pull/9)).
+- **Batched CDR persistence:** Coalesce up to 256 CDR events per batch into a single SQLite/PostgreSQL transaction (`CdrStore::apply_cdr_batch`), single JSONL flush, and single ring lock, with `32,768` channel capacity and 10-second rate-limited drop warnings (~4.6× higher SQLite CDR throughput, zero log storms) ([#9](https://github.com/rozakbuhari/smsg-rs/pull/9)).
 - **Ping liveness response:** Updated Legacy HTTP (`:1401/ping`), REST (`:1402/ping`), and gRPC v2 (`Ping`) liveness responses to return `smsg-rs/PONG` instead of the legacy Jasmin pong string.
+
+### Fixed
+- **Unbounded `fjall` WAL/DLR journal growth (`0.jnl` leak) & burst memory reclaim:** Trigger `rotate_memtable()` on the active keyspace after reaping deleted WAL/DLR segments once disk usage crosses 72 MiB so `fjall` rotates and deletes stale `.jnl` files instead of growing unboundedly, and shrink empty `VecDeque`/`HashMap` buffers after large backlogs drain ([#9](https://github.com/rozakbuhari/smsg-rs/pull/9)).
+- **Backpressure SMPP/HTTP/gRPC error mapping:** Map `StoreError::QueueFull` to `GatewayError::QueueFull` → SMPP `ESME_RMSGQFUL` (`0x14`), HTTP `503 Service Unavailable`, and gRPC `RESOURCE_EXHAUSTED` instead of generic `ESME_RUNKNOWNERR` (`0xFF`) ([#9](https://github.com/rozakbuhari/smsg-rs/pull/9)).
 
 ---
 
@@ -80,7 +95,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
-[Unreleased]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/rozakbuhari/smsg-rs/compare/v0.5.0...v0.5.1

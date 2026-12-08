@@ -18,7 +18,7 @@ gw_subdomain    = "gw"
 admin_subdomain = "admin"
 sim_subdomain   = "sim"
 
-smsg_version = "v0.5.3"
+smsg_version = "v0.5.4"
 
 # Budget demo tier (change to Standard_D4s_v5 / Standard_D2s_v5 for high-TPS benchmarks,
 # or Standard_D4ps_v5 / Standard_D2ps_v5 with *_arch = "arm64").

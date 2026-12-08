@@ -47,9 +47,9 @@ variable "sim_subdomain" {
 }
 
 variable "smsg_version" {
-  description = "GitHub release tag of smsg-rs to install on both VMs (e.g. v0.5.3)."
+  description = "GitHub release tag of smsg-rs to install on both VMs (e.g. v0.5.4)."
   type        = string
-  default     = "v0.5.3"
+  default     = "v0.5.4"
 }
 
 variable "admin_ssh_cidrs" {

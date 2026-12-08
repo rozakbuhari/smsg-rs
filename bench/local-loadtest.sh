@@ -11,7 +11,7 @@
 set -Eeuo pipefail
 
 # ── Defaults (override via env vars or CLI flags) ────────────────────────────
-IMAGE="${IMAGE:-ghcr.io/rozakbuhari/smsg-rs:v0.5.3}"
+IMAGE="${IMAGE:-ghcr.io/rozakbuhari/smsg-rs:v0.5.4}"
 BUILD_LOCAL=0
 NO_PULL=0
 KEEP_LOGS=0
