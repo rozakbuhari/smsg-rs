@@ -84,7 +84,7 @@
 
   .noc-footer-grid {
     display: grid;
-    grid-template-columns: 1.5fr repeat(3, 1fr);
+    grid-template-columns: minmax(0, 1.5fr) repeat(3, minmax(0, 1fr));
     gap: 2.25rem;
     padding-bottom: 2.5rem;
     border-bottom: 1px solid var(--noc-border);
@@ -162,13 +162,13 @@
 
   @media (max-width: 860px) {
     .noc-footer-grid {
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
     }
   }
 
   @media (max-width: 540px) {
     .noc-footer-grid {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
     }
   }
 </style>
