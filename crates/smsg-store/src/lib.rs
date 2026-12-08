@@ -19,8 +19,8 @@ pub use standalone::{
     open_sqlite_pool,
 };
 pub use traits::{
-    BillingEvent, CdrAnalyticsFilter, CdrAnalyticsSummary, CdrStore, ChargeReservation, ChargeSpec,
-    ChargeToken, ConfigStore, DailyCdrStats, DlqEntry, DlrCdrMeta, DlrKey, DlrOrigin,
+    BillingEvent, CdrAnalyticsFilter, CdrAnalyticsSummary, CdrBatchOp, CdrStore, ChargeReservation,
+    ChargeSpec, ChargeToken, ConfigStore, DailyCdrStats, DlqEntry, DlrCdrMeta, DlrKey, DlrOrigin,
     DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition, EgressOutcome, FastCharge,
     FilterRecord, IngressEnvelope, InterceptorDirection, InterceptorRecord, LeasedPart, Ledger,
     MessageLog, MoRouteRecord, MtPart, MtRouteRecord, PartitionKey, QuotaOp, RecordId, RefundEvent,

@@ -1,6 +1,9 @@
 mod config;
 mod migrate;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use config::{AppConfig, redact_nats_url};

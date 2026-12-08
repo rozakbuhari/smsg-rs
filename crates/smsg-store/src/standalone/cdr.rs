@@ -1,11 +1,11 @@
 use crate::error::{StoreError, StoreResult};
 use crate::traits::{
-    CdrAnalyticsFilter, CdrAnalyticsSummary, CdrStore, DailyCdrStats, SubmitLogEntry,
+    CdrAnalyticsFilter, CdrAnalyticsSummary, CdrBatchOp, CdrStore, DailyCdrStats, SubmitLogEntry,
     SubmitLogPage, SubmitLogQuery, SubmitLogStatusUpdate, SubmitLogUpsert,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use compact_str::CompactString;
-use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
+use sqlx::{Executor, QueryBuilder, Row, Sqlite, SqlitePool};
 use uuid::Uuid;
 
 const CDR_SCHEMA_STATEMENTS: &[&str] = &[
@@ -207,19 +207,21 @@ fn push_analytics_filters<'a>(qb: &mut QueryBuilder<'a, Sqlite>, f: &'a CdrAnaly
     }
 }
 
-impl CdrStore for StandaloneCdrStore {
-    async fn upsert_submit_log(&self, entry: &SubmitLogUpsert) -> StoreResult<()> {
-        let tags_json =
-            serde_json::to_string(&entry.tags).map_err(|e| StoreError::Codec(e.to_string()))?;
-        let ts_str = format_ts(entry.ts);
-        let initial_trials = if entry.increment_trials {
-            i64::from(entry.trials.max(1))
-        } else {
-            i64::from(entry.trials)
-        };
+async fn exec_upsert_submit_log<'e, E>(executor: E, entry: &SubmitLogUpsert) -> StoreResult<()>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let tags_json =
+        serde_json::to_string(&entry.tags).map_err(|e| StoreError::Codec(e.to_string()))?;
+    let ts_str = format_ts(entry.ts);
+    let initial_trials = if entry.increment_trials {
+        i64::from(entry.trials.max(1))
+    } else {
+        i64::from(entry.trials)
+    };
 
-        let sql = if entry.increment_trials {
-            r#"INSERT INTO submit_log (
+    let sql = if entry.increment_trials {
+        r#"INSERT INTO submit_log (
                 msg_id, server_msgid, client_ref, uid, gid, source_connector, routed_cid,
                 source_addr, destination_addr, parts, unit_rate_micros, total_charge_micros,
                 short_message, status, status_code, dlr_err, trials, tags_json, created_at, updated_at
@@ -240,8 +242,8 @@ impl CdrStore for StandaloneCdrStore {
                 dlr_err = COALESCE(excluded.dlr_err, submit_log.dlr_err),
                 trials = MAX(submit_log.trials + 1, excluded.trials),
                 updated_at = MAX(submit_log.updated_at, excluded.updated_at)"#
-        } else {
-            r#"INSERT INTO submit_log (
+    } else {
+        r#"INSERT INTO submit_log (
                 msg_id, server_msgid, client_ref, uid, gid, source_connector, routed_cid,
                 source_addr, destination_addr, parts, unit_rate_micros, total_charge_micros,
                 short_message, status, status_code, dlr_err, trials, tags_json, created_at, updated_at
@@ -260,40 +262,46 @@ impl CdrStore for StandaloneCdrStore {
                 trials = MAX(submit_log.trials, excluded.trials),
                 tags_json = CASE WHEN submit_log.tags_json = '[]' THEN excluded.tags_json ELSE submit_log.tags_json END,
                 updated_at = MAX(submit_log.updated_at, excluded.updated_at)"#
-        };
+    };
 
-        sqlx::query(sql)
-            .bind(entry.msg_id.to_string())
-            .bind(entry.server_msgid.as_deref())
-            .bind(entry.client_ref.as_deref())
-            .bind(entry.uid.as_deref())
-            .bind(entry.gid.as_deref())
-            .bind(entry.source_connector.as_str())
-            .bind(entry.routed_cid.as_deref())
-            .bind(entry.source_addr.as_str())
-            .bind(entry.destination_addr.as_str())
-            .bind(i64::from(entry.parts.max(1)))
-            .bind(entry.unit_rate_micros)
-            .bind(entry.total_charge_micros)
-            .bind(entry.short_message.as_deref())
-            .bind(entry.status.as_str())
-            .bind(entry.status_code.as_deref())
-            .bind(entry.dlr_err.as_deref())
-            .bind(initial_trials)
-            .bind(tags_json)
-            .bind(&ts_str)
-            .bind(&ts_str)
-            .execute(&self.pool)
-            .await?;
+    sqlx::query(sql)
+        .bind(entry.msg_id.to_string())
+        .bind(entry.server_msgid.as_deref())
+        .bind(entry.client_ref.as_deref())
+        .bind(entry.uid.as_deref())
+        .bind(entry.gid.as_deref())
+        .bind(entry.source_connector.as_str())
+        .bind(entry.routed_cid.as_deref())
+        .bind(entry.source_addr.as_str())
+        .bind(entry.destination_addr.as_str())
+        .bind(i64::from(entry.parts.max(1)))
+        .bind(entry.unit_rate_micros)
+        .bind(entry.total_charge_micros)
+        .bind(entry.short_message.as_deref())
+        .bind(entry.status.as_str())
+        .bind(entry.status_code.as_deref())
+        .bind(entry.dlr_err.as_deref())
+        .bind(initial_trials)
+        .bind(tags_json)
+        .bind(&ts_str)
+        .bind(&ts_str)
+        .execute(executor)
+        .await?;
 
-        Ok(())
-    }
+    Ok(())
+}
 
-    async fn update_submit_status(&self, update: &SubmitLogStatusUpdate) -> StoreResult<bool> {
-        let ts_str = format_ts(update.ts);
-        let trials_opt = update.trials.map(i64::from);
-        let res = sqlx::query(
-            r#"UPDATE submit_log
+async fn exec_update_submit_status<'e, E>(
+    executor: E,
+    update: &SubmitLogStatusUpdate,
+) -> StoreResult<bool>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let ts_str = format_ts(update.ts);
+    let trials_opt = update.trials.map(i64::from);
+    let res = sqlx::query(
+        r#"UPDATE submit_log
                SET status = ?1,
                    server_msgid = COALESCE(?2, server_msgid),
                    status_code = COALESCE(?3, status_code),
@@ -301,18 +309,51 @@ impl CdrStore for StandaloneCdrStore {
                    trials = CASE WHEN ?5 IS NOT NULL THEN MAX(trials, ?5) ELSE trials END,
                    updated_at = MAX(updated_at, ?6)
                WHERE msg_id = ?7"#,
-        )
-        .bind(update.status.as_str())
-        .bind(update.server_msgid.as_deref())
-        .bind(update.status_code.as_deref())
-        .bind(update.dlr_err.as_deref())
-        .bind(trials_opt)
-        .bind(&ts_str)
-        .bind(update.msg_id.to_string())
-        .execute(&self.pool)
-        .await?;
+    )
+    .bind(update.status.as_str())
+    .bind(update.server_msgid.as_deref())
+    .bind(update.status_code.as_deref())
+    .bind(update.dlr_err.as_deref())
+    .bind(trials_opt)
+    .bind(&ts_str)
+    .bind(update.msg_id.to_string())
+    .execute(executor)
+    .await?;
 
-        Ok(res.rows_affected() > 0)
+    Ok(res.rows_affected() > 0)
+}
+
+impl CdrStore for StandaloneCdrStore {
+    async fn upsert_submit_log(&self, entry: &SubmitLogUpsert) -> StoreResult<()> {
+        exec_upsert_submit_log(&self.pool, entry).await
+    }
+
+    async fn update_submit_status(&self, update: &SubmitLogStatusUpdate) -> StoreResult<bool> {
+        exec_update_submit_status(&self.pool, update).await
+    }
+
+    async fn apply_cdr_batch(&self, ops: &[CdrBatchOp]) -> StoreResult<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        for op in ops {
+            match op {
+                CdrBatchOp::Upsert(entry) => {
+                    exec_upsert_submit_log(&mut *tx, entry).await?;
+                }
+                CdrBatchOp::UpdateStatus(update) => {
+                    let _ = exec_update_submit_status(&mut *tx, update).await?;
+                }
+                CdrBatchOp::UpdateOrUpsert { update, fallback } => {
+                    if !exec_update_submit_status(&mut *tx, update).await? {
+                        exec_upsert_submit_log(&mut *tx, fallback).await?;
+                    }
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn get_submit_log(&self, msg_id: Uuid) -> StoreResult<Option<SubmitLogEntry>> {

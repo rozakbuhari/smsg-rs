@@ -209,7 +209,9 @@ pub fn gateway_error_to_status(err: GatewayError) -> Status {
         GatewayError::Authorization(_)
         | GatewayError::BindDenied(_)
         | GatewayError::Charging(_) => Status::permission_denied(msg),
-        GatewayError::ThroughputExceeded => Status::resource_exhausted(msg),
+        GatewayError::ThroughputExceeded | GatewayError::QueueFull(_) => {
+            Status::resource_exhausted(msg)
+        }
         GatewayError::RouteNotFound | GatewayError::ConnectorNotFound => {
             Status::failed_precondition(msg)
         }
@@ -842,6 +844,10 @@ mod tests {
         );
         assert_eq!(
             gateway_error_to_status(GatewayError::ThroughputExceeded).code(),
+            Code::ResourceExhausted
+        );
+        assert_eq!(
+            gateway_error_to_status(GatewayError::QueueFull("pending=100, max=100".into())).code(),
             Code::ResourceExhausted
         );
         assert_eq!(

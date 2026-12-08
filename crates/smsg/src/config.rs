@@ -709,6 +709,8 @@ pub struct BootstrapUser {
     pub smpps_throughput: Option<f64>,
     #[serde(default)]
     pub max_bindings: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_bulk: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1116,6 +1118,9 @@ impl AppConfig {
                 user.mt.quotas.http_throughput = u.http_throughput;
                 user.mt.quotas.smpps_throughput = u.smpps_throughput;
                 user.smpps.max_bindings = u.max_bindings;
+                if let Some(http_bulk) = u.http_bulk {
+                    user.mt.authorizations.http_bulk = http_bulk;
+                }
                 engine.config_store.upsert_user(&user).await?;
                 seeded += 1;
             }

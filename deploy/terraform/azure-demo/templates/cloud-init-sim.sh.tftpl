@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec > >(tee /var/log/smsg-sim-cloud-init.log | logger -t smsg-sim-cloud-init) 2>&1
+
+export DEBIAN_FRONTEND=noninteractive
+
+echo "[1/6] Applying kernel tuning..."
+cat >/etc/sysctl.d/99-smsg.conf <<'EOF'
+fs.file-max = 2097152
+net.core.somaxconn = 65535
+net.core.netdev_max_backlog = 65535
+net.ipv4.tcp_max_syn_backlog = 65535
+net.ipv4.ip_local_port_range = 10240 65535
+net.ipv4.tcp_tw_reuse = 1
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+EOF
+sysctl --system
+
+echo "[2/6] Installing base packages and Caddy..."
+apt-get update -y
+apt-get install -y --no-install-recommends \
+  ca-certificates curl gnupg debian-keyring debian-archive-keyring apt-transport-https
+
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
+  | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
+  > /etc/apt/sources.list.d/caddy-stable.list
+apt-get update -y
+apt-get install -y --no-install-recommends caddy
+
+echo "[3/6] Installing smsg and smsgctl (${smsg_version})..."
+VERSION="${smsg_version}"
+ARCH="$(uname -m)"
+case "$ARCH" in
+  aarch64) ASSET="linux-arm64-static" ;;
+  x86_64)  ASSET="linux-amd64-static" ;;
+  *) echo "Unsupported arch: $ARCH" >&2; exit 1 ;;
+esac
+
+TMPDIR="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR"' EXIT
+BASE_URL="https://github.com/rozakbuhari/smsg-rs/releases/download/$VERSION"
+TARBALL="smsg-$VERSION-$ASSET.tar.gz"
+
+curl -fsSL "$BASE_URL/$TARBALL" -o "$TMPDIR/$TARBALL"
+curl -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$TMPDIR/SHA256SUMS.txt"
+(cd "$TMPDIR" && sha256sum -c SHA256SUMS.txt --ignore-missing)
+tar -xzf "$TMPDIR/$TARBALL" -C "$TMPDIR"
+install -m 0755 "$TMPDIR/smsg-$VERSION-$ASSET/smsg" /usr/local/bin/smsg
+install -m 0755 "$TMPDIR/smsg-$VERSION-$ASSET/smsgctl" /usr/local/bin/smsgctl
+
+echo "[4/6] Creating smsg-sim user and systemd services..."
+id -u smsg-sim >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin smsg-sim
+
+cat >/etc/systemd/system/smsg-sim-smsc.service <<'EOF'
+[Unit]
+Description=smsg-rs Mock Upstream SMPP SMSC Simulator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=smsg-sim
+Group=smsg-sim
+ExecStart=/usr/local/bin/smsg sim smsc --bind ${sim_private_ip}:2776 --latency-ms ${sim_smsc_latency_ms} --window ${sim_smsc_window}%{ if sim_smsc_dlr } --dlr%{ endif }
+Restart=always
+RestartSec=2s
+LimitNOFILE=1048576
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+IPAddressDeny=any
+IPAddressAllow=localhost
+IPAddressAllow=${sim_private_ip}/32
+IPAddressAllow=${gw_private_ip}/32
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+DEMO_PASS="$(printf '%s' '${demo_password_b64}' | base64 -d)"
+cat >/etc/smsg-sim.env <<EOF
+SMSG_DEMO_PASS=$DEMO_PASS
+EOF
+chown root:smsg-sim /etc/smsg-sim.env
+chmod 0640 /etc/smsg-sim.env
+
+cat >/etc/systemd/system/smsg-sim-web.service <<'EOF'
+[Unit]
+Description=smsg-rs SMPP Load Test Web UI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=smsg-sim
+Group=smsg-sim
+EnvironmentFile=/etc/smsg-sim.env
+ExecStart=/usr/local/bin/smsg sim web --bind 127.0.0.1:8999 --host ${gw_private_ip} --port 2775 --system-id ${demo_username} --password $${SMSG_DEMO_PASS}
+Restart=always
+RestartSec=2s
+LimitNOFILE=1048576
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# Cgroup BPF guardrail: allow talking ONLY to localhost (Caddy/DNS) and vm-smsg-gw.
+# Physically blocks SSRF to Azure IMDS (169.254.169.254) and arbitrary internet hosts.
+IPAddressDeny=any
+IPAddressAllow=localhost
+IPAddressAllow=${gw_private_ip}/32
+IPAddressAllow=${gw_public_ip}/32
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat >/etc/systemd/system/smsg-sim-sink.service <<'EOF'
+[Unit]
+Description=smsg-rs HTTP DLR/MO Webhook Sink
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=smsg-sim
+Group=smsg-sim
+ExecStart=/usr/local/bin/smsg sim sink --bind ${sim_private_ip}:18080
+Restart=always
+RestartSec=2s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+IPAddressDeny=any
+IPAddressAllow=localhost
+IPAddressAllow=${sim_private_ip}/32
+IPAddressAllow=${gw_private_ip}/32
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+echo "[5/6] Configuring Caddy for ${sim_fqdn}..."
+%{ if sim_web_basic_auth_enabled ~}
+SIM_AUTH_PASS="$(printf '%s' '${sim_web_basic_auth_pass_b64}' | base64 -d)"
+SIM_AUTH_HASH="$(caddy hash-password --plaintext "$SIM_AUTH_PASS")"
+cat >/etc/caddy/Caddyfile <<EOF
+${sim_fqdn} {
+    basic_auth {
+        ${sim_web_basic_auth_user} $SIM_AUTH_HASH
+    }
+
+    reverse_proxy 127.0.0.1:8999 {
+        flush_interval -1
+    }
+}
+EOF
+%{ else ~}
+cat >/etc/caddy/Caddyfile <<'EOF'
+${sim_fqdn} {
+    reverse_proxy 127.0.0.1:8999 {
+        flush_interval -1
+    }
+}
+EOF
+%{ endif ~}
+
+echo "[6/6] Starting simulator services and Caddy..."
+systemctl daemon-reload
+systemctl enable --now smsg-sim-smsc smsg-sim-web smsg-sim-sink
+systemctl enable --now caddy
+systemctl reload caddy || systemctl restart caddy
+
+echo "vm-smsg-sim cloud-init complete."
