@@ -2,25 +2,35 @@
 //! egress worker, DLR correlation & throwers, MO reassembly & throwers, webhook
 //! interceptors, SSRF protection, and SMPP server handler integration.
 
+pub mod api_keys;
 pub mod audit;
 pub mod cdr;
 pub mod cluster_ha;
 pub mod config;
 pub mod dlr;
 pub mod egress;
+pub mod idempotency;
 pub mod ingress;
 pub mod interceptor;
+pub mod metrics;
 pub mod mo;
 pub mod privacy;
 pub mod security;
 pub mod smpp_handler;
 pub mod throwers;
 
+pub use api_keys::{
+    API_KEY_PREFIX, API_KEY_PREFIX_HEX_LEN, API_KEY_SECRET_HEX_LEN, generate_api_key, hash_api_key,
+    is_api_key_token, parse_api_key_prefix, verify_api_key_hash,
+};
 pub use audit::{AuditEvent, AuditLogger};
 pub use cdr::{CdrEvent, CdrEventKind, CdrPipeline, format_status_code};
 pub use cluster_ha::{ClusterEsmeRouter, ClusterMoReassembler, ConnectorLeaseController};
 pub use config::{CdrConfig, EngineConfig};
 pub use egress::{ConnectorManager, submit_error_retrial_policy};
+pub use idempotency::{
+    IdempotencyCache, IdempotencyEntry, MAX_IDEMPOTENCY_KEY_LEN, validate_idempotency_key,
+};
 pub use ingress::{
     BalanceResult, HttpApiStats, MtSource, MtSubmitRequest, MtSubmitResult, RateCheckResult,
     UserRateLimiters, effective_quotas,
@@ -28,6 +38,10 @@ pub use ingress::{
 pub use interceptor::{
     InterceptOutcome, InterceptorClient, InterceptorMode, InterceptorPayload, InterceptorResponse,
     InterceptorUserQuotas,
+};
+pub use metrics::{
+    AtomicHistogram, DLR_TURNAROUND_BUCKETS, GatewayTelemetry, HistogramSnapshot,
+    RPC_LATENCY_BUCKETS, WAL_FSYNC_BUCKETS,
 };
 pub use privacy::redact_content;
 pub use security::{
@@ -44,31 +58,68 @@ pub use throwers::{
     throw_http_mo_with_client,
 };
 
+use crate::api_keys::{ApiKeyTouchDebouncer, authenticate_api_key_with_stores};
+use crate::dlr::LiveDlrCache;
+use chrono::{DateTime, Utc};
+use compact_str::CompactString;
 use futures_util::StreamExt;
-use smsg_core::{AuthCache, GatewayError, Uid};
+use serde::{Deserialize, Serialize};
+use smsg_core::{AuthCache, Cid, GatewayError, Uid, User};
 use smsg_router::{
     CompiledTable, GatewaySnapshot, InterceptorRule, MoRoute, MtRoute, SnapshotStore,
 };
 use smsg_smpp::{SmppServerRegistry, SmppServerStats};
 use smsg_sms::MoReassembler;
 use smsg_store::{
-    AnyCdrStore, AnyConfigStore, AnyDlrStore, AnyLedger, AnyMessageLog, CdrStore, ClusterCdrStore,
-    ConfigStore, DlrConfig, DlrStore, InterceptorDirection, NatsClientConfig, StandaloneCdrStore,
-    StandaloneConfigStore, StandaloneDlrStore, StandaloneLedger, StandaloneMessageLog, WalConfig,
-    open_sqlite_pool,
+    AnyCdrStore, AnyConfigStore, AnyDlrStore, AnyLedger, AnyMessageLog, ApiKeyRecord, CdrStore,
+    ClusterCdrStore, ConfigStore, DlqEntry, DlrConfig, DlrStore, InterceptorDirection, MessageLog,
+    NatsClientConfig, StandaloneCdrStore, StandaloneConfigStore, StandaloneDlrStore,
+    StandaloneLedger, StandaloneMessageLog, WalConfig, open_sqlite_pool,
 };
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+use uuid::Uuid;
+
+/// Unified message lifecycle and delivery status returned by [`GatewayEngine::get_message_status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageStatusInfo {
+    pub msg_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ref: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<CompactString>,
+    pub source_addr: CompactString,
+    pub dest_addr: CompactString,
+    pub parts: u8,
+    pub status: CompactString,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smpp_status: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_id: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smsc_msg_id: Option<CompactString>,
+    pub unit_rate_micros: i64,
+    pub total_charge_micros: i64,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dlr_status: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dlr_err: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dlr_received_at: Option<DateTime<Utc>>,
+}
 
 /// Unified gateway engine facade owning snapshots, durable WAL/DLR/Ledger/Config stores,
 /// authentication cache, upstream SMPP connector pools, SMPP server registry/stats,
-/// HTTP API stats, webhook interceptors, and MO reassembler.
+/// HTTP API stats, lock-free operational telemetry, idempotency deduplication,
+/// webhook interceptors, and MO reassembler.
 pub struct GatewayEngine {
     pub config: EngineConfig,
     pub snapshots: Arc<SnapshotStore>,
@@ -81,6 +132,8 @@ pub struct GatewayEngine {
     pub smpp_registry: Arc<SmppServerRegistry>,
     pub smpp_stats: Arc<SmppServerStats>,
     pub http_stats: Arc<HttpApiStats>,
+    pub telemetry: Arc<GatewayTelemetry>,
+    pub idempotency_cache: Arc<IdempotencyCache>,
     pub audit: Arc<AuditLogger>,
     pub cdr: Arc<CdrPipeline>,
     pub interceptor_client: Arc<InterceptorClient>,
@@ -91,6 +144,8 @@ pub struct GatewayEngine {
     nats_client: Option<async_nats::Client>,
     reload_lock: AsyncMutex<()>,
     rate_limiters: Arc<UserRateLimiters>,
+    api_key_debouncer: ApiKeyTouchDebouncer,
+    live_dlr_cache: LiveDlrCache,
     cancel: CancellationToken,
 }
 
@@ -142,6 +197,10 @@ impl GatewayEngine {
         let smpp_registry = Arc::new(SmppServerRegistry::new());
         let smpp_stats = Arc::new(SmppServerStats::new());
         let http_stats = Arc::new(HttpApiStats::default());
+        let telemetry = Arc::new(GatewayTelemetry::new());
+        let idempotency_cache = Arc::new(IdempotencyCache::from_config(&config));
+        let api_key_debouncer = ApiKeyTouchDebouncer::new();
+        let live_dlr_cache = LiveDlrCache::new();
         let audit = Arc::new(AuditLogger::new(config.audit_log_path.as_deref()));
         let interceptor_client = Arc::new(InterceptorClient::new_with_signing(
             config.allow_private_webhooks,
@@ -152,7 +211,7 @@ impl GatewayEngine {
         let rate_limiters = Arc::new(UserRateLimiters::default());
         let cancel = CancellationToken::new();
 
-        let connectors = Arc::new(ConnectorManager::new(
+        let connectors = Arc::new(ConnectorManager::new_with_telemetry(
             snapshots.clone(),
             message_log.clone(),
             dlr_store.clone(),
@@ -161,6 +220,8 @@ impl GatewayEngine {
             interceptor_client.clone(),
             mo_reassembler.clone(),
             cdr.clone(),
+            telemetry.clone(),
+            live_dlr_cache.clone(),
             config.clone(),
         ));
 
@@ -176,6 +237,8 @@ impl GatewayEngine {
             smpp_registry,
             smpp_stats,
             http_stats,
+            telemetry,
+            idempotency_cache,
             audit,
             cdr,
             interceptor_client,
@@ -186,6 +249,8 @@ impl GatewayEngine {
             nats_client: None,
             reload_lock: AsyncMutex::new(()),
             rate_limiters,
+            api_key_debouncer,
+            live_dlr_cache,
             cancel,
         });
 
@@ -197,6 +262,7 @@ impl GatewayEngine {
         let bg_ledger = engine.ledger.clone();
         let bg_log = engine.message_log.clone();
         let bg_cdr = engine.cdr.clone();
+        let bg_telemetry = engine.telemetry.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -207,7 +273,13 @@ impl GatewayEngine {
                     _ = interval.tick() => {
                         ticks = ticks.wrapping_add(1);
                         let _ = bg_reassembler.evict_expired();
-                        let _ = bg_dlr.evict_expired_hours().await;
+                        if let Ok(evicted) = bg_dlr.evict_expired_hours().await
+                            && evicted > 0
+                        {
+                            bg_telemetry
+                                .dlr_expired_total
+                                .fetch_add(evicted as u64, Ordering::Relaxed);
+                        }
                         if let Err(err) = checkpoint_ledger_consistent(&bg_ledger, &bg_log).await {
                             warn!(error = %err, "background consistent ledger checkpoint failed");
                         }
@@ -349,6 +421,10 @@ impl GatewayEngine {
         let smpp_registry = Arc::new(SmppServerRegistry::new());
         let smpp_stats = Arc::new(SmppServerStats::new());
         let http_stats = Arc::new(HttpApiStats::default());
+        let telemetry = Arc::new(GatewayTelemetry::new());
+        let idempotency_cache = Arc::new(IdempotencyCache::from_config(&config));
+        let api_key_debouncer = ApiKeyTouchDebouncer::new();
+        let live_dlr_cache = LiveDlrCache::new();
         let audit = Arc::new(AuditLogger::new(config.audit_log_path.as_deref()));
         let cdr_store = if config.cdr.enabled && config.cdr.store_enabled {
             let store = ClusterCdrStore::new(stores.pg_pool.clone())
@@ -374,7 +450,7 @@ impl GatewayEngine {
         let rate_limiters = Arc::new(UserRateLimiters::default());
         let cancel = CancellationToken::new();
 
-        let connectors = Arc::new(ConnectorManager::new(
+        let connectors = Arc::new(ConnectorManager::new_with_telemetry(
             snapshots.clone(),
             message_log.clone(),
             dlr_store.clone(),
@@ -383,6 +459,8 @@ impl GatewayEngine {
             interceptor_client.clone(),
             mo_reassembler.clone(),
             cdr.clone(),
+            telemetry.clone(),
+            live_dlr_cache.clone(),
             config.clone(),
         ));
 
@@ -430,6 +508,8 @@ impl GatewayEngine {
             smpp_registry,
             smpp_stats,
             http_stats,
+            telemetry,
+            idempotency_cache,
             audit,
             cdr,
             interceptor_client,
@@ -440,6 +520,8 @@ impl GatewayEngine {
             nats_client: Some(stores.nats.clone()),
             reload_lock: AsyncMutex::new(()),
             rate_limiters,
+            api_key_debouncer,
+            live_dlr_cache,
             cancel,
         });
 
@@ -796,6 +878,210 @@ impl GatewayEngine {
         ingress::execute_authorize_http_bulk(&ctx, username, password, peer_ip).await
     }
 
+    /// Authorizes a bulk/batch submission for a pre-authenticated `Uid`.
+    pub async fn authorize_http_bulk_for_uid(&self, uid: &Uid) -> Result<Uid, GatewayError> {
+        let ctx = self.ingress_ctx();
+        let req = MtSubmitRequest {
+            authenticated_uid: Some(uid.clone()),
+            ..Default::default()
+        };
+        ingress::execute_authorize_http_bulk_req(&ctx, &req).await
+    }
+
+    /// Authorizes a bulk/batch submission authenticated via a revocable Bearer API key.
+    pub async fn authorize_http_bulk_with_api_key(
+        &self,
+        api_key: &str,
+        peer_ip: Option<IpAddr>,
+    ) -> Result<Uid, GatewayError> {
+        let ctx = self.ingress_ctx();
+        let req = MtSubmitRequest {
+            api_key: Some(CompactString::new(api_key)),
+            peer_ip,
+            ..Default::default()
+        };
+        ingress::execute_authorize_http_bulk_req(&ctx, &req).await
+    }
+
+    /// Creates and persists a new revocable Bearer API key (`smsg_live_<12-hex>_<48-hex>`)
+    /// bound to `uid`, returning `(record, plaintext_key)`. The plaintext key is only returned
+    /// once; only its BLAKE3 hex hash is persisted.
+    pub async fn create_api_key(
+        &self,
+        uid: &Uid,
+        name: String,
+        scopes: Vec<String>,
+        expires_at: Option<i64>,
+    ) -> Result<(ApiKeyRecord, String), GatewayError> {
+        let user_exists = self.snapshots.load().users_by_uid.contains_key(uid)
+            || self
+                .config_store
+                .get_user(uid)
+                .await
+                .map_err(|e| GatewayError::Internal(format!("get_user failed: {e}")))?
+                .is_some();
+        if !user_exists {
+            return Err(GatewayError::Validation(format!("user '{uid}' not found")));
+        }
+
+        let (record, full_key) = generate_api_key(uid.clone(), name, scopes, expires_at)?;
+        self.config_store
+            .create_api_key(&record)
+            .await
+            .map_err(|e| GatewayError::Internal(format!("create_api_key failed: {e}")))?;
+        Ok((record, full_key))
+    }
+
+    /// Lists revocable API keys, optionally filtered to a single user `uid`.
+    pub async fn list_api_keys(
+        &self,
+        uid: Option<&Uid>,
+    ) -> Result<Vec<ApiKeyRecord>, GatewayError> {
+        self.config_store
+            .list_api_keys(uid)
+            .await
+            .map_err(|e| GatewayError::Internal(format!("list_api_keys failed: {e}")))
+    }
+
+    /// Revokes an API key by `key_id`, taking effect immediately. Returns `Ok(true)` if an
+    /// active key was revoked or `Ok(false)` if it did not exist or was already revoked.
+    pub async fn revoke_api_key(&self, key_id: &str) -> Result<bool, GatewayError> {
+        let now = Utc::now().timestamp();
+        self.config_store
+            .revoke_api_key(key_id, now)
+            .await
+            .map_err(|e| GatewayError::Internal(format!("revoke_api_key failed: {e}")))
+    }
+
+    /// Authenticates a revocable Bearer API key (`smsg_live_...`), enforcing revocation,
+    /// expiration, constant-time BLAKE3 verification, optional required scope, live user/group
+    /// enabled status, IP lockout, and `user.smpps.ip_allowlist`, with debounced async
+    /// `last_used_at` updates.
+    pub async fn authenticate_api_key(
+        &self,
+        bearer_token: &str,
+        required_scope: Option<&str>,
+        peer_ip: Option<IpAddr>,
+    ) -> Result<User, GatewayError> {
+        authenticate_api_key_with_stores(
+            &self.config_store,
+            &self.snapshots,
+            &self.auth_cache,
+            &self.api_key_debouncer,
+            &self.telemetry,
+            bearer_token,
+            required_scope,
+            peer_ip,
+        )
+        .await
+    }
+
+    /// Looks up unified delivery status for `msg_id` from `CdrStore::get_by_msg_id`, enforcing
+    /// ownership (`row.uid == uid`) when `uid` is `Some`, and enriching with any fresher live
+    /// correlated DLR state when available.
+    pub async fn get_message_status(
+        &self,
+        uid: Option<&Uid>,
+        msg_id: &str,
+    ) -> Result<Option<MessageStatusInfo>, GatewayError> {
+        let Some(store) = self.cdr.store() else {
+            return Ok(None);
+        };
+        let Some(row) = store
+            .get_by_msg_id(msg_id)
+            .await
+            .map_err(|e| GatewayError::Internal(format!("get_by_msg_id failed: {e}")))?
+        else {
+            return Ok(None);
+        };
+
+        if let Some(expected_uid) = uid
+            && row.uid.as_deref() != Some(expected_uid.as_str())
+        {
+            return Ok(None);
+        }
+
+        let live = self.live_dlr_cache.get(&row.msg_id);
+        let row_is_dlr = is_dlr_status(row.status.as_str());
+        let (status, dlr_status, dlr_err, dlr_received_at) = match live {
+            Some(l) => (
+                l.status.clone(),
+                Some(l.status),
+                l.err.or(row.dlr_err),
+                Some(l.received_at),
+            ),
+            None => (
+                row.status.clone(),
+                row_is_dlr.then_some(row.status),
+                row.dlr_err,
+                row_is_dlr.then_some(row.updated_at),
+            ),
+        };
+
+        Ok(Some(MessageStatusInfo {
+            msg_id: row.msg_id,
+            client_ref: row.client_ref,
+            uid: row.uid,
+            source_addr: row.source_addr,
+            dest_addr: row.destination_addr,
+            parts: row.parts,
+            status,
+            smpp_status: row.status_code,
+            connector_id: row.routed_cid,
+            smsc_msg_id: row.server_msgid,
+            unit_rate_micros: row.unit_rate_micros,
+            total_charge_micros: row.total_charge_micros,
+            created_at: row.created_at,
+            dlr_status,
+            dlr_err,
+            dlr_received_at,
+        }))
+    }
+
+    /// Lists up to `limit` dead-lettered MT entries, optionally filtered by connector `cid`.
+    pub async fn list_dlq(
+        &self,
+        cid: Option<&Cid>,
+        limit: usize,
+    ) -> Result<Vec<DlqEntry>, GatewayError> {
+        self.message_log
+            .list_dlq(cid, limit)
+            .await
+            .map_err(|e| GatewayError::Internal(format!("list_dlq failed: {e}")))
+    }
+
+    /// Replays a dead-lettered MT entry back into the active log and increments
+    /// `telemetry.dlq_replayed_total` on success.
+    pub async fn replay_dlq(&self, id: &str) -> Result<bool, GatewayError> {
+        let replayed = self
+            .message_log
+            .replay_dlq(id)
+            .await
+            .map_err(|e| GatewayError::Internal(format!("replay_dlq failed: {e}")))?;
+        if replayed {
+            self.telemetry
+                .dlq_replayed_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(replayed)
+    }
+
+    /// Purges dead-lettered MT entries (optionally scoped to `cid`) and increments
+    /// `telemetry.dlq_purged_total` by the count deleted.
+    pub async fn purge_dlq(&self, cid: Option<&Cid>) -> Result<u64, GatewayError> {
+        let purged = self
+            .message_log
+            .purge_dlq(cid)
+            .await
+            .map_err(|e| GatewayError::Internal(format!("purge_dlq failed: {e}")))?;
+        if purged > 0 {
+            self.telemetry
+                .dlq_purged_total
+                .fetch_add(purged, Ordering::Relaxed);
+        }
+        Ok(purged)
+    }
+
     /// Evaluates deep dependency readiness for `/readyz` probes (shutdown state, config store
     /// connectivity, and NATS connection state in cluster mode).
     pub async fn readiness_check(&self) -> Result<(), String> {
@@ -842,6 +1128,31 @@ impl GatewayEngine {
         ingress::execute_get_balance(&ctx, username, password, peer_ip).await
     }
 
+    /// Evaluates `/balance` for a pre-authenticated `Uid`.
+    pub async fn get_balance_for_uid(&self, uid: &Uid) -> Result<BalanceResult, GatewayError> {
+        let ctx = self.ingress_ctx();
+        let req = MtSubmitRequest {
+            authenticated_uid: Some(uid.clone()),
+            ..Default::default()
+        };
+        ingress::execute_get_balance_req(&ctx, &req).await
+    }
+
+    /// Evaluates `/balance` authenticated via a revocable Bearer API key.
+    pub async fn get_balance_with_api_key(
+        &self,
+        api_key: &str,
+        peer_ip: Option<IpAddr>,
+    ) -> Result<BalanceResult, GatewayError> {
+        let ctx = self.ingress_ctx();
+        let req = MtSubmitRequest {
+            api_key: Some(CompactString::new(api_key)),
+            peer_ip,
+            ..Default::default()
+        };
+        ingress::execute_get_balance_req(&ctx, &req).await
+    }
+
     /// Creates an [`EngineSmppServerHandler`] wired to this engine.
     pub fn smpp_handler(self: &Arc<Self>) -> Arc<EngineSmppServerHandler> {
         Arc::new(EngineSmppServerHandler::new(self.clone()))
@@ -883,8 +1194,25 @@ impl GatewayEngine {
             interceptor_client: &self.interceptor_client,
             rate_limiters: &self.rate_limiters,
             cdr: &self.cdr,
+            idempotency_cache: &self.idempotency_cache,
+            api_key_debouncer: &self.api_key_debouncer,
+            telemetry: &self.telemetry,
         }
     }
+}
+
+fn is_dlr_status(status: &str) -> bool {
+    matches!(
+        status.to_ascii_uppercase().as_str(),
+        "DELIVRD"
+            | "EXPIRED"
+            | "DELETED"
+            | "UNDELIV"
+            | "ACCEPTD"
+            | "UNKNOWN"
+            | "REJECTD"
+            | "ENROUTE"
+    )
 }
 
 impl Drop for GatewayEngine {

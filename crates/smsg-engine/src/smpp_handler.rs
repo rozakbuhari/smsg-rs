@@ -10,6 +10,7 @@ use smsg_smpp::{
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tracing::{debug, warn};
 
 /// Bridges `smsg_smpp::SmppServer` callbacks directly into [`GatewayEngine`].
@@ -31,13 +32,22 @@ impl SmppServerHandler for EngineSmppServerHandler {
         peer_addr: SocketAddr,
     ) -> BindAuthResult {
         if self.engine.auth_cache.is_ip_blocked(peer_addr.ip()) {
+            self.engine
+                .telemetry
+                .auth_ip_lockouts_total
+                .fetch_add(1, Ordering::Relaxed);
             debug!(system_id = %req.system_id, %peer_addr, "SMPP bind rejected: peer IP temporarily throttled");
             return BindAuthResult::Rejected(CommandStatus::EsmeRbindfail);
         }
 
         let snapshot = self.engine.snapshots.load_full();
         let Some(user) = snapshot.user_by_username(req.system_id.as_str()) else {
-            self.engine.auth_cache.record_auth_failure(peer_addr.ip());
+            if self.engine.auth_cache.record_auth_failure(peer_addr.ip()) {
+                self.engine
+                    .telemetry
+                    .auth_ip_lockouts_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             debug!(system_id = %req.system_id, %peer_addr, "SMPP bind rejected: unknown system_id");
             return BindAuthResult::Rejected(CommandStatus::EsmeRinvsysid);
         };
@@ -63,19 +73,42 @@ impl SmppServerHandler for EngineSmppServerHandler {
             return BindAuthResult::Rejected(CommandStatus::EsmeRbindfail);
         }
 
-        let Some(auth_ok) = self
-            .engine
-            .auth_cache
-            .verify(
-                user,
-                group_enabled,
-                req.password.as_str(),
-                Some(peer_addr.ip()),
-            )
-            .await
-        else {
-            debug!(uid = %user.uid, system_id = %req.system_id, %peer_addr, "SMPP bind rejected: invalid password");
-            return BindAuthResult::Rejected(CommandStatus::EsmeRinvpaswd);
+        let auth_ok = if let Some(hit) =
+            self.engine
+                .auth_cache
+                .try_verify_cached(user, group_enabled, req.password.as_str())
+        {
+            self.engine
+                .telemetry
+                .auth_cache_hits_total
+                .fetch_add(1, Ordering::Relaxed);
+            hit
+        } else {
+            self.engine
+                .telemetry
+                .auth_cache_misses_total
+                .fetch_add(1, Ordering::Relaxed);
+            let Some(verified) = self
+                .engine
+                .auth_cache
+                .verify(
+                    user,
+                    group_enabled,
+                    req.password.as_str(),
+                    Some(peer_addr.ip()),
+                )
+                .await
+            else {
+                if self.engine.auth_cache.is_ip_blocked(peer_addr.ip()) {
+                    self.engine
+                        .telemetry
+                        .auth_ip_lockouts_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                debug!(uid = %user.uid, system_id = %req.system_id, %peer_addr, "SMPP bind rejected: invalid password");
+                return BindAuthResult::Rejected(CommandStatus::EsmeRinvpaswd);
+            };
+            verified
         };
 
         if auth_ok.needs_md5_upgrade && user.password.is_legacy_md5() {
@@ -140,6 +173,8 @@ impl SmppServerHandler for EngineSmppServerHandler {
             traceparent: Some(TraceContext::new_root().to_traceparent()),
             client_ref: None,
             source_connector: Some(CompactString::const_new("smpps")),
+            idempotency_key: None,
+            api_key: None,
         };
 
         map_submit_result(self.engine.submit_mt(MtSource::Smpps, req).await)
@@ -184,6 +219,8 @@ impl SmppServerHandler for EngineSmppServerHandler {
             traceparent: Some(TraceContext::new_root().to_traceparent()),
             client_ref: None,
             source_connector: Some(CompactString::const_new("smpps")),
+            idempotency_key: None,
+            api_key: None,
         };
 
         map_submit_result(self.engine.submit_mt(MtSource::Smpps, req).await)

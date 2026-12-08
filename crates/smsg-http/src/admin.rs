@@ -3347,7 +3347,7 @@ async fn replay_dlq(
     audit_ctx: Option<Extension<AuditContext>>,
     Path(id): Path<String>,
 ) -> Response {
-    match state.engine.message_log.replay_dlq(&id).await {
+    match state.engine.replay_dlq(&id).await {
         Ok(true) => {
             record_audit(
                 &state,
@@ -3397,7 +3397,7 @@ async fn purge_dlq(
         .as_ref()
         .map(ToString::to_string)
         .unwrap_or_else(|| "*".to_owned());
-    match state.engine.message_log.purge_dlq(cid.as_ref()).await {
+    match state.engine.purge_dlq(cid.as_ref()).await {
         Ok(count) => {
             record_audit(
                 &state,

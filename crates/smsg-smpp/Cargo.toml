@@ -13,7 +13,6 @@ session = [
     "dep:governor",
     "dep:hex",
     "dep:ipnet",
-    "dep:metrics",
     "dep:parking_lot",
     "dep:rand",
     "dep:rustls",
@@ -43,7 +42,6 @@ futures-util = { workspace = true, optional = true }
 governor = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 ipnet = { workspace = true, optional = true }
-metrics = { workspace = true, optional = true }
 parking_lot = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }

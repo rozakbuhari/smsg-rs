@@ -3,8 +3,9 @@ use crate::cluster_ha::{ClusterEsmeRouter, ClusterMoReassembler};
 use crate::config::EngineConfig;
 use crate::dlr::TaskDrainTracker;
 use crate::interceptor::{InterceptOutcome, InterceptorClient};
+use crate::metrics::GatewayTelemetry;
 use crate::privacy::redact_content;
-use crate::throwers::{HttpMoPayload, throw_http_mo, throw_http_mo_with_client};
+use crate::throwers::{HttpMoPayload, throw_http_mo, throw_http_mo_with_client_and_telemetry};
 use bytes::Bytes;
 use chrono::Utc;
 use compact_str::CompactString;
@@ -43,16 +44,22 @@ pub(crate) struct MoDispatchCtx {
     pub(crate) semaphore: Arc<Semaphore>,
     pub(crate) tracker: TaskDrainTracker,
     pub(crate) cluster_mo_reassembler: Option<Arc<ClusterMoReassembler>>,
+    pub(crate) telemetry: Arc<GatewayTelemetry>,
     nli_cache: Arc<Mutex<HashMap<NliKey, (Instant, NationalLanguageShift)>>>,
 }
 
 impl MoDispatchCtx {
-    pub(crate) fn new(http_client: reqwest::Client, tracker: TaskDrainTracker) -> Self {
+    pub(crate) fn new(
+        http_client: reqwest::Client,
+        tracker: TaskDrainTracker,
+        telemetry: Arc<GatewayTelemetry>,
+    ) -> Self {
         Self {
             http_client,
             semaphore: Arc::new(Semaphore::new(DEFAULT_MO_CONCURRENCY)),
             tracker,
             cluster_mo_reassembler: None,
+            telemetry,
             nli_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -328,6 +335,7 @@ pub(crate) async fn handle_inbound_mo_with_ctx(
         };
         let guard = ctx.tracker.track();
         let http_client = Some(ctx.http_client.clone());
+        let telemetry = Some(ctx.telemetry.clone());
         let cid_owned = cid.clone();
         let snapshots_owned = Arc::clone(snapshots);
         let interceptor_owned = Arc::clone(interceptor_client);
@@ -349,6 +357,7 @@ pub(crate) async fn handle_inbound_mo_with_ctx(
                 &registry_owned,
                 router_owned.as_ref(),
                 http_client.as_ref(),
+                telemetry.as_deref(),
                 &cfg_owned,
             )
             .await;
@@ -364,6 +373,7 @@ pub(crate) async fn handle_inbound_mo_with_ctx(
             interceptor_client,
             smpp_registry,
             cluster_esme_router,
+            None,
             None,
             config,
         )
@@ -438,6 +448,7 @@ async fn process_reassembled_mo(
     smpp_registry: &Arc<SmppServerRegistry>,
     cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     http_client: Option<&reqwest::Client>,
+    telemetry: Option<&GatewayTelemetry>,
     config: &EngineConfig,
 ) {
     let snapshot = snapshots.load_full();
@@ -489,6 +500,7 @@ async fn process_reassembled_mo(
                 smpp_registry,
                 cluster_esme_router,
                 http_client,
+                telemetry,
                 config,
             )
             .await;
@@ -513,6 +525,7 @@ async fn process_reassembled_mo(
                     smpp_registry,
                     cluster_esme_router,
                     http_client,
+                    telemetry,
                     config,
                 )
                 .await;
@@ -532,6 +545,7 @@ async fn dispatch_mo_failover(
     smpp_registry: &Arc<SmppServerRegistry>,
     cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     http_client: Option<&reqwest::Client>,
+    telemetry: Option<&GatewayTelemetry>,
     config: &EngineConfig,
 ) {
     let mut cached_http_payload: Option<HttpMoPayload> = None;
@@ -548,7 +562,7 @@ async fn dispatch_mo_failover(
                 });
                 let ok = match http_client {
                     Some(client) => {
-                        throw_http_mo_with_client(
+                        throw_http_mo_with_client_and_telemetry(
                             client,
                             &http_conn.base_url,
                             http_conn.method,
@@ -556,6 +570,7 @@ async fn dispatch_mo_failover(
                             decoded_nli_text,
                             None,
                             config,
+                            telemetry,
                         )
                         .await
                     }
@@ -598,6 +613,7 @@ async fn dispatch_mo_target(
     smpp_registry: &Arc<SmppServerRegistry>,
     cluster_esme_router: Option<&Arc<ClusterEsmeRouter>>,
     http_client: Option<&reqwest::Client>,
+    telemetry: Option<&GatewayTelemetry>,
     config: &EngineConfig,
 ) {
     match target {
@@ -620,7 +636,7 @@ async fn dispatch_mo_target(
             let payload = build_http_mo_payload(routable, routable.short_message.clone());
             match http_client {
                 Some(client) => {
-                    let _ = throw_http_mo_with_client(
+                    let _ = throw_http_mo_with_client_and_telemetry(
                         client,
                         &http_conn.base_url,
                         http_conn.method,
@@ -628,6 +644,7 @@ async fn dispatch_mo_target(
                         decoded_nli_text,
                         None,
                         config,
+                        telemetry,
                     )
                     .await;
                 }
@@ -914,6 +931,7 @@ mod tests {
             &[],
             &snapshot,
             &registry,
+            None,
             None,
             None,
             &cfg,

@@ -70,8 +70,7 @@ impl SmppServerStats {
     }
 
     pub fn inc_bound(&self, mode: BindMode) {
-        let total = self.bound_connections_count.fetch_add(1, Ordering::Relaxed) + 1;
-        metrics::gauge!("smppsapi_bound_connections").set(total as f64);
+        self.bound_connections_count.fetch_add(1, Ordering::Relaxed);
         match mode {
             BindMode::Transmitter => self.bound_tx_count.fetch_add(1, Ordering::Relaxed),
             BindMode::Receiver => self.bound_rx_count.fetch_add(1, Ordering::Relaxed),
@@ -83,8 +82,6 @@ impl SmppServerStats {
     /// Callers MUST ensure this is invoked at most once per bound session.
     pub fn dec_bound(&self, mode: BindMode) {
         saturating_dec(&self.bound_connections_count);
-        metrics::gauge!("smppsapi_bound_connections")
-            .set(self.bound_connections_count.load(Ordering::Relaxed) as f64);
         match mode {
             BindMode::Transmitter => saturating_dec(&self.bound_tx_count),
             BindMode::Receiver => saturating_dec(&self.bound_rx_count),

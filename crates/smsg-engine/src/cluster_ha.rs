@@ -292,6 +292,10 @@ impl ConnectorLeaseController {
                 );
             } else {
                 self.remove_held_key(&lease.key);
+                self.connectors
+                    .telemetry()
+                    .ha_lease_released_total
+                    .fetch_add(1, Ordering::Relaxed);
                 info!(cid = %cid, slot, key = %lease.key, "released connector lease");
             }
         }
@@ -605,6 +609,10 @@ impl ConnectorLeaseController {
             );
             self.connectors.stop_connector_slot(&cid, slot).await;
             self.remove_held_key(&key);
+            self.connectors
+                .telemetry()
+                .ha_self_fence_total
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -714,6 +722,10 @@ impl ConnectorLeaseController {
         self.owned.lock().await.remove(&(cid.clone(), slot));
         self.connectors.stop_connector_slot(cid, slot).await;
         self.remove_held_key(key);
+        self.connectors
+            .telemetry()
+            .ha_self_fence_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     async fn reconcile_once(&self) {
@@ -755,6 +767,10 @@ impl ConnectorLeaseController {
                     self.connectors.stop_connector_slot(&cid, slot).await;
                     let _ = self.leases_kv.delete_expect_revision(&key, Some(rev)).await;
                     self.remove_held_key(&key);
+                    self.connectors
+                        .telemetry()
+                        .ha_lease_released_total
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -803,6 +819,10 @@ impl ConnectorLeaseController {
                     self.connectors.stop_connector_slot(cid, slot).await;
                     let _ = self.leases_kv.delete_expect_revision(&key, Some(rev)).await;
                     self.remove_held_key(&key);
+                    self.connectors
+                        .telemetry()
+                        .ha_lease_released_total
+                        .fetch_add(1, Ordering::Relaxed);
                     owned_for_cid -= 1;
                 }
                 continue;
@@ -817,6 +837,10 @@ impl ConnectorLeaseController {
                 }
                 let key = format!("smsc_{}_{}", safe_key(cid.as_str()), slot);
                 if let Some(rev) = self.try_claim_lease(&key, cid, slot).await {
+                    self.connectors
+                        .telemetry()
+                        .ha_lease_acquired_total
+                        .fetch_add(1, Ordering::Relaxed);
                     info!(
                         node_id = %self.cfg.node_id,
                         cid = %cid,

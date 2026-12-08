@@ -1,9 +1,12 @@
+use crate::api_keys::{ApiKeyTouchDebouncer, authenticate_api_key_with_stores};
 use crate::cdr::{CdrEvent, CdrEventKind, CdrPipeline};
 use crate::config::EngineConfig;
 use crate::egress::ConnectorManager;
+use crate::idempotency::{IdempotencyCache, validate_idempotency_key};
 use crate::interceptor::{
     InterceptOutcome, InterceptorClient, InterceptorMode, InterceptorUserQuotas,
 };
+use crate::metrics::GatewayTelemetry;
 use bytes::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use compact_str::CompactString;
@@ -31,7 +34,7 @@ use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{Instrument, debug, info_span, warn};
 use uuid::Uuid;
 
@@ -87,6 +90,11 @@ pub struct MtSubmitRequest {
     pub client_ref: Option<CompactString>,
     /// Optional fine-grained source connector label (`http`|`rest`|`v2`|`grpc`|`smpps`).
     pub source_connector: Option<CompactString>,
+    /// Optional client-supplied idempotency key (1..=128 printable ASCII chars) to deduplicate
+    /// retries without double-billing or sending duplicate SMS messages.
+    pub idempotency_key: Option<CompactString>,
+    /// Optional revocable Bearer API key (`smsg_live_...`) used instead of username/password.
+    pub api_key: Option<CompactString>,
 }
 
 /// Successful MT submission result.
@@ -95,10 +103,14 @@ pub struct MtSubmitResult {
     pub msg_id: Uuid,
     pub parts: usize,
     pub unit_rate: Money,
+    /// Unit rate per segment in micro-units (1e-6 currency units), mirroring `unit_rate.micros()`.
+    pub unit_rate_micros: i64,
     pub short_circuit: bool,
     pub custom_message_id: Option<CompactString>,
     /// W3C `traceparent` propagated for this submission.
     pub traceparent: Option<String>,
+    /// `true` when this result was replayed from the idempotency deduplication cache.
+    pub idempotency_replayed: bool,
 }
 
 /// Result of a `/rate` check (no balance charged, no message enqueued).
@@ -228,6 +240,9 @@ pub(crate) struct IngressContext<'a> {
     pub interceptor_client: &'a Arc<InterceptorClient>,
     pub rate_limiters: &'a Arc<UserRateLimiters>,
     pub cdr: &'a Arc<CdrPipeline>,
+    pub idempotency_cache: &'a Arc<IdempotencyCache>,
+    pub api_key_debouncer: &'a ApiKeyTouchDebouncer,
+    pub telemetry: &'a Arc<GatewayTelemetry>,
 }
 
 /// Executes the **9-step Jasmin-compatible MT submission pipeline**.
@@ -236,14 +251,25 @@ pub(crate) async fn execute_submit_mt(
     source: MtSource,
     req: MtSubmitRequest,
 ) -> Result<MtSubmitResult, GatewayError> {
+    let submit_start = Instant::now();
+    let is_grpc = source == MtSource::Http && req.source_connector.as_deref() == Some("grpc");
     let trace_ctx = TraceContext::from_header_or_new(req.traceparent.as_deref());
     let traceparent = trace_ctx.to_traceparent();
     let trace_id = trace_ctx.trace_id_hex();
     let span = info_span!("ingress_submit", ?source, trace_id = %trace_id);
 
-    execute_submit_mt_inner(ctx, source, req, traceparent, trace_id)
+    let result = execute_submit_mt_inner(ctx, source, req, traceparent, trace_id)
         .instrument(span)
-        .await
+        .await;
+
+    let elapsed = submit_start.elapsed();
+    match source {
+        MtSource::Smpps => ctx.telemetry.smpp_submit_latency.observe(elapsed),
+        MtSource::Http if is_grpc => ctx.telemetry.grpc_submit_latency.observe(elapsed),
+        MtSource::Http => ctx.telemetry.http_submit_latency.observe(elapsed),
+    }
+
+    result
 }
 
 async fn execute_submit_mt_inner(
@@ -257,18 +283,79 @@ async fn execute_submit_mt_inner(
     let snapshot = ctx.snapshots.load_full();
 
     // ── Step 1: Authenticate & verify user.enabled && group.enabled ──
-    let user = authenticate_user(ctx, &snapshot, &req).await?;
+    let user = authenticate_user(ctx, &snapshot, &req, Some("messages:write")).await?;
+
+    // Validate optional idempotency key BEFORE any side-effecting steps.
+    if let Some(ref idem_key) = req.idempotency_key {
+        validate_idempotency_key(idem_key.as_str())?;
+    }
 
     // ── Step 2: Normalize & encode ──
     let norm = normalize_and_encode(source, &req)?;
 
     // ── Step 3: Initial split ──
     let sar_ref = req.sar_ref.unwrap_or_else(next_sar_ref);
-    let mut segments = initial_split(source, &req, &norm, sar_ref, ctx.config, user)?;
+    let segments = initial_split(source, &req, &norm, sar_ref, ctx.config, user)?;
 
     // ── Step 4: Validate MtCredential authorizations & CompiledValueFilters + user defaults ──
     let source_addr = validate_credentials_and_filters(source, &req, &norm, user, &snapshot)?;
 
+    // ── Step 4b: Single-flight idempotency deduplication (after auth & request validation) ──
+    if let Some(idem_key) = req.idempotency_key.clone() {
+        let uid = user.uid.clone();
+        let (entry, replayed) = ctx
+            .idempotency_cache
+            .get_or_try_execute(uid, idem_key, || {
+                execute_submit_mt_after_validation(
+                    ctx,
+                    &snapshot,
+                    user,
+                    source,
+                    req,
+                    norm,
+                    sar_ref,
+                    segments,
+                    source_addr,
+                    traceparent,
+                )
+            })
+            .await?;
+        if replayed {
+            ctx.telemetry
+                .idempotency_hits_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        return Ok(entry.into_submit_result(replayed));
+    }
+
+    execute_submit_mt_after_validation(
+        ctx,
+        &snapshot,
+        user,
+        source,
+        req,
+        norm,
+        sar_ref,
+        segments,
+        source_addr,
+        traceparent,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_submit_mt_after_validation(
+    ctx: &IngressContext<'_>,
+    snapshot: &GatewaySnapshot,
+    user: &User,
+    source: MtSource,
+    req: MtSubmitRequest,
+    norm: NormalizedMt,
+    sar_ref: u16,
+    mut segments: Vec<SmsSegment>,
+    source_addr: CompactString,
+    traceparent: String,
+) -> Result<MtSubmitResult, GatewayError> {
     // ── Step 5: Per-user GCRA throughput check (charged per SMS segment, jookies/jasmin#708) ──
     let quotas = ctx
         .ledger
@@ -345,9 +432,11 @@ async fn execute_submit_mt_inner(
                     msg_id: Uuid::now_v7(),
                     parts: segments.len(),
                     unit_rate: Money::ZERO,
+                    unit_rate_micros: 0,
                     short_circuit: true,
                     custom_message_id: Some(message_id),
                     traceparent: Some(traceparent),
+                    idempotency_replayed: false,
                 });
             }
             InterceptOutcome::Continue {
@@ -583,7 +672,10 @@ async fn execute_submit_mt_inner(
         dlr_origin,
     };
 
-    if let Err(err) = ctx.message_log.append_ingress(env).await {
+    let wal_start = Instant::now();
+    let append_res = ctx.message_log.append_ingress(env).await;
+    ctx.telemetry.wal_fsync_latency.observe(wal_start.elapsed());
+    if let Err(err) = append_res {
         if let Some(res) = reservation
             && let Err(abort_err) = ctx.ledger.abort_charge(res).await
         {
@@ -629,9 +721,11 @@ async fn execute_submit_mt_inner(
         msg_id,
         parts: parts_count,
         unit_rate: route.rate,
+        unit_rate_micros: route.rate.micros(),
         short_circuit: false,
         custom_message_id: None,
         traceparent: Some(traceparent),
+        idempotency_replayed: false,
     })
 }
 
@@ -642,7 +736,7 @@ pub(crate) async fn execute_check_rate(
     req: MtSubmitRequest,
 ) -> Result<RateCheckResult, GatewayError> {
     let snapshot = ctx.snapshots.load_full();
-    let user = authenticate_user(ctx, &snapshot, &req).await?;
+    let user = authenticate_user(ctx, &snapshot, &req, None).await?;
     if !user.mt.authorizations.http_rate {
         return Err(GatewayError::Authorization(
             "Not allowed to check rate".into(),
@@ -751,14 +845,22 @@ pub(crate) async fn execute_get_balance(
     password: &str,
     peer_ip: Option<IpAddr>,
 ) -> Result<BalanceResult, GatewayError> {
-    let snapshot = ctx.snapshots.load_full();
     let req = MtSubmitRequest {
         username: CompactString::new(username),
         password: Some(CompactString::new(password)),
         peer_ip,
         ..Default::default()
     };
-    let user = authenticate_user(ctx, &snapshot, &req).await?;
+    execute_get_balance_req(ctx, &req).await
+}
+
+/// Evaluates `/balance` for a pre-authenticated `Uid`, Bearer API key, or username/password request.
+pub(crate) async fn execute_get_balance_req(
+    ctx: &IngressContext<'_>,
+    req: &MtSubmitRequest,
+) -> Result<BalanceResult, GatewayError> {
+    let snapshot = ctx.snapshots.load_full();
+    let user = authenticate_user(ctx, &snapshot, req, None).await?;
     if !user.mt.authorizations.http_balance {
         return Err(GatewayError::Authorization(
             "Not allowed to check balance".into(),
@@ -782,14 +884,22 @@ pub(crate) async fn execute_authorize_http_bulk(
     password: &str,
     peer_ip: Option<IpAddr>,
 ) -> Result<Uid, GatewayError> {
-    let snapshot = ctx.snapshots.load_full();
     let req = MtSubmitRequest {
         username: CompactString::new(username),
         password: Some(CompactString::new(password)),
         peer_ip,
         ..Default::default()
     };
-    let user = authenticate_user(ctx, &snapshot, &req).await?;
+    execute_authorize_http_bulk_req(ctx, &req).await
+}
+
+/// Authorizes a bulk/batch submission for a pre-authenticated `Uid`, Bearer API key, or credentials.
+pub(crate) async fn execute_authorize_http_bulk_req(
+    ctx: &IngressContext<'_>,
+    req: &MtSubmitRequest,
+) -> Result<Uid, GatewayError> {
+    let snapshot = ctx.snapshots.load_full();
+    let user = authenticate_user(ctx, &snapshot, req, Some("messages:write")).await?;
     if !user.mt.authorizations.http_bulk {
         return Err(GatewayError::Authorization(
             "Not allowed to send bulk messages".into(),
@@ -802,6 +912,7 @@ async fn authenticate_user<'a>(
     ctx: &IngressContext<'_>,
     snapshot: &'a GatewaySnapshot,
     req: &MtSubmitRequest,
+    required_api_key_scope: Option<&str>,
 ) -> Result<&'a User, GatewayError> {
     if let Some(ref uid) = req.authenticated_uid {
         let user = snapshot
@@ -815,26 +926,81 @@ async fn authenticate_user<'a>(
         return Ok(user);
     }
 
+    if let Some(ref api_key) = req.api_key {
+        let authed = authenticate_api_key_with_stores(
+            ctx.config_store,
+            ctx.snapshots,
+            ctx.auth_cache,
+            ctx.api_key_debouncer,
+            ctx.telemetry,
+            api_key.as_str(),
+            required_api_key_scope,
+            req.peer_ip,
+        )
+        .await?;
+        let user = snapshot
+            .users_by_uid
+            .get(&authed.uid)
+            .ok_or_else(|| GatewayError::Authentication(authed.uid.to_string()))?;
+        let group_enabled = snapshot.is_group_enabled(&user.gid);
+        if !user.enabled || !group_enabled {
+            return Err(GatewayError::Authentication(user.username.to_string()));
+        }
+        return Ok(user);
+    }
+
     if let Some(ip) = req.peer_ip
         && ctx.auth_cache.is_ip_blocked(ip)
     {
+        ctx.telemetry
+            .auth_ip_lockouts_total
+            .fetch_add(1, Ordering::Relaxed);
         return Err(GatewayError::Authentication(req.username.to_string()));
     }
 
     let Some(user) = snapshot.user_by_username(req.username.as_str()) else {
-        if let Some(ip) = req.peer_ip {
-            ctx.auth_cache.record_auth_failure(ip);
+        if let Some(ip) = req.peer_ip
+            && ctx.auth_cache.record_auth_failure(ip)
+        {
+            ctx.telemetry
+                .auth_ip_lockouts_total
+                .fetch_add(1, Ordering::Relaxed);
         }
         return Err(GatewayError::Authentication(req.username.to_string()));
     };
     let group_enabled = snapshot.is_group_enabled(&user.gid);
     let password = req.password.as_deref().unwrap_or("");
 
-    let success = ctx
+    let success = if let Some(hit) = ctx
         .auth_cache
-        .verify(user, group_enabled, password, req.peer_ip)
-        .await
-        .ok_or_else(|| GatewayError::Authentication(req.username.to_string()))?;
+        .try_verify_cached(user, group_enabled, password)
+    {
+        ctx.telemetry
+            .auth_cache_hits_total
+            .fetch_add(1, Ordering::Relaxed);
+        hit
+    } else {
+        ctx.telemetry
+            .auth_cache_misses_total
+            .fetch_add(1, Ordering::Relaxed);
+        let verified = ctx
+            .auth_cache
+            .verify(user, group_enabled, password, req.peer_ip)
+            .await;
+        match verified {
+            Some(ok) => ok,
+            None => {
+                if let Some(ip) = req.peer_ip
+                    && ctx.auth_cache.is_ip_blocked(ip)
+                {
+                    ctx.telemetry
+                        .auth_ip_lockouts_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                return Err(GatewayError::Authentication(req.username.to_string()));
+            }
+        }
+    };
 
     if success.needs_md5_upgrade && user.password.is_legacy_md5() {
         schedule_md5_upgrade(

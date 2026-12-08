@@ -1930,16 +1930,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
-name = "metrics"
-version = "0.24.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2"
-dependencies = [
- "portable-atomic",
- "rapidhash",
-]
-
-[[package]]
 name = "miette"
 version = "7.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2790,15 +2780,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rapidhash"
-version = "4.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5da7e78a036ce858e8d55b7e7dc8ba3a88b78350fd2155d3591bbd966b58589e"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "raw-cpuid"
 version = "11.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3533,6 +3514,7 @@ dependencies = [
  "arc-swap",
  "async-nats",
  "axum",
+ "blake3",
  "bytes",
  "chrono",
  "compact_str",
@@ -3542,10 +3524,11 @@ dependencies = [
  "hmac",
  "http",
  "ipnet",
- "metrics",
+ "moka",
  "parking_lot",
  "proptest",
  "prost",
+ "rand 0.9.5",
  "rcgen",
  "regex",
  "reqwest 0.12.28",
@@ -3618,7 +3601,6 @@ dependencies = [
  "hex",
  "http",
  "ipnet",
- "metrics",
  "rcgen",
  "reqwest 0.12.28",
  "rustls",
@@ -3710,7 +3692,6 @@ dependencies = [
  "governor",
  "hex",
  "ipnet",
- "metrics",
  "parking_lot",
  "proptest",
  "rand 0.9.5",
