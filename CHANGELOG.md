@@ -32,6 +32,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Removed `bincode 1.3` (`RUSTSEC-2025-0141`):** Eliminated `bincode` completely from workspace dependencies and `deny.toml` ignore rules.
 - **Strict Bearer API Key auth:** `/v2/*` HTTP and gRPC v2 `Authorization: Bearer ...` headers now strictly require revocable `smsg_live_...` API keys (HTTP Basic auth remains supported for username/password credentials).
 
+### Upgrading from v0.5.x
+- **SQLite / PostgreSQL:** Upgrades in-place automatically via `sqlx::migrate!` (or explicitly via `smsg db migrate`) with zero config/CDR/ledger data loss.
+- **Standalone `fjall` WAL/DLR & Cluster JetStream:** Because `bincode 1.3` (`RUSTSEC-2025-0141`) was removed in favor of versioned `prost` wire framing, drain active MT queues before upgrading and start `v0.6.0` with a clean `data_dir/{wal,dlr}` directory (standalone) or clean JetStream streams/KV buckets (cluster). Legacy `bincode` WAL/DLR records cannot be decoded by `v0.6.0`.
+
 ---
 
 ## [0.5.4] - 2026-12-08

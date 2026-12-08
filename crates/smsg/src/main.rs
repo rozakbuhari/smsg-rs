@@ -571,7 +571,18 @@ async fn run_db_migrate(
         });
     }
 
-    if let Some(raw_url) = postgres_url {
+    let effective_pg_url = postgres_url.or_else(|| {
+        if config.is_none() {
+            std::env::var("SMSG_POSTGRES_URL")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        }
+    });
+
+    if let Some(raw_url) = effective_pg_url {
         let url = raw_url.trim();
         if url.is_empty() {
             anyhow::bail!("--postgres-url must not be empty");
@@ -591,7 +602,7 @@ async fn run_db_migrate(
 
     let Some(cfg_path) = config else {
         anyhow::bail!(
-            "smsg db migrate requires --config <path>, --sqlite-path <path>, or --postgres-url <url>"
+            "smsg db migrate requires --config <path>, --sqlite-path <path>, --postgres-url <url>, or SMSG_POSTGRES_URL"
         );
     };
 

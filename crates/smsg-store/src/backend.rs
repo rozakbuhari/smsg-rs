@@ -206,14 +206,14 @@ impl DlrStore for AnyDlrStore {
         }
     }
 
-    async fn on_receipt(
+    async fn on_receipt_outcome(
         &self,
         key: DlrKey,
         receipt: DlrReceiptRecord,
-    ) -> StoreResult<Option<DlrRegistration>> {
+    ) -> StoreResult<crate::traits::DlrReceiptOutcome> {
         match self {
-            Self::Standalone(s) => s.on_receipt(key, receipt).await,
-            Self::Cluster(c) => c.on_receipt(key, receipt).await,
+            Self::Standalone(s) => s.on_receipt_outcome(key, receipt).await,
+            Self::Cluster(c) => c.on_receipt_outcome(key, receipt).await,
         }
     }
 

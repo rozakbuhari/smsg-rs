@@ -245,6 +245,180 @@ pub(crate) struct IngressContext<'a> {
     pub telemetry: &'a Arc<GatewayTelemetry>,
 }
 
+/// Owned clone of [`IngressContext`] used when spawning cancellation-safe idempotent submissions.
+struct OwnedIngressContext {
+    config: EngineConfig,
+    snapshots: Arc<SnapshotStore>,
+    message_log: Arc<AnyMessageLog>,
+    ledger: Arc<AnyLedger>,
+    config_store: Arc<AnyConfigStore>,
+    auth_cache: Arc<AuthCache>,
+    connectors: Arc<ConnectorManager>,
+    interceptor_client: Arc<InterceptorClient>,
+    rate_limiters: Arc<UserRateLimiters>,
+    cdr: Arc<CdrPipeline>,
+    idempotency_cache: Arc<IdempotencyCache>,
+    api_key_debouncer: ApiKeyTouchDebouncer,
+    telemetry: Arc<GatewayTelemetry>,
+}
+
+impl OwnedIngressContext {
+    fn from_ref(ctx: &IngressContext<'_>) -> Self {
+        Self {
+            config: ctx.config.clone(),
+            snapshots: Arc::clone(ctx.snapshots),
+            message_log: Arc::clone(ctx.message_log),
+            ledger: Arc::clone(ctx.ledger),
+            config_store: Arc::clone(ctx.config_store),
+            auth_cache: Arc::clone(ctx.auth_cache),
+            connectors: Arc::clone(ctx.connectors),
+            interceptor_client: Arc::clone(ctx.interceptor_client),
+            rate_limiters: Arc::clone(ctx.rate_limiters),
+            cdr: Arc::clone(ctx.cdr),
+            idempotency_cache: Arc::clone(ctx.idempotency_cache),
+            api_key_debouncer: ctx.api_key_debouncer.clone(),
+            telemetry: Arc::clone(ctx.telemetry),
+        }
+    }
+
+    fn as_ref(&self) -> IngressContext<'_> {
+        IngressContext {
+            config: &self.config,
+            snapshots: &self.snapshots,
+            message_log: &self.message_log,
+            ledger: &self.ledger,
+            config_store: &self.config_store,
+            auth_cache: &self.auth_cache,
+            connectors: &self.connectors,
+            interceptor_client: &self.interceptor_client,
+            rate_limiters: &self.rate_limiters,
+            cdr: &self.cdr,
+            idempotency_cache: &self.idempotency_cache,
+            api_key_debouncer: &self.api_key_debouncer,
+            telemetry: &self.telemetry,
+        }
+    }
+}
+
+/// Computes a canonical 32-byte BLAKE3 fingerprint of a normalized MT submission request so
+/// reusing an `idempotency_key` with different parameters is rejected with `409 Conflict`.
+fn compute_idempotency_fingerprint(
+    req: &MtSubmitRequest,
+    norm: &NormalizedMt,
+    source_addr: &str,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    let feed_str = |h: &mut blake3::Hasher, s: &str| {
+        h.update(&(s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    let feed_opt_str = |h: &mut blake3::Hasher, opt: Option<&str>| match opt {
+        Some(s) => {
+            h.update(&[1]);
+            feed_str(h, s);
+        }
+        None => {
+            h.update(&[0]);
+        }
+    };
+    let feed_opt_u8 = |h: &mut blake3::Hasher, opt: Option<u8>| match opt {
+        Some(v) => {
+            h.update(&[1, v]);
+        }
+        None => {
+            h.update(&[0]);
+        }
+    };
+
+    feed_str(&mut hasher, source_addr);
+    feed_str(&mut hasher, req.destination_addr.as_str());
+    hasher.update(&(norm.encoded_body.len() as u64).to_le_bytes());
+    hasher.update(&norm.encoded_body);
+    hasher.update(&[norm.coding, norm.priority, norm.registered_delivery]);
+    feed_opt_u8(&mut hasher, req.esm_class);
+    feed_opt_u8(&mut hasher, req.protocol_id);
+    feed_opt_u8(&mut hasher, req.replace_if_present_flag);
+    feed_opt_u8(&mut hasher, req.sm_default_msg_id);
+    feed_opt_u8(&mut hasher, req.source_addr_ton);
+    feed_opt_u8(&mut hasher, req.source_addr_npi);
+    feed_opt_u8(&mut hasher, req.dest_addr_ton);
+    feed_opt_u8(&mut hasher, req.dest_addr_npi);
+    feed_opt_str(&mut hasher, req.validity_period.as_deref());
+    feed_opt_str(&mut hasher, req.schedule_delivery_time.as_deref());
+    feed_opt_str(&mut hasher, req.service_type.as_deref());
+    hasher.update(&(req.tags.len() as u64).to_le_bytes());
+    for tag in &req.tags {
+        feed_str(&mut hasher, tag.as_str());
+    }
+    hasher.update(&(req.custom_tlvs.len() as u64).to_le_bytes());
+    for tlv in &req.custom_tlvs {
+        hasher.update(&tlv.tag.to_le_bytes());
+        feed_str(&mut hasher, &format!("{:?}", tlv.value));
+    }
+    match &norm.http_dlr {
+        Some((url, method, level)) => {
+            hasher.update(&[1]);
+            feed_str(&mut hasher, url.as_str());
+            feed_str(&mut hasher, &format!("{method:?}"));
+            feed_str(&mut hasher, &format!("{level:?}"));
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Drop guard that automatically rolls back a reserved ledger charge on tokio if the enclosing
+/// future is cancelled between `reserve_charge` and `append_ingress` completion.
+struct ChargeReservationGuard {
+    ledger: Arc<AnyLedger>,
+    uid: Uid,
+    reservation: Option<ChargeReservation>,
+}
+
+impl ChargeReservationGuard {
+    fn new(ledger: Arc<AnyLedger>, uid: Uid, reservation: Option<ChargeReservation>) -> Self {
+        Self {
+            ledger,
+            uid,
+            reservation,
+        }
+    }
+
+    fn token(&self) -> Option<smsg_store::ChargeToken> {
+        self.reservation.as_ref().map(|r| r.token.clone())
+    }
+
+    fn take(&mut self) -> Option<ChargeReservation> {
+        self.reservation.take()
+    }
+
+    fn disarm(&mut self) {
+        self.reservation = None;
+    }
+}
+
+impl Drop for ChargeReservationGuard {
+    fn drop(&mut self) {
+        if let Some(res) = self.reservation.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let ledger = Arc::clone(&self.ledger);
+            let uid = self.uid.clone();
+            handle.spawn(async move {
+                if let Err(abort_err) = ledger.abort_charge(res).await {
+                    warn!(
+                        uid = %uid,
+                        error = %abort_err,
+                        "failed to abort ledger charge after ingress cancellation"
+                    );
+                }
+            });
+        }
+    }
+}
+
 /// Executes the **9-step Jasmin-compatible MT submission pipeline**.
 pub(crate) async fn execute_submit_mt(
     ctx: &IngressContext<'_>,
@@ -303,13 +477,18 @@ async fn execute_submit_mt_inner(
     // ── Step 4b: Single-flight idempotency deduplication (after auth & request validation) ──
     if let Some(idem_key) = req.idempotency_key.clone() {
         let uid = user.uid.clone();
+        let fingerprint = compute_idempotency_fingerprint(&req, &norm, source_addr.as_str());
+        let owned_ctx = OwnedIngressContext::from_ref(ctx);
+        let snap_owned = Arc::clone(&snapshot);
+        let user_owned = user.clone();
         let (entry, replayed) = ctx
             .idempotency_cache
-            .get_or_try_execute(uid, idem_key, || {
+            .get_or_try_execute(uid, idem_key, fingerprint, move || async move {
+                let ctx_ref = owned_ctx.as_ref();
                 execute_submit_mt_after_validation(
-                    ctx,
-                    &snapshot,
-                    user,
+                    &ctx_ref,
+                    &snap_owned,
+                    &user_owned,
                     source,
                     req,
                     norm,
@@ -318,6 +497,7 @@ async fn execute_submit_mt_inner(
                     source_addr,
                     traceparent,
                 )
+                .await
             })
             .await?;
         if replayed {
@@ -564,6 +744,8 @@ async fn execute_submit_mt_after_validation(
     };
     let bill = calculate_bill(route.rate, &quotas, parts_count as u64, billing_enabled);
     let reservation = reserve_charge(ctx.ledger, &user.uid, &bill).await?;
+    let mut charge_guard =
+        ChargeReservationGuard::new(Arc::clone(ctx.ledger), user.uid.clone(), reservation);
 
     // ── Step 9: MessageLog::append_ingress (abort charge on Err!) ──
     let msg_id = Uuid::now_v7();
@@ -668,7 +850,7 @@ async fn execute_submit_mt_after_validation(
     let env = IngressEnvelope {
         parent_msg_id: msg_id,
         parts,
-        charge: reservation.as_ref().map(|r| r.token.clone()),
+        charge: charge_guard.token(),
         dlr_origin,
     };
 
@@ -676,7 +858,7 @@ async fn execute_submit_mt_after_validation(
     let append_res = ctx.message_log.append_ingress(env).await;
     ctx.telemetry.wal_fsync_latency.observe(wal_start.elapsed());
     if let Err(err) = append_res {
-        if let Some(res) = reservation
+        if let Some(res) = charge_guard.take()
             && let Err(abort_err) = ctx.ledger.abort_charge(res).await
         {
             warn!(uid = %user.uid, error = %abort_err, "failed to abort ledger charge after WAL error");
@@ -688,6 +870,7 @@ async fn execute_submit_mt_after_validation(
             other => GatewayError::Internal(format!("failed to persist MT message: {other}")),
         });
     }
+    charge_guard.disarm();
 
     ctx.connectors.notify_egress(&cid);
 
@@ -739,7 +922,7 @@ pub(crate) async fn execute_check_rate(
     req: MtSubmitRequest,
 ) -> Result<RateCheckResult, GatewayError> {
     let snapshot = ctx.snapshots.load_full();
-    let user = authenticate_user(ctx, &snapshot, &req, None).await?;
+    let user = authenticate_user(ctx, &snapshot, &req, Some("rate:read")).await?;
     if !user.mt.authorizations.http_rate {
         return Err(GatewayError::Authorization(
             "Not allowed to check rate".into(),
@@ -863,7 +1046,7 @@ pub(crate) async fn execute_get_balance_req(
     req: &MtSubmitRequest,
 ) -> Result<BalanceResult, GatewayError> {
     let snapshot = ctx.snapshots.load_full();
-    let user = authenticate_user(ctx, &snapshot, req, None).await?;
+    let user = authenticate_user(ctx, &snapshot, req, Some("balance:read")).await?;
     if !user.mt.authorizations.http_balance {
         return Err(GatewayError::Authorization(
             "Not allowed to check balance".into(),
@@ -1004,6 +1187,14 @@ async fn authenticate_user<'a>(
             }
         }
     };
+
+    if let Some(ip) = req.peer_ip
+        && !user.smpps.is_ip_allowed(ip)
+    {
+        return Err(GatewayError::Authorization(
+            "client IP not in user ip_allowlist".into(),
+        ));
+    }
 
     if success.needs_md5_upgrade && user.password.is_legacy_md5() {
         schedule_md5_upgrade(

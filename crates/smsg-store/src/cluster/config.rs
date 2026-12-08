@@ -167,6 +167,10 @@ impl ConfigStore for ClusterConfigStore {
 
     async fn delete_group(&self, gid: &Gid) -> StoreResult<bool> {
         let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM api_keys WHERE uid IN (SELECT uid FROM users WHERE gid = $1)")
+            .bind(gid.as_str())
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM users WHERE gid = $1")
             .bind(gid.as_str())
             .execute(&mut *tx)
@@ -259,13 +263,32 @@ impl ConfigStore for ClusterConfigStore {
     }
 
     async fn delete_user(&self, uid: &Uid) -> StoreResult<bool> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM api_keys WHERE uid = $1")
+            .bind(uid.as_str())
+            .execute(&mut *tx)
+            .await?;
         let res = sqlx::query("DELETE FROM users WHERE uid = $1")
             .bind(uid.as_str())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         let deleted = res.rows_affected() > 0;
-        if deleted {
-            self.bump_version_and_notify().await?;
+        let new_version = if deleted {
+            let row = sqlx::query(
+                "INSERT INTO cluster_meta (key, version) VALUES ($1, 1)
+                 ON CONFLICT (key) DO UPDATE SET version = cluster_meta.version + 1
+                 RETURNING version",
+            )
+            .bind(CONFIG_META_KEY)
+            .fetch_one(&mut *tx)
+            .await?;
+            Some(row.try_get::<i64, _>(0)?)
+        } else {
+            None
+        };
+        tx.commit().await?;
+        if let Some(version) = new_version {
+            self.publish_change(version).await?;
         }
         Ok(deleted)
     }

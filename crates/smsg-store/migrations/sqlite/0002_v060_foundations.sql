@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS api_keys (
     key_id TEXT PRIMARY KEY NOT NULL,
     key_prefix TEXT NOT NULL UNIQUE,
     key_hash TEXT NOT NULL,
-    uid TEXT NOT NULL,
+    uid TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
     name TEXT NOT NULL,
     scopes_json TEXT NOT NULL DEFAULT '[]',
     created_at BIGINT NOT NULL,

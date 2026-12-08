@@ -9,6 +9,8 @@
 //! - [`admin_router`]: Admin REST API (`127.0.0.1:8991`) — constant-time Bearer auth +
 //!   full CRUD for groups, users, API keys, quotas, connectors, filters, routes, interceptors, stats.
 
+#![recursion_limit = "256"]
+
 pub mod admin;
 pub mod legacy;
 pub mod openapi;
@@ -137,10 +139,13 @@ pub(crate) fn http_extra_stats(engine: &Arc<GatewayEngine>) -> Arc<HttpExtraStat
 pub(crate) async fn readyz_response(engine: &GatewayEngine) -> Response {
     let (status, body) = match engine.readiness_check().await {
         Ok(()) => (StatusCode::OK, serde_json::json!({ "status": "ok" })),
-        Err(reason) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            serde_json::json!({ "status": "not_ready", "error": reason }),
-        ),
+        Err(reason) => {
+            tracing::warn!(error = %reason, "/readyz readiness check failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({ "status": "not_ready", "error": "service not ready" }),
+            )
+        }
     };
     let mut resp = (status, body.to_string()).into_response();
     resp.headers_mut().insert(

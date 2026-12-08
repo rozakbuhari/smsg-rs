@@ -240,6 +240,31 @@ pub struct DlrReceiptRecord {
     pub is_final: bool,
 }
 
+/// Typed outcome of [`DlrStore::on_receipt_outcome`] distinguishing genuine correlation matches
+/// from early receipts stashed ahead of `submit_sm_resp`, duplicate terminal receipts, and expired
+/// registrations so telemetry counters do not double-count early DLRs as misses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DlrReceiptOutcome {
+    /// Receipt correlated to an active registration.
+    Matched(Box<DlrRegistration>),
+    /// Receipt arrived before `submit_sm_resp` and was stashed for replay on registration.
+    StashedEarly,
+    /// Duplicate receipt for an already-dispatched terminal DLR.
+    Duplicate,
+    /// Registration existed but had already expired.
+    Expired,
+}
+
+impl DlrReceiptOutcome {
+    /// Extracts the matched registration, if any.
+    pub fn into_matched(self) -> Option<DlrRegistration> {
+        match self {
+            Self::Matched(reg) => Some(*reg),
+            Self::StashedEarly | Self::Duplicate | Self::Expired => None,
+        }
+    }
+}
+
 /// Input specification for charging a user's balance and/or SMS count quota.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChargeSpec {
@@ -470,7 +495,19 @@ pub trait DlrStore: Send + Sync + 'static {
         &self,
         key: DlrKey,
         receipt: DlrReceiptRecord,
-    ) -> impl Future<Output = StoreResult<Option<DlrRegistration>>> + Send;
+    ) -> impl Future<Output = StoreResult<Option<DlrRegistration>>> + Send {
+        async move {
+            self.on_receipt_outcome(key, receipt)
+                .await
+                .map(DlrReceiptOutcome::into_matched)
+        }
+    }
+
+    fn on_receipt_outcome(
+        &self,
+        key: DlrKey,
+        receipt: DlrReceiptRecord,
+    ) -> impl Future<Output = StoreResult<DlrReceiptOutcome>> + Send;
 
     fn register_pending_msg(
         &self,

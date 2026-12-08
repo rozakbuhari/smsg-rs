@@ -190,12 +190,13 @@ pub fn decode_frame_annotated(raw: &[u8]) -> AnnotatedPdu {
     };
 
     if command_id.is_response() && !command_status.is_ok() && cur.is_empty() {
-        out.pdu = Some(Pdu::new(header, PduBody::Empty));
         if truncated_frame {
             out.parse_error = Some(format!(
                 "truncated PDU: command_length declares {cmd_len} bytes, but only {} bytes available",
                 raw.len()
             ));
+        } else {
+            out.pdu = Some(Pdu::new(header, PduBody::Empty));
         }
         return out;
     }

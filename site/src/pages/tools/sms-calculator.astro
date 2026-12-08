@@ -1675,7 +1675,10 @@ const defaultSms =
       split_method: currentSplit,
       nli_table: (optNli?.value as AnalyzeSmsOptions['nli_table']) ?? 'none',
       cost_per_segment: Number.isFinite(cps) && cps >= 0 ? cps : 0,
-      monthly_volume: Number.isFinite(vol) && vol >= 0 ? vol : 0,
+      monthly_volume:
+        Number.isFinite(vol) && vol >= 0
+          ? Math.min(Math.floor(vol), Number.MAX_SAFE_INTEGER)
+          : 0,
     };
 
     try {

@@ -996,32 +996,39 @@ impl From<&DeliverSm> for WireDeliverSm {
     }
 }
 
-impl From<WireDeliverSm> for DeliverSm {
-    fn from(w: WireDeliverSm) -> Self {
-        Self {
+impl TryFrom<WireDeliverSm> for DeliverSm {
+    type Error = String;
+
+    fn try_from(w: WireDeliverSm) -> Result<Self, Self::Error> {
+        let to_u8 = |v: u32, name: &str| {
+            u8::try_from(v).map_err(|_| format!("WireDeliverSm.{name} out of u8 range: {v}"))
+        };
+        let mut tlvs = Vec::with_capacity(w.tlvs.len());
+        for t in w.tlvs {
+            let tag = u16::try_from(t.tag)
+                .map_err(|_| format!("WireDeliverSm TLV tag out of u16 range: {}", t.tag))?;
+            tlvs.push(Tlv::new(tag, t.value));
+        }
+        Ok(Self {
             service_type: CompactString::from(w.service_type),
-            source_addr_ton: w.source_addr_ton as u8,
-            source_addr_npi: w.source_addr_npi as u8,
+            source_addr_ton: to_u8(w.source_addr_ton, "source_addr_ton")?,
+            source_addr_npi: to_u8(w.source_addr_npi, "source_addr_npi")?,
             source_addr: CompactString::from(w.source_addr),
-            dest_addr_ton: w.dest_addr_ton as u8,
-            dest_addr_npi: w.dest_addr_npi as u8,
+            dest_addr_ton: to_u8(w.dest_addr_ton, "dest_addr_ton")?,
+            dest_addr_npi: to_u8(w.dest_addr_npi, "dest_addr_npi")?,
             destination_addr: CompactString::from(w.destination_addr),
-            esm_class: w.esm_class as u8,
-            protocol_id: w.protocol_id as u8,
-            priority_flag: w.priority_flag as u8,
+            esm_class: to_u8(w.esm_class, "esm_class")?,
+            protocol_id: to_u8(w.protocol_id, "protocol_id")?,
+            priority_flag: to_u8(w.priority_flag, "priority_flag")?,
             schedule_delivery_time: CompactString::from(w.schedule_delivery_time),
             validity_period: CompactString::from(w.validity_period),
-            registered_delivery: w.registered_delivery as u8,
-            replace_if_present_flag: w.replace_if_present_flag as u8,
-            data_coding: w.data_coding as u8,
-            sm_default_msg_id: w.sm_default_msg_id as u8,
+            registered_delivery: to_u8(w.registered_delivery, "registered_delivery")?,
+            replace_if_present_flag: to_u8(w.replace_if_present_flag, "replace_if_present_flag")?,
+            data_coding: to_u8(w.data_coding, "data_coding")?,
+            sm_default_msg_id: to_u8(w.sm_default_msg_id, "sm_default_msg_id")?,
             short_message: w.short_message,
-            tlvs: w
-                .tlvs
-                .into_iter()
-                .map(|t| Tlv::new(t.tag as u16, t.value))
-                .collect(),
-        }
+            tlvs,
+        })
     }
 }
 
@@ -1077,25 +1084,32 @@ impl From<&DataSm> for WireDataSm {
     }
 }
 
-impl From<WireDataSm> for DataSm {
-    fn from(w: WireDataSm) -> Self {
-        Self {
-            service_type: CompactString::from(w.service_type),
-            source_addr_ton: w.source_addr_ton as u8,
-            source_addr_npi: w.source_addr_npi as u8,
-            source_addr: CompactString::from(w.source_addr),
-            dest_addr_ton: w.dest_addr_ton as u8,
-            dest_addr_npi: w.dest_addr_npi as u8,
-            destination_addr: CompactString::from(w.destination_addr),
-            esm_class: w.esm_class as u8,
-            registered_delivery: w.registered_delivery as u8,
-            data_coding: w.data_coding as u8,
-            tlvs: w
-                .tlvs
-                .into_iter()
-                .map(|t| Tlv::new(t.tag as u16, t.value))
-                .collect(),
+impl TryFrom<WireDataSm> for DataSm {
+    type Error = String;
+
+    fn try_from(w: WireDataSm) -> Result<Self, Self::Error> {
+        let to_u8 = |v: u32, name: &str| {
+            u8::try_from(v).map_err(|_| format!("WireDataSm.{name} out of u8 range: {v}"))
+        };
+        let mut tlvs = Vec::with_capacity(w.tlvs.len());
+        for t in w.tlvs {
+            let tag = u16::try_from(t.tag)
+                .map_err(|_| format!("WireDataSm TLV tag out of u16 range: {}", t.tag))?;
+            tlvs.push(Tlv::new(tag, t.value));
         }
+        Ok(Self {
+            service_type: CompactString::from(w.service_type),
+            source_addr_ton: to_u8(w.source_addr_ton, "source_addr_ton")?,
+            source_addr_npi: to_u8(w.source_addr_npi, "source_addr_npi")?,
+            source_addr: CompactString::from(w.source_addr),
+            dest_addr_ton: to_u8(w.dest_addr_ton, "dest_addr_ton")?,
+            dest_addr_npi: to_u8(w.dest_addr_npi, "dest_addr_npi")?,
+            destination_addr: CompactString::from(w.destination_addr),
+            esm_class: to_u8(w.esm_class, "esm_class")?,
+            registered_delivery: to_u8(w.registered_delivery, "registered_delivery")?,
+            data_coding: to_u8(w.data_coding, "data_coding")?,
+            tlvs,
+        })
     }
 }
 
@@ -1118,11 +1132,11 @@ fn encode_wire_esme_pdu(pdu: WireEsmePduKind) -> Bytes {
     Bytes::from(encode_framed(MAGIC_ESME_PDU, WIRE_VERSION_ESME_PDU, &env))
 }
 
-fn decode_wire_esme_pdu(payload: &[u8]) -> Result<WireEsmePduKind, String> {
-    let env: WireEsmePduEnvelope =
-        decode_framed(MAGIC_ESME_PDU, WIRE_VERSION_ESME_PDU, payload).map_err(|e| e.to_string())?;
-    env.pdu
-        .ok_or_else(|| "missing WireEsmePduEnvelope pdu variant".to_owned())
+fn decode_wire_esme_pdu(payload: &[u8]) -> Result<WireEsmePduKind, smsg_store::StoreError> {
+    let env: WireEsmePduEnvelope = decode_framed(MAGIC_ESME_PDU, WIRE_VERSION_ESME_PDU, payload)?;
+    env.pdu.ok_or_else(|| {
+        smsg_store::StoreError::Codec("missing WireEsmePduEnvelope pdu variant".to_owned())
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1205,21 +1219,42 @@ impl ClusterEsmeRouter {
     ) -> Result<Arc<Self>, GatewayError> {
         let replicas = stream_replicas.max(1);
         let presence_ttl = Duration::from_secs(lease_ttl_secs.max(10));
-        let stream = jetstream
-            .get_or_create_stream(stream::Config {
-                name: ESME_DELIVER_STREAM_NAME.to_string(),
-                subjects: vec!["smsg.esme.deliver.>".to_string()],
-                retention: RetentionPolicy::WorkQueue,
-                storage: StorageType::File,
-                num_replicas: replicas,
-                duplicate_window: Duration::from_secs(120),
-                max_age: ESME_DELIVER_MAX_AGE,
-                ..Default::default()
-            })
+        let desired = stream::Config {
+            name: ESME_DELIVER_STREAM_NAME.to_string(),
+            subjects: vec!["smsg.esme.deliver.>".to_string()],
+            retention: RetentionPolicy::WorkQueue,
+            storage: StorageType::File,
+            num_replicas: replicas,
+            duplicate_window: Duration::from_secs(120),
+            max_age: ESME_DELIVER_MAX_AGE,
+            ..Default::default()
+        };
+        let mut stream = jetstream
+            .get_or_create_stream(desired.clone())
             .await
             .map_err(|e| {
                 GatewayError::Internal(format!("ensure {ESME_DELIVER_STREAM_NAME} stream: {e}"))
             })?;
+        let cur = &stream.cached_info().config;
+        if cur.max_age != desired.max_age || cur.num_replicas != desired.num_replicas {
+            let mut updated = cur.clone();
+            updated.max_age = desired.max_age;
+            updated.num_replicas = desired.num_replicas;
+            match jetstream.update_stream(updated).await {
+                Ok(_) => {
+                    if let Ok(refreshed) = jetstream.get_stream(ESME_DELIVER_STREAM_NAME).await {
+                        stream = refreshed;
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        stream = ESME_DELIVER_STREAM_NAME,
+                        error = %err,
+                        "failed to reconcile ESME deliver stream config; continuing with existing stream"
+                    );
+                }
+            }
+        }
 
         let binds_kv = ensure_kv_bucket(
             &jetstream,
@@ -1635,13 +1670,22 @@ impl ClusterEsmeRouter {
             };
 
             if let Err(err) = check_schema_version_header(msg.headers.as_ref(), SCHEMA_VERSION_V1) {
-                warn!(system_id, error = %err, "unsupported ESME schema version in JetStream; terminating");
-                let _ = msg.ack_with(AckKind::Term).await;
+                warn!(system_id, error = %err, "unsupported ESME schema version in JetStream; NAKing with delay for newer pod");
+                let _ = msg
+                    .ack_with(AckKind::Nak(Some(Duration::from_secs(2))))
+                    .await;
                 continue;
             }
 
             let wire = match decode_wire_esme_pdu(&msg.payload) {
                 Ok(w) => w,
+                Err(smsg_store::StoreError::UnsupportedSchemaVersion(err)) => {
+                    warn!(system_id, error = %err, "unsupported ESME wire version in JetStream; NAKing with delay for newer pod");
+                    let _ = msg
+                        .ack_with(AckKind::Nak(Some(Duration::from_secs(2))))
+                        .await;
+                    continue;
+                }
                 Err(err) => {
                     warn!(system_id, error = %err, "corrupt ESME payload in JetStream; terminating");
                     let _ = msg.ack_with(AckKind::Term).await;
@@ -1650,16 +1694,30 @@ impl ClusterEsmeRouter {
             };
 
             let deliver_res = match wire {
-                WireEsmePduKind::DeliverSm(w) => {
-                    self.smpp_registry
-                        .deliver_to_user(system_id, DeliverSm::from(w), Duration::from_secs(30))
-                        .await
-                }
-                WireEsmePduKind::DataSm(w) => {
-                    self.smpp_registry
-                        .deliver_data_sm(system_id, DataSm::from(w), Duration::from_secs(30))
-                        .await
-                }
+                WireEsmePduKind::DeliverSm(w) => match DeliverSm::try_from(w) {
+                    Ok(pdu) => {
+                        self.smpp_registry
+                            .deliver_to_user(system_id, pdu, Duration::from_secs(30))
+                            .await
+                    }
+                    Err(err) => {
+                        warn!(system_id, error = %err, "invalid WireDeliverSm field range; terminating");
+                        let _ = msg.ack_with(AckKind::Term).await;
+                        continue;
+                    }
+                },
+                WireEsmePduKind::DataSm(w) => match DataSm::try_from(w) {
+                    Ok(pdu) => {
+                        self.smpp_registry
+                            .deliver_data_sm(system_id, pdu, Duration::from_secs(30))
+                            .await
+                    }
+                    Err(err) => {
+                        warn!(system_id, error = %err, "invalid WireDataSm field range; terminating");
+                        let _ = msg.ack_with(AckKind::Term).await;
+                        continue;
+                    }
+                },
             };
 
             match deliver_res {
@@ -1755,6 +1813,9 @@ fn decode_cluster_mo_segments(bytes: &[u8]) -> Result<ClusterMoSegments, String>
         decode_framed(MAGIC_MO_REASSEMBLY, WIRE_VERSION_MO_REASSEMBLY, bytes)
             .map_err(|e| e.to_string())?;
     let total = u8::try_from(wire.total).map_err(|_| format!("invalid MO total {}", wire.total))?;
+    if total == 0 {
+        return Err("invalid MO total 0".into());
+    }
     let locking = u8::try_from(wire.nli_locking)
         .ok()
         .and_then(NationalLanguage::from_u8)
@@ -1765,9 +1826,11 @@ fn decode_cluster_mo_segments(bytes: &[u8]) -> Result<ClusterMoSegments, String>
         .unwrap_or(NationalLanguage::Default);
     let mut parts = BTreeMap::new();
     for p in wire.parts {
-        if let Ok(seq) = u8::try_from(p.seq) {
-            parts.insert(seq, p.data);
+        let seq = u8::try_from(p.seq).map_err(|_| format!("invalid MO part seq {}", p.seq))?;
+        if seq == 0 || seq > total {
+            return Err(format!("MO part seq {seq} out of range 1..={total}"));
         }
+        parts.insert(seq, p.data);
     }
     Ok(ClusterMoSegments {
         total,
@@ -1883,7 +1946,7 @@ impl ClusterMoReassembler {
             }
             state.parts.insert(hdr.seq, slice.to_vec());
 
-            if state.parts.len() >= hdr.total as usize {
+            if (1..=hdr.total).all(|i| state.parts.contains_key(&i)) {
                 // Claim completion via CAS delete if an entry already existed in KV so only one
                 // node emits the assembled MO even if final segments arrive concurrently.
                 if let Some(rev) = prev_rev {
@@ -1974,7 +2037,7 @@ mod wire_tests {
         append_unknown_proto_field(&mut extended, 99, b"future_esme_field");
         match decode_wire_esme_pdu(&extended).unwrap() {
             WireEsmePduKind::DeliverSm(w) => {
-                let decoded = DeliverSm::from(w);
+                let decoded = DeliverSm::try_from(w).unwrap();
                 assert_eq!(decoded.source_addr, deliver.source_addr);
                 assert_eq!(decoded.short_message, deliver.short_message);
                 assert_eq!(decoded.tlvs.len(), 1);
@@ -2003,7 +2066,7 @@ mod wire_tests {
         assert_eq!(&encoded_data[..5], b"SMDP\x02");
         match decode_wire_esme_pdu(&encoded_data).unwrap() {
             WireEsmePduKind::DataSm(w) => {
-                let decoded = DataSm::from(w);
+                let decoded = DataSm::try_from(w).unwrap();
                 assert_eq!(decoded.destination_addr, data.destination_addr);
                 assert_eq!(decoded.tlvs.len(), 1);
             }
@@ -2014,7 +2077,10 @@ mod wire_tests {
         future[4] = 3;
         let err = decode_wire_esme_pdu(&future).unwrap_err();
         assert!(
-            err.contains("unsupported SMDP wire schema version 3"),
+            matches!(err, smsg_store::StoreError::UnsupportedSchemaVersion(_))
+                && err
+                    .to_string()
+                    .contains("unsupported SMDP wire schema version 3"),
             "unexpected error: {err}"
         );
     }

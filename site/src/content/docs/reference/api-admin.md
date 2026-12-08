@@ -44,7 +44,7 @@ Matching origins receive `Access-Control-Allow-Methods: GET, POST, PATCH, PUT, D
 | **Interceptors** | `GET/POST /admin/interceptors/mt`, `DELETE /admin/interceptors/mt/{order}`, `GET/POST /admin/interceptors/mo`, `DELETE /admin/interceptors/mo/{order}` |
 | **CDR Logs & Analytics** | `GET /admin/logs`, `GET /admin/analytics/summary`, `GET /admin/analytics/daily` |
 | **Live Stats** | `GET /admin/stats`, `GET /admin/stats/users`, `GET /admin/stats/users/{uid}`, `GET /admin/stats/connectors/{cid}`, `GET /admin/stats/smpps` |
-| **Operations** | `GET /admin/audit`, `GET /admin/cluster`, `GET/DELETE /admin/dlq`, `POST /admin/dlq/{id}/replay`, `POST /admin/tls/reload`, `GET /openapi.json` |
+| **Operations** | `GET /admin/audit`, `GET /admin/cluster`, `GET/DELETE /admin/dlq`, `POST /admin/dlq/{id}/replay`, `POST /admin/tls/reload` (OpenAPI 3.1.0 is served on the REST/v2 `:1402` listener at `GET /openapi.json` and `GET /v2/openapi.json`) |
 
 ---
 

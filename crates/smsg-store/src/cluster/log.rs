@@ -494,7 +494,30 @@ async fn ensure_and_reconcile_stream(
         || cur.max_age != desired.max_age
         || cur.num_replicas != desired.num_replicas
     {
-        match jetstream.update_stream(desired).await {
+        // Clone the live stream config and mutate only the reconciled fields so operator-managed
+        // stream options (e.g. compression, placement, mirror/sources) are preserved.
+        let mut updated = cur.clone();
+        updated.max_bytes = desired.max_bytes;
+        updated.max_messages = desired.max_messages;
+        updated.max_age = desired.max_age;
+        updated.num_replicas = desired.num_replicas;
+
+        let update_res = match jetstream.update_stream(updated.clone()).await {
+            Ok(info) => Ok(info),
+            Err(err) if updated.max_bytes > 0 && is_insufficient_storage_err(&err) => {
+                warn!(
+                    stream = %name,
+                    requested_max_bytes = updated.max_bytes,
+                    error = %err,
+                    "NATS JetStream storage limit is smaller than requested max_bytes during stream reconciliation; retrying with server-bounded max_bytes (-1)"
+                );
+                updated.max_bytes = -1;
+                jetstream.update_stream(updated).await
+            }
+            Err(err) => Err(err),
+        };
+
+        match update_res {
             Ok(_) => {
                 if let Ok(refreshed) = jetstream.get_stream(&name).await {
                     return Ok(refreshed);
@@ -1086,8 +1109,10 @@ impl MessageLog for ClusterMessageLog {
             let attempts = compute_cluster_attempts(delivered, base_attempts);
 
             if let Err(e) = check_schema_version_header(msg.headers.as_ref(), SCHEMA_VERSION_V1) {
-                warn!(partition = ?key, error = %e, "unsupported MT schema version in JetStream; terminating");
-                let _ = msg.ack_with(AckKind::Term).await;
+                warn!(partition = ?key, error = %e, "unsupported MT schema version in JetStream; NAKing with delay for newer pod");
+                let _ = msg
+                    .ack_with(AckKind::Nak(Some(Duration::from_secs(2))))
+                    .await;
                 continue;
             }
 
@@ -1100,6 +1125,13 @@ impl MessageLog for ClusterMessageLog {
             if is_multipart {
                 let mut envelope = match ClusterMultipartEnvelope::decode_wire(&msg.payload) {
                     Ok(env) => env,
+                    Err(StoreError::UnsupportedSchemaVersion(e)) => {
+                        warn!(partition = ?key, error = %e, "unsupported multipart MT wire version in JetStream; NAKing with delay for newer pod");
+                        let _ = msg
+                            .ack_with(AckKind::Nak(Some(Duration::from_secs(2))))
+                            .await;
+                        continue;
+                    }
                     Err(e) => {
                         warn!(partition = ?key, error = %e, "corrupt multipart MT envelope in JetStream; terminating");
                         let _ = msg.ack_with(AckKind::Term).await;
@@ -1163,6 +1195,13 @@ impl MessageLog for ClusterMessageLog {
 
             let mut payload = match ClusterQueuePayload::decode_wire(&msg.payload) {
                 Ok(p) => p,
+                Err(StoreError::UnsupportedSchemaVersion(e)) => {
+                    warn!(partition = ?key, error = %e, "unsupported MT wire version in JetStream; NAKing with delay for newer pod");
+                    let _ = msg
+                        .ack_with(AckKind::Nak(Some(Duration::from_secs(2))))
+                        .await;
+                    continue;
+                }
                 Err(e) => {
                     warn!(partition = ?key, error = %e, "corrupt MT payload in JetStream; terminating");
                     let _ = msg.ack_with(AckKind::Term).await;
@@ -1520,6 +1559,7 @@ impl MessageLog for ClusterMessageLog {
             }
         };
 
+        check_schema_version_header(Some(&raw.headers), SCHEMA_VERSION_V1)?;
         let mut payload = ClusterQueuePayload::decode_wire(&raw.payload)?;
 
         // Refresh `created_at` and shift `expires_at` so age/validity-expired messages

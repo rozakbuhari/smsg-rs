@@ -59,13 +59,9 @@ pub fn redact_nats_url(raw: &str) -> String {
     }
 }
 
-/// Redacts embedded credentials from a database URL or libpq keyword-value connection string
-/// (`postgres://user:pass@host/db?password=...` or `host=... password=...`) so passwords are never
-/// printed to stdout, stderr, or logs.
-pub fn redact_db_url(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.contains("://") {
-        let authority_redacted = redact_nats_url(trimmed);
+fn redact_single_url_token(token: &str) -> String {
+    if token.contains("://") {
+        let authority_redacted = redact_nats_url(token);
         if let Some(q_idx) = authority_redacted.find('?') {
             let (before_q, after_q) = authority_redacted.split_at(q_idx + 1);
             let (query, frag) = match after_q.find('#') {
@@ -83,6 +79,44 @@ pub fn redact_db_url(raw: &str) -> String {
             return format!("{before_q}{redacted_query}{frag}");
         }
         return authority_redacted;
+    }
+    token.to_owned()
+}
+
+/// Redacts embedded credentials from one or more database URLs or libpq keyword-value connection
+/// strings (`postgres://user:pass@host/db?password=...` or `host=... password=...`) so passwords
+/// are never printed to stdout, stderr, or logs.
+pub fn redact_db_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains("://") {
+        // Redact every URL token and any libpq `password=...` tokens even inside multi-URL
+        // error strings.
+        let mut out = String::with_capacity(trimmed.len());
+        let bytes = trimmed.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_whitespace() {
+                out.push(bytes[i] as char);
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let tok = &trimmed[start..i];
+            if tok.contains("://") {
+                out.push_str(&redact_single_url_token(tok));
+            } else if let Some((k, _)) = tok.split_once('=')
+                && k.eq_ignore_ascii_case("password")
+            {
+                out.push_str(k);
+                out.push_str("=***");
+            } else {
+                out.push_str(tok);
+            }
+        }
+        return out;
     }
 
     if trimmed.contains('@') && !trimmed.contains(' ') {
@@ -1623,6 +1657,36 @@ impl AppConfig {
                     bail!(
                         "[cluster].nats_username and [cluster].nats_password must both be set when using NATS user/password auth"
                     );
+                }
+                if cluster.stream_replicas == 0 {
+                    bail!("[cluster].stream_replicas must be >= 1");
+                }
+                if cluster.lease_ttl_secs == 0 {
+                    bail!("[cluster].lease_ttl_secs must be >= 1");
+                }
+                if cluster.lease_renew_secs == 0
+                    || cluster.lease_renew_secs >= cluster.lease_ttl_secs
+                {
+                    bail!(
+                        "[cluster].lease_renew_secs ({}) must be >= 1 and strictly less than [cluster].lease_ttl_secs ({})",
+                        cluster.lease_renew_secs,
+                        cluster.lease_ttl_secs
+                    );
+                }
+                if !cluster.self_fence_secs.is_finite() || cluster.self_fence_secs <= 0.0 {
+                    bail!("[cluster].self_fence_secs must be finite and > 0");
+                }
+                if !cluster.credit_lease_chunk.is_finite() || cluster.credit_lease_chunk <= 0.0 {
+                    bail!("[cluster].credit_lease_chunk must be finite and > 0");
+                }
+                if cluster.credit_lease_ttl_secs == 0 {
+                    bail!("[cluster].credit_lease_ttl_secs must be >= 1");
+                }
+                if cluster.dlr_ttl_hours == 0 {
+                    bail!("[cluster].dlr_ttl_hours must be >= 1");
+                }
+                if cluster.dlr_pending_ttl_hours == 0 {
+                    bail!("[cluster].dlr_pending_ttl_hours must be >= 1");
                 }
                 if cluster.pg_max_connections == 0 {
                     bail!("[cluster].pg_max_connections must be >= 1");

@@ -17,11 +17,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check WASM target (smsg-wasm)
+        run: cargo check -p smsg-wasm --target wasm32-unknown-unknown
       - name: Cargo Deny (licenses, advisories, bans)
         uses: EmbarkStudios/cargo-deny-action@v2
 

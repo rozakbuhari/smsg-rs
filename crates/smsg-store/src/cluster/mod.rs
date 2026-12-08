@@ -95,8 +95,22 @@ fn default_pg_max_connections() -> u32 {
     32
 }
 
+fn redact_url_userinfo(raw: &str) -> String {
+    let Some(scheme_end) = raw.find("://") else {
+        return raw.to_owned();
+    };
+    let rest = &raw[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if let Some(at) = authority.rfind('@') {
+        format!("{}://[REDACTED]@{}", &raw[..scheme_end], &rest[at + 1..])
+    } else {
+        raw.to_owned()
+    }
+}
+
 /// Configuration for the distributed NATS JetStream + PostgreSQL cluster backend.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClusterStoreConfig {
     pub node_id: CompactString,
     pub nats_urls: Vec<String>,
@@ -134,6 +148,36 @@ pub struct ClusterStoreConfig {
     /// Maximum concurrent PostgreSQL connections in the cluster pool (default: 32).
     #[serde(default = "default_pg_max_connections")]
     pub pg_max_connections: u32,
+}
+
+impl fmt::Debug for ClusterStoreConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_nats: Vec<String> = self
+            .nats_urls
+            .iter()
+            .map(|u| redact_url_userinfo(u))
+            .collect();
+        f.debug_struct("ClusterStoreConfig")
+            .field("node_id", &self.node_id)
+            .field("nats_urls", &redacted_nats)
+            .field("postgres_url", &redact_url_userinfo(&self.postgres_url))
+            .field("stream_replicas", &self.stream_replicas)
+            .field("lease_ttl_secs", &self.lease_ttl_secs)
+            .field("lease_renew_secs", &self.lease_renew_secs)
+            .field("self_fence_secs", &self.self_fence_secs)
+            .field("credit_lease_chunk", &self.credit_lease_chunk)
+            .field("credit_lease_ttl_secs", &self.credit_lease_ttl_secs)
+            .field("mt_stream_max_bytes", &self.mt_stream_max_bytes)
+            .field("mt_stream_max_msgs", &self.mt_stream_max_msgs)
+            .field("mt_stream_max_age_secs", &self.mt_stream_max_age_secs)
+            .field("dlq_stream_max_bytes", &self.dlq_stream_max_bytes)
+            .field("dlq_stream_max_msgs", &self.dlq_stream_max_msgs)
+            .field("dlq_stream_max_age_secs", &self.dlq_stream_max_age_secs)
+            .field("dlr_ttl_hours", &self.dlr_ttl_hours)
+            .field("dlr_pending_ttl_hours", &self.dlr_pending_ttl_hours)
+            .field("pg_max_connections", &self.pg_max_connections)
+            .finish()
+    }
 }
 
 impl Default for ClusterStoreConfig {

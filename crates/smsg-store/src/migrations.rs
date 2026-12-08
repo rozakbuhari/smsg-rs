@@ -4,7 +4,7 @@ use crate::error::{StoreError, StoreResult};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{PgPool, Row, SqlitePool};
+use sqlx::{Connection, PgPool, Row, SqlitePool};
 use std::path::Path;
 use std::time::Duration;
 use tracing::warn;
@@ -20,20 +20,40 @@ static POSTGRES_MIGRATOR: Migrator = sqlx::migrate!("./migrations/postgres");
 /// Pre-existing v0.5.3 SQLite databases (without `_sqlx_migrations`) are upgraded cleanly in-place
 /// with zero data loss.
 pub async fn run_sqlite_migrations(pool: &SqlitePool) -> StoreResult<()> {
-    // Handle pre-0.5.3 SQLite `user_quotas` tables that predate the `lease_seq` column.
-    let cols = sqlx::query("PRAGMA table_info(user_quotas)")
-        .fetch_all(pool)
-        .await?;
-    if !cols.is_empty() {
-        let has_lease_seq = cols
-            .iter()
-            .any(|row| row.try_get::<String, _>(1).is_ok_and(|c| c == "lease_seq"));
-        if !has_lease_seq {
-            sqlx::query("ALTER TABLE user_quotas ADD COLUMN lease_seq INTEGER NOT NULL DEFAULT 0")
-                .execute(pool)
+    // Serialize the pre-0.5.3 SQLite `user_quotas.lease_seq` compatibility check/ALTER under a
+    // SQLite write lock (`BEGIN IMMEDIATE`) so concurrent processes cannot race on `ALTER TABLE`.
+    let mut conn = pool.acquire().await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+    let compat_res: StoreResult<()> = async {
+        let cols = sqlx::query("PRAGMA table_info(user_quotas)")
+            .fetch_all(&mut *conn)
+            .await?;
+        if !cols.is_empty() {
+            let has_lease_seq = cols
+                .iter()
+                .any(|row| row.try_get::<String, _>(1).is_ok_and(|c| c == "lease_seq"));
+            if !has_lease_seq {
+                sqlx::query(
+                    "ALTER TABLE user_quotas ADD COLUMN lease_seq INTEGER NOT NULL DEFAULT 0",
+                )
+                .execute(&mut *conn)
                 .await?;
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    match compat_res {
+        Ok(()) => {
+            sqlx::query("COMMIT").execute(&mut *conn).await?;
+        }
+        Err(err) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            return Err(err);
         }
     }
+    drop(conn);
 
     SQLITE_MIGRATOR
         .run(pool)
@@ -63,20 +83,25 @@ pub async fn run_sqlite_migrations_at_path(path: impl AsRef<Path>) -> StoreResul
 }
 
 /// Runs all pending numbered PostgreSQL migrations against an open [`PgPool`], serialized by a
-/// session-level PostgreSQL advisory lock (`7382910451234567`) that is always unlocked on exit
-/// (including error paths) so concurrent K8s pod boots never race DDL.
+/// session-level PostgreSQL advisory lock (`7382910451234567`) on a detached connection that is
+/// always closed on exit (including cancellation or unlock error paths) so session locks can
+/// never leak onto a recycled pool connection.
 pub async fn run_postgres_migrations(pool: &PgPool) -> StoreResult<()> {
-    let mut conn = pool.acquire().await?;
-    sqlx::query("SELECT pg_advisory_lock($1)")
+    let mut conn = pool.acquire().await?.detach();
+    let lock_res = sqlx::query("SELECT pg_advisory_lock($1)")
         .bind(PG_MIGRATION_ADVISORY_LOCK_KEY)
-        .execute(&mut *conn)
-        .await?;
+        .execute(&mut conn)
+        .await;
+    if let Err(err) = lock_res {
+        let _ = conn.close().await;
+        return Err(err.into());
+    }
 
-    let res = POSTGRES_MIGRATOR.run(&mut *conn).await;
+    let res = POSTGRES_MIGRATOR.run(&mut conn).await;
 
     if let Err(unlock_err) = sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(PG_MIGRATION_ADVISORY_LOCK_KEY)
-        .execute(&mut *conn)
+        .execute(&mut conn)
         .await
     {
         warn!(
@@ -85,6 +110,8 @@ pub async fn run_postgres_migrations(pool: &PgPool) -> StoreResult<()> {
             "failed to release PostgreSQL migration advisory lock"
         );
     }
+
+    let _ = conn.close().await;
 
     res.map_err(|e| StoreError::Internal(format!("postgres migration failed: {e}")))?;
     Ok(())

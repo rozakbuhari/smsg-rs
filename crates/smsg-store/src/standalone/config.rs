@@ -152,6 +152,10 @@ impl ConfigStore for StandaloneConfigStore {
 
     async fn delete_group(&self, gid: &Gid) -> StoreResult<bool> {
         let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM api_keys WHERE uid IN (SELECT uid FROM users WHERE gid = ?1)")
+            .bind(gid.as_str())
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM users WHERE gid = ?1")
             .bind(gid.as_str())
             .execute(&mut *tx)
@@ -226,10 +230,16 @@ impl ConfigStore for StandaloneConfigStore {
     }
 
     async fn delete_user(&self, uid: &Uid) -> StoreResult<bool> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM api_keys WHERE uid = ?1")
+            .bind(uid.as_str())
+            .execute(&mut *tx)
+            .await?;
         let res = sqlx::query("DELETE FROM users WHERE uid = ?1")
             .bind(uid.as_str())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 

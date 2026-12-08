@@ -430,25 +430,44 @@
       },
       "DlqEntry": {
         "properties": {
+          "attempts": {
+            "minimum": 0,
+            "type": "integer"
+          },
           "cid": {
             "type": "string"
           },
-          "created_at": {
+          "dead_lettered_at": {
             "format": "date-time",
+            "type": "string"
+          },
+          "destination_addr": {
             "type": "string"
           },
           "id": {
             "type": "string"
           },
+          "parent_msg_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "part_no": {
+            "minimum": 1,
+            "type": "integer"
+          },
           "reason": {
             "type": "string"
+          },
+          "total_parts": {
+            "minimum": 1,
+            "type": "integer"
           }
         },
         "required": [
           "id",
           "cid",
           "reason",
-          "created_at"
+          "dead_lettered_at"
         ],
         "type": "object"
       },
@@ -490,17 +509,14 @@
           "fid": {
             "type": "string"
           },
-          "kind": {
-            "type": "string"
-          },
-          "payload_json": {
-            "type": "string"
+          "filter": {
+            "description": "Tagged FilterDef object (e.g. {\"DestinationAddr\": \"^62\"}).",
+            "type": "object"
           }
         },
         "required": [
           "fid",
-          "kind",
-          "payload_json"
+          "filter"
         ],
         "type": "object"
       },
@@ -668,6 +684,57 @@
         ],
         "type": "object"
       },
+      "MoRoute": {
+        "properties": {
+          "filters": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "description": "Externally-tagged MoRouteKind object (e.g. {\"Static\": {\"cid\": \"http-mo\"}}).",
+            "type": "object"
+          },
+          "order": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "order",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "MtRoute": {
+        "properties": {
+          "filters": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "description": "Externally-tagged MtRouteKind object (e.g. {\"Static\": {\"cid\": \"smpp-1\"}}).",
+            "type": "object"
+          },
+          "order": {
+            "type": "integer"
+          },
+          "rate": {
+            "description": "Per-segment unit rate in signed int64 micros (1_000_000 = 1.000000).",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "order",
+          "kind"
+        ],
+        "type": "object"
+      },
       "ProblemDetails": {
         "description": "RFC 9457 Problem Details error object returned with Content-Type: application/problem+json.",
         "properties": {
@@ -719,6 +786,116 @@
           "detail"
         ],
         "type": "object"
+      },
+      "QuotaOp": {
+        "description": "Externally-tagged quota mutation operation (monetary amounts are signed int64 micros).",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "SetBalance": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "SetBalance"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "AdjustBalance": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "AdjustBalance"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "SetSmsCount": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "SetSmsCount"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "AdjustSmsCount": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "AdjustSmsCount"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "SetEarlyPercent": {
+                "maximum": 100,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "SetEarlyPercent"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "SetHttpThroughput": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "SetHttpThroughput"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "SetSmppsThroughput": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "SetSmppsThroughput"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "RateCheckRequest": {
         "properties": {
@@ -822,22 +999,7 @@
         "type": "object"
       },
       "RouteRecord": {
-        "properties": {
-          "kind": {
-            "type": "string"
-          },
-          "order": {
-            "type": "integer"
-          },
-          "rate": {
-            "type": "number"
-          }
-        },
-        "required": [
-          "order",
-          "kind"
-        ],
-        "type": "object"
+        "$ref": "#/components/schemas/MtRoute"
       },
       "RouteTestRequest": {
         "properties": {
@@ -1123,38 +1285,45 @@
         "type": "object"
       },
       "UserQuotasUpdate": {
+        "description": "Single QuotaOp or array of QuotaOp mutations applied atomically.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/QuotaOp"
+          },
+          {
+            "items": {
+              "$ref": "#/components/schemas/QuotaOp"
+            },
+            "type": "array"
+          }
+        ]
+      },
+      "UserUpsertRequest": {
         "properties": {
-          "balance_add": {
-            "type": "number"
+          "enabled": {
+            "default": true,
+            "type": "boolean"
           },
-          "balance_set": {
-            "type": [
-              "number",
-              "null"
-            ]
+          "gid": {
+            "type": "string"
           },
-          "http_throughput": {
-            "type": [
-              "number",
-              "null"
-            ]
+          "password": {
+            "description": "Plaintext password (hashed server-side with Argon2id) or pre-hashed PHC string.",
+            "type": "string"
           },
-          "smpps_throughput": {
-            "type": [
-              "number",
-              "null"
-            ]
+          "uid": {
+            "type": "string"
           },
-          "sms_count_add": {
-            "type": "integer"
-          },
-          "sms_count_set": {
-            "type": [
-              "integer",
-              "null"
-            ]
+          "username": {
+            "type": "string"
           }
         },
+        "required": [
+          "uid",
+          "gid",
+          "username",
+          "password"
+        ],
         "type": "object"
       }
     },
@@ -1501,6 +1670,19 @@
     "/admin/audit": {
       "get": {
         "operationId": "adminListAuditEvents",
+        "parameters": [
+          {
+            "description": "Maximum number of recent audit events to return (default 100).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -2987,7 +3169,7 @@
               "application/json": {
                 "schema": {
                   "items": {
-                    "$ref": "#/components/schemas/RouteRecord"
+                    "$ref": "#/components/schemas/MoRoute"
                   },
                   "type": "array"
                 }
@@ -3012,7 +3194,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/RouteRecord"
+                "$ref": "#/components/schemas/MoRoute"
               }
             }
           },
@@ -3023,7 +3205,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RouteRecord"
+                  "$ref": "#/components/schemas/MoRoute"
                 }
               }
             },
@@ -3103,7 +3285,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RouteRecord"
+                  "$ref": "#/components/schemas/MoRoute"
                 }
               }
             },
@@ -3280,7 +3462,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RouteRecord"
+                  "$ref": "#/components/schemas/MtRoute"
                 }
               }
             },
@@ -3566,6 +3748,17 @@
     "/admin/users": {
       "get": {
         "operationId": "adminListUsers",
+        "parameters": [
+          {
+            "description": "Optional group ID filter.",
+            "in": "query",
+            "name": "gid",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -3607,7 +3800,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/User"
+                "$ref": "#/components/schemas/UserUpsertRequest"
               }
             }
           },

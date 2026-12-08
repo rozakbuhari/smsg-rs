@@ -149,6 +149,23 @@ impl Default for LiveDlrCache {
     }
 }
 
+/// Monotonic severity rank for message status aggregation:
+/// - `1`: non-terminal / intermediate (`SUBMITTED`, `ENROUTE`, `ACCEPTD`, `SCHEDULED`)
+/// - `2`: terminal success (`DELIVRD`)
+/// - `3`: terminal failure (`UNDELIV`, `EXPIRED`, `REJECTD`, `DELETED`, `UNKNOWN`, `DEAD_LETTER`, `FAILED`, `SKIPPED`)
+///
+/// Ensures intermediate DLRs never downgrade terminal states and multipart failure parts are not
+/// clobbered by another part's `DELIVRD`/`ENROUTE` receipt.
+pub(crate) fn status_monotonic_rank(status: &str) -> u8 {
+    match status.to_ascii_uppercase().as_str() {
+        "UNDELIV" | "EXPIRED" | "REJECTD" | "DELETED" | "UNKNOWN" | "DEAD_LETTER" | "FAILED"
+        | "SKIPPED" => 3,
+        "DELIVRD" => 2,
+        "ENROUTE" | "ACCEPTD" | "SCHEDULED" | "SUBMITTED" => 1,
+        _ => 0,
+    }
+}
+
 impl LiveDlrCache {
     pub(crate) fn new() -> Self {
         Self {
@@ -166,6 +183,16 @@ impl LiveDlrCache {
         err: Option<CompactString>,
         received_at: DateTime<Utc>,
     ) {
+        let incoming_rank = status_monotonic_rank(status.as_str());
+        if let Some(existing) = self.entries.get(&msg_id) {
+            let existing_rank = status_monotonic_rank(existing.status.as_str());
+            if existing_rank > incoming_rank {
+                return;
+            }
+            if existing_rank == incoming_rank && existing.received_at > received_at {
+                return;
+            }
+        }
         self.entries.insert(
             msg_id,
             LiveDlrState {
@@ -352,8 +379,11 @@ pub(crate) async fn handle_inbound_dlr_with_ctx<D: DlrStore>(
     };
 
     let key = DlrKey::new(cid.clone(), canonical_id.clone());
-    match dlr_store.on_receipt(key.clone(), receipt.clone()).await {
-        Ok(Some(reg)) => {
+    match dlr_store
+        .on_receipt_outcome(key.clone(), receipt.clone())
+        .await
+    {
+        Ok(smsg_store::DlrReceiptOutcome::Matched(reg)) => {
             if let Some(ctx) = dispatch_ctx {
                 let now = Utc::now();
                 ctx.telemetry
@@ -389,20 +419,40 @@ pub(crate) async fn handle_inbound_dlr_with_ctx<D: DlrStore>(
             )
             .await;
         }
-        Ok(None) => {
+        Ok(smsg_store::DlrReceiptOutcome::StashedEarly) => {
             if let Some(ctx) = dispatch_ctx {
-                ctx.telemetry.dlr_miss_total.fetch_add(1, Ordering::Relaxed);
+                // Early DLRs are stashed ahead of `submit_sm_resp` and will be counted as
+                // `dlr_early_total` + `dlr_matched_total` when replayed; do not count as a miss.
                 ctx.tlv_stash.insert(key, extra_tlvs, is_intermediate);
             }
             debug!(
                 cid = %cid,
                 smsc_id = %canonical_id,
                 stat = %receipt.stat,
-                "stashed early DLR or ignored already-dispatched receipt"
+                "stashed early DLR ahead of submit_sm_resp"
+            );
+        }
+        Ok(smsg_store::DlrReceiptOutcome::Duplicate) => {
+            debug!(
+                cid = %cid,
+                smsc_id = %canonical_id,
+                stat = %receipt.stat,
+                "ignored duplicate terminal DLR receipt"
+            );
+        }
+        Ok(smsg_store::DlrReceiptOutcome::Expired) => {
+            if let Some(ctx) = dispatch_ctx {
+                ctx.telemetry.dlr_miss_total.fetch_add(1, Ordering::Relaxed);
+            }
+            debug!(
+                cid = %cid,
+                smsc_id = %canonical_id,
+                stat = %receipt.stat,
+                "DLR registration expired before receipt arrived"
             );
         }
         Err(err) => {
-            warn!(cid = %cid, smsc_id = %canonical_id, error = %err, "DlrStore::on_receipt failed");
+            warn!(cid = %cid, smsc_id = %canonical_id, error = %err, "DlrStore::on_receipt_outcome failed");
         }
     }
 }

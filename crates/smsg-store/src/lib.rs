@@ -27,11 +27,11 @@ pub use standalone::{
 pub use traits::{
     ApiKeyRecord, BillingEvent, CdrAnalyticsFilter, CdrAnalyticsSummary, CdrBatchOp, CdrStore,
     ChargeReservation, ChargeSpec, ChargeToken, ConfigStore, DailyCdrStats, DlqEntry, DlrCdrMeta,
-    DlrKey, DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition,
-    EgressOutcome, FastCharge, FilterRecord, IngressEnvelope, InterceptorDirection,
-    InterceptorRecord, LeasedPart, Ledger, MessageLog, MoRouteRecord, MtPart, MtRouteRecord,
-    PartitionKey, QuotaOp, RecordId, RefundEvent, SubmitLogEntry, SubmitLogPage, SubmitLogQuery,
-    SubmitLogStatusUpdate, SubmitLogUpsert,
+    DlrKey, DlrOrigin, DlrReceiptOutcome, DlrReceiptRecord, DlrRegistration, DlrStore,
+    EgressDisposition, EgressOutcome, FastCharge, FilterRecord, IngressEnvelope,
+    InterceptorDirection, InterceptorRecord, LeasedPart, Ledger, MessageLog, MoRouteRecord, MtPart,
+    MtRouteRecord, PartitionKey, QuotaOp, RecordId, RefundEvent, SubmitLogEntry, SubmitLogPage,
+    SubmitLogQuery, SubmitLogStatusUpdate, SubmitLogUpsert,
 };
 
 #[cfg(test)]

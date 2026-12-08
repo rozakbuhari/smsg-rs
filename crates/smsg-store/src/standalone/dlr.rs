@@ -264,6 +264,7 @@ impl StandaloneDlrStore {
         now_unix: i64,
     ) -> StoreResult<Option<DlrRegistration>> {
         self.on_receipt_inner(key, receipt, now_unix.div_euclid(3600), now_unix)
+            .map(crate::traits::DlrReceiptOutcome::into_matched)
     }
 
     fn current_hour() -> i64 {
@@ -420,7 +421,8 @@ impl StandaloneDlrStore {
         receipt: DlrReceiptRecord,
         now_hour: i64,
         now_unix: i64,
-    ) -> StoreResult<Option<DlrRegistration>> {
+    ) -> StoreResult<crate::traits::DlrReceiptOutcome> {
+        use crate::traits::DlrReceiptOutcome;
         let key_bytes = Self::encode_key(&key);
         let _guard = self.shards[Self::shard_for(&key)].lock();
 
@@ -430,7 +432,7 @@ impl StandaloneDlrStore {
                 ..
             }) => {
                 // Duplicate carrier `deliver_sm` after terminal DLR: suppress without resurrecting.
-                Ok(None)
+                Ok(DlrReceiptOutcome::Duplicate)
             }
             Some(CachedDlrEntry {
                 hour_bucket,
@@ -439,13 +441,13 @@ impl StandaloneDlrStore {
                 if stored.is_expired(now_unix) {
                     let target_hour = hour_bucket.max(now_hour);
                     self.write_entry(key, &key_bytes, target_hour, DlrEntry::Dispatched)?;
-                    return Ok(None);
+                    return Ok(DlrReceiptOutcome::Expired);
                 }
                 if receipt.is_final {
                     let target_hour = hour_bucket.max(now_hour);
                     self.write_entry(key, &key_bytes, target_hour, DlrEntry::Dispatched)?;
                 }
-                Ok(Some(stored.reg))
+                Ok(DlrReceiptOutcome::Matched(Box::new(stored.reg)))
             }
             Some(CachedDlrEntry {
                 hour_bucket,
@@ -461,7 +463,7 @@ impl StandaloneDlrStore {
                     target_hour,
                     DlrEntry::EarlyReceipts(receipts),
                 )?;
-                Ok(None)
+                Ok(DlrReceiptOutcome::StashedEarly)
             }
             None => {
                 self.write_entry(
@@ -470,7 +472,7 @@ impl StandaloneDlrStore {
                     now_hour,
                     DlrEntry::EarlyReceipts(smallvec![receipt]),
                 )?;
-                Ok(None)
+                Ok(DlrReceiptOutcome::StashedEarly)
             }
         }
     }
@@ -493,11 +495,11 @@ impl DlrStore for StandaloneDlrStore {
         self.on_submit_resp_inner(key, reg, now.div_euclid(3600), now)
     }
 
-    async fn on_receipt(
+    async fn on_receipt_outcome(
         &self,
         key: DlrKey,
         receipt: DlrReceiptRecord,
-    ) -> StoreResult<Option<DlrRegistration>> {
+    ) -> StoreResult<crate::traits::DlrReceiptOutcome> {
         let now = Utc::now().timestamp();
         self.on_receipt_inner(key, receipt, now.div_euclid(3600), now)
     }

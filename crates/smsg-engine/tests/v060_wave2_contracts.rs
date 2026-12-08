@@ -416,11 +416,23 @@ async fn api_key_lifecycle_auth_scopes_revocation_expiry_and_submit_integration(
         .create_api_key(
             &uid,
             "prod-sender".to_owned(),
-            vec!["messages:write".to_owned(), "messages:read".to_owned()],
+            vec![
+                "messages:write".to_owned(),
+                "messages:read".to_owned(),
+                "balance:read".to_owned(),
+                "rate:read".to_owned(),
+            ],
             Some(Utc::now().timestamp() + 3600),
         )
         .await
         .expect("create_api_key");
+
+    // Whitespace-only scope entries must be rejected (never silently stripped into wildcard `[]`).
+    let blank_scope_err = engine
+        .create_api_key(&uid, "bad-scope".to_owned(), vec!["   ".to_owned()], None)
+        .await
+        .expect_err("whitespace-only scope must fail");
+    assert!(matches!(blank_scope_err, GatewayError::Validation(_)));
 
     assert!(is_api_key_token(&full_key));
     assert!(full_key.starts_with(API_KEY_PREFIX));
@@ -528,7 +540,7 @@ async fn api_key_lifecycle_auth_scopes_revocation_expiry_and_submit_integration(
         .expect("authorize_http_bulk_with_api_key");
     assert_eq!(bulk_uid, uid);
 
-    // 7. Read-only key cannot submit_mt (requires "messages:write").
+    // 7. Read-only key cannot submit_mt (requires "messages:write"), check_rate ("rate:read"), or get_balance ("balance:read").
     let (_ro_rec, ro_key) = engine
         .create_api_key(
             &uid,
@@ -538,6 +550,34 @@ async fn api_key_lifecycle_auth_scopes_revocation_expiry_and_submit_integration(
         )
         .await
         .expect("create read-only key");
+    let ro_rate_err = engine
+        .check_rate(MtSubmitRequest {
+            api_key: Some(CompactString::new(&ro_key)),
+            peer_ip: Some(allowed_ip),
+            destination_addr: CompactString::new("628123456789"),
+            content: Some("Rate via read-only key".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("check_rate must require rate:read scope");
+    assert!(matches!(ro_rate_err, GatewayError::Authorization(_)));
+    let ro_bal_err = engine
+        .get_balance_with_api_key(&ro_key, Some(allowed_ip))
+        .await
+        .expect_err("get_balance_with_api_key must require balance:read scope");
+    assert!(matches!(ro_bal_err, GatewayError::Authorization(_)));
+
+    // 7b. Basic Auth also enforces user's ip_allowlist.
+    let basic_ip_err = engine
+        .get_balance("apiuser", "pw", Some(denied_ip))
+        .await
+        .expect_err("Basic Auth from disallowed IP must fail");
+    assert!(matches!(basic_ip_err, GatewayError::Authorization(_)));
+    let basic_ok = engine
+        .get_balance("apiuser", "pw", Some(allowed_ip))
+        .await
+        .expect("Basic Auth from allowed IP must succeed");
+    assert_eq!(basic_ok.balance, Some(Money::from_f64_rounded(4.98)));
     let ro_err = engine
         .submit_mt(
             MtSource::Http,

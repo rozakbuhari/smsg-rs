@@ -44,10 +44,15 @@ pub struct IdempotencyEntry {
     pub unit_rate_micros: i64,
     pub short_circuit: bool,
     pub traceparent: Option<String>,
+    /// Canonical BLAKE3 fingerprint of the normalized submission payload, used to detect
+    /// accidental reuse of the same `idempotency_key` with different parameters (`409 Conflict`).
+    pub request_fingerprint: [u8; 32],
 }
 
-impl From<&MtSubmitResult> for IdempotencyEntry {
-    fn from(res: &MtSubmitResult) -> Self {
+impl IdempotencyEntry {
+    /// Builds an [`IdempotencyEntry`] from an accepted [`MtSubmitResult`] and its canonical
+    /// payload fingerprint.
+    pub fn from_submit_result(res: &MtSubmitResult, request_fingerprint: [u8; 32]) -> Self {
         Self {
             msg_id: res.msg_id,
             custom_message_id: res.custom_message_id.clone(),
@@ -55,11 +60,10 @@ impl From<&MtSubmitResult> for IdempotencyEntry {
             unit_rate_micros: res.unit_rate_micros,
             short_circuit: res.short_circuit,
             traceparent: res.traceparent.clone(),
+            request_fingerprint,
         }
     }
-}
 
-impl IdempotencyEntry {
     /// Materializes an [`MtSubmitResult`] from this cached entry with `idempotency_replayed` set.
     pub fn into_submit_result(self, idempotency_replayed: bool) -> MtSubmitResult {
         MtSubmitResult {
@@ -80,7 +84,11 @@ impl IdempotencyEntry {
 /// Concurrent identical submissions share one execution of the underlying submit future via
 /// `moka::future::Cache::try_get_with`: only the leader bills and enqueues the SMS, while waiters
 /// and subsequent retries receive the identical accepted [`IdempotencyEntry`] marked as replayed.
-/// Failed submissions (`Err(_)`) are never cached.
+///
+/// The leader lookup/execution runs inside a detached `tokio::spawn` task so a client disconnect
+/// mid-flight cannot cancel an in-progress commit or leave the cache unpopulated for retries.
+/// Failed submissions (`Err(_)`) are never cached. Reusing an `idempotency_key` with a different
+/// `request_fingerprint` returns `GatewayError::Conflict`.
 pub struct IdempotencyCache {
     enabled: bool,
     cache: Cache<(Uid, CompactString), IdempotencyEntry>,
@@ -107,36 +115,61 @@ impl IdempotencyCache {
     }
 
     /// Executes `f` at most once per `(uid, key)` within the TTL window, coalescing concurrent
-    /// in-flight callers.
+    /// in-flight callers and shielding the leader from client-side cancellation.
     ///
     /// Returns `Ok((entry, replayed))` where `replayed == false` for the leader that executed `f`
     /// and `replayed == true` for cache hits or coalesced concurrent waiters.
+    /// Returns `Err(GatewayError::Conflict(_))` if the cached entry's `request_fingerprint`
+    /// differs from `request_fingerprint`.
     pub async fn get_or_try_execute<F, Fut>(
         &self,
         uid: Uid,
         key: CompactString,
+        request_fingerprint: [u8; 32],
         f: F,
     ) -> Result<(IdempotencyEntry, bool), GatewayError>
     where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<MtSubmitResult, GatewayError>>,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<MtSubmitResult, GatewayError>> + Send + 'static,
     {
         if !self.enabled {
             let res = f().await?;
-            return Ok((IdempotencyEntry::from(&res), false));
+            return Ok((
+                IdempotencyEntry::from_submit_result(&res, request_fingerprint),
+                false,
+            ));
         }
 
+        let cache = self.cache.clone();
         let executed = Arc::new(AtomicBool::new(false));
         let executed_flag = Arc::clone(&executed);
-        let init = async move {
-            executed_flag.store(true, Ordering::Release);
-            let res = f().await?;
-            Ok::<IdempotencyEntry, GatewayError>(IdempotencyEntry::from(&res))
-        };
 
-        match self.cache.try_get_with((uid, key), init).await {
+        // Spawn so dropping the caller's future (e.g. HTTP/gRPC client timeout) cannot cancel
+        // Moka's single-flight init mid-commit and cause retries to double-bill/double-send.
+        let join_res = tokio::spawn(async move {
+            let init = async move {
+                executed_flag.store(true, Ordering::Release);
+                let res = f().await?;
+                Ok::<IdempotencyEntry, GatewayError>(IdempotencyEntry::from_submit_result(
+                    &res,
+                    request_fingerprint,
+                ))
+            };
+            cache.try_get_with((uid, key), init).await
+        })
+        .await;
+
+        let cache_res = join_res
+            .map_err(|e| GatewayError::Internal(format!("idempotency leader task failed: {e}")))?;
+
+        match cache_res {
             Ok(entry) => {
                 let replayed = !executed.load(Ordering::Acquire);
+                if entry.request_fingerprint != request_fingerprint {
+                    return Err(GatewayError::Conflict(
+                        "idempotency_key was already used with a different request payload".into(),
+                    ));
+                }
                 Ok((entry, replayed))
             }
             Err(arc_err) => Err((*arc_err).clone()),

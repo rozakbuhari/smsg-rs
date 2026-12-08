@@ -49,6 +49,9 @@ pub enum GatewayError {
     #[error("Validation error: {0}")]
     Validation(String),
 
+    #[error("Conflict: {0}")]
+    Conflict(String),
+
     #[error("User throughput exceeded")]
     ThroughputExceeded,
 
@@ -91,6 +94,7 @@ impl GatewayError {
             | Self::InvalidContent(_)
             | Self::Validation(_)
             | Self::InterceptorFailed(_) => StatusCode::BAD_REQUEST,
+            Self::Conflict(_) => StatusCode::CONFLICT,
             Self::RouteNotFound | Self::ConnectorNotFound => StatusCode::PRECONDITION_FAILED,
             Self::InterceptorUnavailable(_) | Self::QueueFull(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::InterceptorRejected { http_status, .. } => {
@@ -117,7 +121,7 @@ impl GatewayError {
             | Self::Charging(_)
             | Self::InterceptorUnavailable(_)
             | Self::InterceptorFailed(_) => smpp_status::ESME_RSYSERR,
-            Self::Validation(_) => smpp_status::ESME_RX_T_APPN,
+            Self::Validation(_) | Self::Conflict(_) => smpp_status::ESME_RX_T_APPN,
             Self::ThroughputExceeded => smpp_status::ESME_RTHROTTLED,
             Self::QueueFull(_) => smpp_status::ESME_RMSGQFUL,
             Self::ConnectorNotFound => smpp_status::ESME_RSUBMITFAIL,

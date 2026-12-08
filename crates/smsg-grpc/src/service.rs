@@ -214,6 +214,14 @@ impl SmsgGatewayService {
                     }
                 };
 
+                if let Some(ip) = peer_ip
+                    && !user.smpps.is_ip_allowed(ip)
+                {
+                    return Err(GatewayError::Authorization(
+                        "client IP not in user ip_allowlist".into(),
+                    ));
+                }
+
                 Ok(success.uid)
             }
         }
@@ -402,8 +410,12 @@ pub fn gateway_error_to_status(err: GatewayError) -> Status {
         | GatewayError::InvalidContent(_)
         | GatewayError::InterceptorFailed(_)
         | GatewayError::InterceptorRejected { .. } => Status::invalid_argument(msg),
+        GatewayError::Conflict(_) => Status::already_exists(msg),
         GatewayError::InterceptorUnavailable(_) => Status::unavailable(msg),
-        GatewayError::Internal(_) => Status::internal(msg),
+        GatewayError::Internal(inner) => {
+            tracing::error!(error = %inner, "internal gateway error on gRPC v2 API");
+            Status::internal("Internal server error")
+        }
     }
 }
 
@@ -511,8 +523,14 @@ fn map_submit_request(
         .map(CompactString::from)
         .collect();
 
+    if req.content.is_some() && req.raw_content.is_some() {
+        return Err(GatewayError::Validation(
+            "cannot specify both content and raw_content simultaneously".into(),
+        ));
+    }
+
     let client_ref = (!req.client_ref.is_empty()).then(|| CompactString::from(req.client_ref));
-    let idempotency_key = req.idempotency_key.map(CompactString::from);
+    let idempotency_key = req.idempotency_key.map(|k| CompactString::from(k.trim()));
 
     let mut mt_req = MtSubmitRequest {
         peer_ip,
@@ -546,7 +564,14 @@ fn map_rate_request(
     req: RateRequest,
     auth: &GrpcAuth,
     peer_ip: Option<IpAddr>,
+    traceparent: Option<String>,
 ) -> Result<MtSubmitRequest, GatewayError> {
+    if req.content.is_some() && req.raw_content.is_some() {
+        return Err(GatewayError::Validation(
+            "cannot specify both content and raw_content simultaneously".into(),
+        ));
+    }
+
     let coding = req
         .coding
         .map(|c| {
@@ -582,6 +607,7 @@ fn map_rate_request(
             .validity_period_mins
             .map(|m| CompactString::from(m.to_string())),
         tags,
+        traceparent,
         ..Default::default()
     };
     apply_auth(&mut mt_req, auth);
@@ -592,11 +618,12 @@ async fn submit_to_ack(
     engine: &GatewayEngine,
     req: SubmitRequest,
     auth: &GrpcAuth,
+    authenticated_uid: Option<Uid>,
     peer_ip: Option<IpAddr>,
     traceparent: Option<String>,
 ) -> SubmitAck {
     let client_ref = req.client_ref.clone();
-    let mt_req = match map_submit_request(req, auth, peer_ip, traceparent) {
+    let mut mt_req = match map_submit_request(req, auth, peer_ip, traceparent) {
         Ok(r) => r,
         Err(err) => {
             return SubmitAck {
@@ -611,6 +638,11 @@ async fn submit_to_ack(
             };
         }
     };
+    if let Some(uid) = authenticated_uid {
+        mt_req.authenticated_uid = Some(uid);
+        mt_req.api_key = None;
+        mt_req.password = None;
+    }
 
     match engine.submit_mt(MtSource::Http, mt_req).await {
         Ok(res) => {
@@ -696,7 +728,8 @@ impl SmsgGateway for SmsgGatewayService {
                 &self.trusted_proxies,
             );
             let auth = extract_credentials(request.metadata())?;
-            let mt_req = map_rate_request(request.into_inner(), &auth, peer_ip)
+            let traceparent = extract_traceparent(request.metadata());
+            let mt_req = map_rate_request(request.into_inner(), &auth, peer_ip, traceparent)
                 .map_err(gateway_error_to_status)?;
             let rate = self
                 .engine
@@ -770,20 +803,18 @@ impl SmsgGateway for SmsgGatewayService {
 
             // Enforce authentication and `http_bulk` authorization ONCE upfront before
             // iterating items or spawning any work.
-            match &auth {
-                GrpcAuth::Basic { username, password } => {
-                    self.engine
-                        .authorize_http_bulk(username, password, peer_ip)
-                        .await
-                        .map_err(gateway_error_to_status)?;
-                }
-                GrpcAuth::ApiKey(token) => {
-                    self.engine
-                        .authorize_http_bulk_with_api_key(token, peer_ip)
-                        .await
-                        .map_err(gateway_error_to_status)?;
-                }
-            }
+            let authed_uid = match &auth {
+                GrpcAuth::Basic { username, password } => self
+                    .engine
+                    .authorize_http_bulk(username, password, peer_ip)
+                    .await
+                    .map_err(gateway_error_to_status)?,
+                GrpcAuth::ApiKey(token) => self
+                    .engine
+                    .authorize_http_bulk_with_api_key(token, peer_ip)
+                    .await
+                    .map_err(gateway_error_to_status)?,
+            };
 
             let messages = request.into_inner().messages;
             if messages.len() > self.max_batch_size {
@@ -801,10 +832,11 @@ impl SmsgGateway for SmsgGatewayService {
                 .map(|msg| {
                     let engine = Arc::clone(&engine);
                     let auth = Arc::clone(&auth_arc);
+                    let uid = authed_uid.clone();
                     let tp = traceparent.clone();
-                    async move { submit_to_ack(&engine, msg, &auth, peer_ip, tp).await }
+                    async move { submit_to_ack(&engine, msg, &auth, Some(uid), peer_ip, tp).await }
                 })
-                .buffer_unordered(DEFAULT_BATCH_CONCURRENCY)
+                .buffered(DEFAULT_BATCH_CONCURRENCY)
                 .collect()
                 .await;
 
@@ -892,7 +924,8 @@ impl SmsgGateway for SmsgGatewayService {
                             let tx = ack_tx.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                let ack = submit_to_ack(&engine, msg, &auth, peer_ip, tp).await;
+                                let ack =
+                                    submit_to_ack(&engine, msg, &auth, None, peer_ip, tp).await;
                                 let _ = tx.send(Ok(ack)).await;
                             });
                         }

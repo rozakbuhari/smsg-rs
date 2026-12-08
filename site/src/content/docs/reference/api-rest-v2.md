@@ -70,8 +70,10 @@ curl -s -X POST http://127.0.0.1:1402/secure/send \
 
 Pass `Idempotency-Key: <1..=128 printable ASCII chars>` as an HTTP header (or `idempotency_key` in the JSON body) on `POST /v2/messages` and `POST /v2/messages:batch`:
 
-- Retries carrying the same `(uid, idempotency_key)` within `[engine].idempotency_ttl_secs` (default `86400` s / 24 h) return the cached UUIDv7 `id`, `parts`, and `unit_rate_micros` with `"idempotency_replayed": true` — **never double-billing or dispatching duplicate SMS**.
+- Retries carrying the same `(uid, idempotency_key)` and identical request payload within `[engine].idempotency_ttl_secs` (default `86400` s / 24 h) return the cached UUIDv7 `id`, `parts`, and `unit_rate_micros` with `"idempotency_replayed": true` — **never double-billing or dispatching duplicate SMS**.
+- Reusing an `Idempotency-Key` with a different request payload (e.g. different destination, content, or DLR settings) returns `409 Conflict` (`"code": "CONFLICT"`).
 - On `POST /v2/messages:batch`, a top-level `Idempotency-Key` header automatically expands per item as `<key>:<index>` for any item that does not specify its own `idempotency_key`.
+- **Cluster Mode scope (`v0.6.0`):** `IdempotencyCache` is currently process-local (in-memory per gateway node). In active-active Cluster Mode, configure consistent routing / sticky sessions per client or key if cross-node retry deduplication is required; shared distributed idempotency storage is planned for `v0.7.0`.
 
 ### Single Message (`POST /v2/messages`)
 

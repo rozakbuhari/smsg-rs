@@ -318,11 +318,12 @@ impl DlrStore for ClusterDlrStore {
         )))
     }
 
-    async fn on_receipt(
+    async fn on_receipt_outcome(
         &self,
         key: DlrKey,
         receipt: DlrReceiptRecord,
-    ) -> StoreResult<Option<DlrRegistration>> {
+    ) -> StoreResult<crate::traits::DlrReceiptOutcome> {
+        use crate::traits::DlrReceiptOutcome;
         let kv_key = Self::encode_kv_key(&key);
         let now_unix = Utc::now().timestamp();
 
@@ -342,23 +343,23 @@ impl DlrStore for ClusterDlrStore {
             match current_state {
                 Some(DlrEntry::Dispatched) => {
                     // Terminal DLR already processed: suppress duplicate/late receipt.
-                    return Ok(None);
+                    return Ok(DlrReceiptOutcome::Duplicate);
                 }
                 Some(DlrEntry::Registered(stored)) => {
                     if stored.is_expired(now_unix) {
                         let encoded = DlrEntry::Dispatched.encode()?;
                         if self.cas_write(&kv_key, last_rev, encoded).await? {
-                            return Ok(None);
+                            return Ok(DlrReceiptOutcome::Expired);
                         }
                         continue;
                     }
                     if receipt.is_final {
                         let encoded = DlrEntry::Dispatched.encode()?;
                         if self.cas_write(&kv_key, last_rev, encoded).await? {
-                            return Ok(Some(stored.reg));
+                            return Ok(DlrReceiptOutcome::Matched(Box::new(stored.reg)));
                         }
                     } else {
-                        return Ok(Some(stored.reg));
+                        return Ok(DlrReceiptOutcome::Matched(Box::new(stored.reg)));
                     }
                 }
                 Some(DlrEntry::EarlyReceipts(mut receipts)) => {
@@ -367,13 +368,13 @@ impl DlrStore for ClusterDlrStore {
                     }
                     let encoded = DlrEntry::EarlyReceipts(receipts).encode()?;
                     if self.cas_write(&kv_key, last_rev, encoded).await? {
-                        return Ok(None);
+                        return Ok(DlrReceiptOutcome::StashedEarly);
                     }
                 }
                 None => {
                     let encoded = DlrEntry::EarlyReceipts(smallvec![receipt.clone()]).encode()?;
                     if self.cas_write(&kv_key, last_rev, encoded).await? {
-                        return Ok(None);
+                        return Ok(DlrReceiptOutcome::StashedEarly);
                     }
                 }
             }
@@ -417,9 +418,18 @@ impl DlrStore for ClusterDlrStore {
             return Ok(None);
         }
 
-        let _ = self.pending_kv.delete(&key).await;
-
+        // Decode BEFORE deleting so an unsupported future wire schema version is never
+        // destroyed by an older pod during a rolling upgrade, and delete with CAS revision
+        // so concurrent nodes cannot double-take the same pending origin.
         let pending = PendingOrigin::decode(&entry.value)?;
+        if self
+            .pending_kv
+            .delete_expect_revision(&key, Some(entry.revision))
+            .await
+            .is_err()
+        {
+            return Ok(None);
+        }
         if pending.expires_at < Utc::now() {
             return Ok(None);
         }

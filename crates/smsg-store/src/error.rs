@@ -15,6 +15,9 @@ pub enum StoreError {
     #[error("serialization error: {0}")]
     Codec(String),
 
+    #[error("unsupported wire schema version: {0}")]
+    UnsupportedSchemaVersion(String),
+
     #[error("gateway error: {0}")]
     Gateway(#[from] GatewayError),
 

@@ -708,6 +708,9 @@ fn build_admin_core_paths() -> Value {
                 "summary": "List all users (redacted)",
                 "tags": ["Admin Users & Groups"],
                 "security": admin_security(),
+                "parameters": [
+                    { "name": "gid", "in": "query", "required": false, "description": "Optional group ID filter.", "schema": { "type": "string" } }
+                ],
                 "responses": {
                     "200": {
                         "description": "Array of redacted users.",
@@ -723,7 +726,7 @@ fn build_admin_core_paths() -> Value {
                 "security": admin_security(),
                 "requestBody": {
                     "required": true,
-                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/User" } } }
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UserUpsertRequest" } } }
                 },
                 "responses": {
                     "200": { "description": "Upserted user.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/User" } } } },
@@ -1077,7 +1080,7 @@ fn build_admin_routing_and_obs_paths() -> Value {
                 "security": admin_security(),
                 "parameters": [{ "name": "order", "in": "path", "required": true, "schema": { "type": "integer" } }],
                 "responses": {
-                    "200": { "description": "MT route.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RouteRecord" } } } },
+                    "200": { "description": "MT route.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MtRoute" } } } },
                     "404": admin_error_response("Route not found")
                 }
             },
@@ -1099,15 +1102,15 @@ fn build_admin_routing_and_obs_paths() -> Value {
                 "summary": "List MO routes",
                 "tags": ["Admin Routing & Interceptors"],
                 "security": admin_security(),
-                "responses": { "200": { "description": "Array of MO routes.", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/RouteRecord" } } } } } }
+                "responses": { "200": { "description": "Array of MO routes.", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/MoRoute" } } } } } }
             },
             "post": {
                 "operationId": "adminUpsertMoRoute",
                 "summary": "Create or update an MO route",
                 "tags": ["Admin Routing & Interceptors"],
                 "security": admin_security(),
-                "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RouteRecord" } } } },
-                "responses": { "200": { "description": "Upserted MO route.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RouteRecord" } } } } }
+                "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MoRoute" } } } },
+                "responses": { "200": { "description": "Upserted MO route.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MoRoute" } } } } }
             },
             "delete": {
                 "operationId": "adminFlushMoRoutes",
@@ -1125,7 +1128,7 @@ fn build_admin_routing_and_obs_paths() -> Value {
                 "security": admin_security(),
                 "parameters": [{ "name": "order", "in": "path", "required": true, "schema": { "type": "integer" } }],
                 "responses": {
-                    "200": { "description": "MO route.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RouteRecord" } } } },
+                    "200": { "description": "MO route.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MoRoute" } } } },
                     "404": admin_error_response("Route not found")
                 }
             },
@@ -1222,6 +1225,9 @@ fn build_admin_routing_and_obs_paths() -> Value {
                 "summary": "Query recent admin audit events",
                 "tags": ["Admin Observability"],
                 "security": admin_security(),
+                "parameters": [
+                    { "name": "limit", "in": "query", "required": false, "description": "Maximum number of recent audit events to return (default 100).", "schema": { "type": "integer", "minimum": 1, "default": 100 } }
+                ],
                 "responses": {
                     "200": { "description": "Array of audit events.", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/AuditEvent" } } } } }
                 }
@@ -1672,12 +1678,17 @@ fn build_admin_schemas() -> Value {
         },
         "DlqEntry": {
             "type": "object",
-            "required": ["id", "cid", "reason", "created_at"],
+            "required": ["id", "cid", "reason", "dead_lettered_at"],
             "properties": {
                 "id": { "type": "string" },
                 "cid": { "type": "string" },
+                "parent_msg_id": { "type": "string", "format": "uuid" },
+                "part_no": { "type": "integer", "minimum": 1 },
+                "total_parts": { "type": "integer", "minimum": 1 },
+                "destination_addr": { "type": "string" },
                 "reason": { "type": "string" },
-                "created_at": { "type": "string", "format": "date-time" }
+                "attempts": { "type": "integer", "minimum": 0 },
+                "dead_lettered_at": { "type": "string", "format": "date-time" }
             }
         },
         "DlqReplayResponse": {
@@ -1714,16 +1725,35 @@ fn build_admin_schemas() -> Value {
                 "enabled": { "type": "boolean" }
             }
         },
-        "UserQuotasUpdate": {
+        "UserUpsertRequest": {
             "type": "object",
+            "required": ["uid", "gid", "username", "password"],
             "properties": {
-                "balance_set": { "type": ["number", "null"] },
-                "balance_add": { "type": "number" },
-                "sms_count_set": { "type": ["integer", "null"] },
-                "sms_count_add": { "type": "integer" },
-                "http_throughput": { "type": ["number", "null"] },
-                "smpps_throughput": { "type": ["number", "null"] }
+                "uid": { "type": "string" },
+                "gid": { "type": "string" },
+                "username": { "type": "string" },
+                "password": { "type": "string", "description": "Plaintext password (hashed server-side with Argon2id) or pre-hashed PHC string." },
+                "enabled": { "type": "boolean", "default": true }
             }
+        },
+        "QuotaOp": {
+            "description": "Externally-tagged quota mutation operation (monetary amounts are signed int64 micros).",
+            "oneOf": [
+                { "type": "object", "required": ["SetBalance"], "properties": { "SetBalance": { "type": ["integer", "null"], "format": "int64" } }, "additionalProperties": false },
+                { "type": "object", "required": ["AdjustBalance"], "properties": { "AdjustBalance": { "type": "integer", "format": "int64" } }, "additionalProperties": false },
+                { "type": "object", "required": ["SetSmsCount"], "properties": { "SetSmsCount": { "type": ["integer", "null"], "minimum": 0 } }, "additionalProperties": false },
+                { "type": "object", "required": ["AdjustSmsCount"], "properties": { "AdjustSmsCount": { "type": "integer", "format": "int64" } }, "additionalProperties": false },
+                { "type": "object", "required": ["SetEarlyPercent"], "properties": { "SetEarlyPercent": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 } }, "additionalProperties": false },
+                { "type": "object", "required": ["SetHttpThroughput"], "properties": { "SetHttpThroughput": { "type": ["number", "null"] } }, "additionalProperties": false },
+                { "type": "object", "required": ["SetSmppsThroughput"], "properties": { "SetSmppsThroughput": { "type": ["number", "null"] } }, "additionalProperties": false }
+            ]
+        },
+        "UserQuotasUpdate": {
+            "description": "Single QuotaOp or array of QuotaOp mutations applied atomically.",
+            "oneOf": [
+                { "$ref": "#/components/schemas/QuotaOp" },
+                { "type": "array", "items": { "$ref": "#/components/schemas/QuotaOp" } }
+            ]
         },
         "SmppConnector": {
             "type": "object",
@@ -1746,21 +1776,33 @@ fn build_admin_schemas() -> Value {
         },
         "FilterRecord": {
             "type": "object",
-            "required": ["fid", "kind", "payload_json"],
+            "required": ["fid", "filter"],
             "properties": {
                 "fid": { "type": "string" },
-                "kind": { "type": "string" },
-                "payload_json": { "type": "string" }
+                "filter": { "type": "object", "description": "Tagged FilterDef object (e.g. {\"DestinationAddr\": \"^62\"})." }
             }
         },
-        "RouteRecord": {
+        "MtRoute": {
             "type": "object",
             "required": ["order", "kind"],
             "properties": {
                 "order": { "type": "integer" },
-                "kind": { "type": "string" },
-                "rate": { "type": "number" }
+                "kind": { "type": "object", "description": "Externally-tagged MtRouteKind object (e.g. {\"Static\": {\"cid\": \"smpp-1\"}})." },
+                "filters": { "type": "array", "items": { "type": "string" }, "default": [] },
+                "rate": { "type": "integer", "format": "int64", "description": "Per-segment unit rate in signed int64 micros (1_000_000 = 1.000000)." }
             }
+        },
+        "MoRoute": {
+            "type": "object",
+            "required": ["order", "kind"],
+            "properties": {
+                "order": { "type": "integer" },
+                "kind": { "type": "object", "description": "Externally-tagged MoRouteKind object (e.g. {\"Static\": {\"cid\": \"http-mo\"}})." },
+                "filters": { "type": "array", "items": { "type": "string" }, "default": [] }
+            }
+        },
+        "RouteRecord": {
+            "$ref": "#/components/schemas/MtRoute"
         },
         "RouteTestRequest": {
             "type": "object",

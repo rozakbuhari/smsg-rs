@@ -79,13 +79,15 @@ pub fn decode_framed<M: Message + Default>(
     }
     if &bytes[..4] != magic {
         return Err(StoreError::Codec(format!(
-            "{magic_label} wire magic mismatch: expected {magic:?}, got {:?}",
+            "{magic_label} wire magic mismatch: expected {magic:?}, got {:?} \
+             (if upgrading from v0.5.x, drain queues and clear legacy fjall WAL/DLR directories \
+             or JetStream streams before starting v0.6.0; see CHANGELOG.md)",
             &bytes[..4]
         )));
     }
     let version = bytes[4];
     if version != supported_version {
-        return Err(StoreError::Codec(format!(
+        return Err(StoreError::UnsupportedSchemaVersion(format!(
             "unsupported {magic_label} wire schema version {version} (supported: {supported_version})"
         )));
     }
@@ -101,7 +103,7 @@ pub fn check_schema_version_header(
     if let Some(raw) = headers.and_then(|h| h.get(SCHEMA_VERSION_HEADER)) {
         let val = raw.as_str();
         if val != supported {
-            return Err(StoreError::Codec(format!(
+            return Err(StoreError::UnsupportedSchemaVersion(format!(
                 "unsupported {SCHEMA_VERSION_HEADER} '{val}' (supported: '{supported}')"
             )));
         }

@@ -73,6 +73,7 @@ pub enum ProblemCode {
     NoRoute,
     ConnectorUnavailable,
     NotFound,
+    Conflict,
     InterceptorRejected,
     InternalError,
     ServiceUnavailable,
@@ -89,6 +90,7 @@ impl ProblemCode {
             Self::NoRoute => "NO_ROUTE",
             Self::ConnectorUnavailable => "CONNECTOR_UNAVAILABLE",
             Self::NotFound => "NOT_FOUND",
+            Self::Conflict => "CONFLICT",
             Self::InterceptorRejected => "INTERCEPTOR_REJECTED",
             Self::InternalError => "INTERNAL_ERROR",
             Self::ServiceUnavailable => "SERVICE_UNAVAILABLE",
@@ -105,6 +107,7 @@ impl ProblemCode {
             Self::NoRoute => "no-route",
             Self::ConnectorUnavailable => "connector-unavailable",
             Self::NotFound => "not-found",
+            Self::Conflict => "conflict",
             Self::InterceptorRejected => "interceptor-rejected",
             Self::InternalError => "internal-error",
             Self::ServiceUnavailable => "service-unavailable",
@@ -121,6 +124,7 @@ impl ProblemCode {
             Self::NoRoute => "No Route Found",
             Self::ConnectorUnavailable => "Connector Unavailable",
             Self::NotFound => "Not Found",
+            Self::Conflict => "Conflict",
             Self::InterceptorRejected => "Interceptor Rejected",
             Self::InternalError => "Internal Server Error",
             Self::ServiceUnavailable => "Service Unavailable",
@@ -160,7 +164,14 @@ impl ProblemDetails {
 
     pub fn from_gateway_error(err: &GatewayError) -> (StatusCode, Self) {
         let (status, code) = classify_gateway_error(err);
-        let problem = Self::new(status, code, err.to_string(), Some(err.smpp_status()));
+        let detail = match err {
+            GatewayError::Internal(inner) => {
+                tracing::error!(error = %inner, "internal gateway error on HTTP v2 API");
+                "Internal server error".to_owned()
+            }
+            other => other.to_string(),
+        };
+        let problem = Self::new(status, code, detail, Some(err.smpp_status()));
         (status, problem)
     }
 }
@@ -179,6 +190,7 @@ fn classify_gateway_error(err: &GatewayError) -> (StatusCode, ProblemCode) {
         | GatewayError::InterceptorFailed(_) => {
             (StatusCode::BAD_REQUEST, ProblemCode::InvalidRequest)
         }
+        GatewayError::Conflict(_) => (StatusCode::CONFLICT, ProblemCode::Conflict),
         GatewayError::Charging(_) => (
             StatusCode::PAYMENT_REQUIRED,
             ProblemCode::InsufficientBalance,
@@ -196,7 +208,10 @@ fn classify_gateway_error(err: &GatewayError) -> (StatusCode, ProblemCode) {
             ProblemCode::ServiceUnavailable,
         ),
         GatewayError::InterceptorRejected { http_status, .. } => {
-            let status = StatusCode::from_u16(*http_status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let status = StatusCode::from_u16(*http_status)
+                .ok()
+                .filter(|s| s.is_client_error() || s.is_server_error())
+                .unwrap_or(StatusCode::BAD_GATEWAY);
             (status, ProblemCode::InterceptorRejected)
         }
         GatewayError::Internal(_) => (
@@ -368,6 +383,14 @@ async fn authenticate_v2_basic(
         }
     };
 
+    if let Some(ip) = peer_ip
+        && !user.smpps.is_ip_allowed(ip)
+    {
+        return Err(GatewayError::Authorization(
+            "client IP not in user ip_allowlist".into(),
+        ));
+    }
+
     Ok(success.uid)
 }
 
@@ -443,6 +466,28 @@ async fn handle_v2_send(
         .fetch_add(1, Ordering::Relaxed);
     engine.http_stats.send_count.fetch_add(1, Ordering::Relaxed);
 
+    let peer_ip = extract_client_ip_from_extensions(&extensions, &headers, &state.trusted_proxies);
+    let authed_uid = match &auth {
+        V2Auth::ApiKey(tok) => engine
+            .authenticate_api_key(tok, Some("messages:write"), peer_ip)
+            .await
+            .map(|u| u.uid),
+        V2Auth::Basic { username, password } => {
+            authenticate_v2_basic(engine, username, password, peer_ip).await
+        }
+    };
+    let authed_uid = match authed_uid {
+        Ok(uid) => uid,
+        Err(err) => {
+            engine
+                .http_stats
+                .send_error_count
+                .fetch_add(1, Ordering::Relaxed);
+            record_gateway_error(engine, &state.extra_stats, &err);
+            return problem_from_gateway_error(&err);
+        }
+    };
+
     let header_idem_key = match extract_idempotency_key_header(&headers) {
         Ok(k) => k,
         Err(err) => {
@@ -508,23 +553,14 @@ async fn handle_v2_send(
         (None, None) => None,
     };
 
-    let peer_ip = extract_client_ip_from_extensions(&extensions, &headers, &state.trusted_proxies);
     let mut req = MtSubmitRequest {
+        authenticated_uid: Some(authed_uid),
         peer_ip,
         traceparent: extract_traceparent(&headers),
         source_connector: Some(CompactString::const_new("v2")),
         idempotency_key,
         ..Default::default()
     };
-    match auth {
-        V2Auth::ApiKey(tok) => {
-            req.api_key = Some(CompactString::new(tok));
-        }
-        V2Auth::Basic { username, password } => {
-            req.username = CompactString::new(username);
-            req.password = Some(CompactString::new(password));
-        }
-    }
 
     if let Err(err) = apply_mt_json_map(&mut req, map, false, true, false) {
         engine
@@ -709,6 +745,24 @@ async fn handle_v2_batch(
                 state.max_v2_batch_items
             ),
         );
+    }
+
+    if let Some(ref prefix) = batch_idem_prefix
+        && !items.is_empty()
+    {
+        let max_idx_digits = (items.len() - 1).to_string().len();
+        if prefix.len() + 1 + max_idx_digits > smsg_engine::MAX_IDEMPOTENCY_KEY_LEN {
+            return problem_error(
+                StatusCode::BAD_REQUEST,
+                ProblemCode::InvalidRequest,
+                format!(
+                    "batch Idempotency-Key prefix length ({}) plus ':{}' suffix exceeds maximum length of {} characters",
+                    prefix.len(),
+                    items.len() - 1,
+                    smsg_engine::MAX_IDEMPOTENCY_KEY_LEN
+                ),
+            );
+        }
     }
 
     let batch_traceparent =
@@ -999,8 +1053,15 @@ async fn handle_v2_rate(
             }
         }
         V2Auth::Basic { username, password } => {
-            req.username = CompactString::new(username);
-            req.password = Some(CompactString::new(password));
+            match authenticate_v2_basic(engine, &username, &password, peer_ip).await {
+                Ok(uid) => {
+                    req.authenticated_uid = Some(uid);
+                }
+                Err(err) => {
+                    record_gateway_error(engine, &state.extra_stats, &err);
+                    return problem_from_gateway_error(&err);
+                }
+            }
         }
     }
 

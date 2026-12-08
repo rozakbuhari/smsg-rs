@@ -43,7 +43,9 @@ impl HistogramSnapshot {
     }
 }
 
-/// Lock-free fixed-bucket histogram using `AtomicU64` per bucket plus nanosecond sum and count.
+/// Lock-free fixed-bucket histogram using `AtomicU64` per bucket plus an atomic `f64` sum in
+/// seconds (stored as IEEE-754 bit patterns updated via CAS so `_sum` never wraps `u64` nanoseconds
+/// under sustained high-latency DLR workloads).
 ///
 /// Each bucket stores the non-cumulative count for its interval and [`Self::snapshot`] computes
 /// monotonically non-decreasing Prometheus cumulative `le` buckets without taking any locks.
@@ -53,8 +55,8 @@ pub struct AtomicHistogram {
     /// Length is `bounds.len() + 1`; the final slot stores observations strictly greater than the
     /// largest finite bound (i.e. `+Inf` overflow).
     buckets: Box<[AtomicU64]>,
-    sum_nanos: AtomicU64,
-    count: AtomicU64,
+    /// IEEE-754 `f64::to_bits()` representation of the cumulative sum in seconds.
+    sum_secs_bits: AtomicU64,
 }
 
 impl AtomicHistogram {
@@ -67,8 +69,7 @@ impl AtomicHistogram {
         Self {
             bounds,
             buckets: buckets.into_boxed_slice(),
-            sum_nanos: AtomicU64::new(0),
-            count: AtomicU64::new(0),
+            sum_secs_bits: AtomicU64::new(0.0_f64.to_bits()),
         }
     }
 
@@ -78,27 +79,48 @@ impl AtomicHistogram {
         self.bounds
     }
 
+    #[inline]
+    fn add_sum_secs(&self, secs: f64) {
+        if !secs.is_finite() || secs <= 0.0 {
+            return;
+        }
+        let _ = self
+            .sum_secs_bits
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                let next = f64::from_bits(cur) + secs;
+                if next.is_finite() {
+                    Some(next.to_bits())
+                } else {
+                    Some(f64::MAX.to_bits())
+                }
+            });
+    }
+
     /// Records a single [`Duration`] observation in O(log B) time with zero locks or allocations.
     #[inline]
     pub fn observe(&self, dur: Duration) {
         let secs = dur.as_secs_f64();
         let idx = self.bounds.partition_point(|&b| secs > b);
         self.buckets[idx].fetch_add(1, Ordering::Relaxed);
-        let nanos = u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX);
-        self.sum_nanos.fetch_add(nanos, Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Relaxed);
+        self.add_sum_secs(secs);
     }
 
     /// Records a single non-negative duration given in seconds.
+    ///
+    /// Ignores `NaN` and negative values (never corrupting buckets or `_sum`), and routes
+    /// `+Inf` directly to the `+Inf` overflow bucket without clamping to `0.0`.
     #[inline]
     pub fn observe_secs(&self, secs: f64) {
-        let clamped = if secs.is_finite() && secs >= 0.0 {
-            secs
-        } else {
-            0.0
-        };
-        let dur = Duration::try_from_secs_f64(clamped).unwrap_or(Duration::MAX);
-        self.observe(dur);
+        if secs.is_nan() || secs < 0.0 {
+            return;
+        }
+        if secs.is_infinite() {
+            self.buckets[self.bounds.len()].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let idx = self.bounds.partition_point(|&b| secs > b);
+        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.add_sum_secs(secs);
     }
 
     /// Captures a consistent cumulative [`HistogramSnapshot`] satisfying Prometheus monotonicity
@@ -112,7 +134,7 @@ impl AtomicHistogram {
         }
         let overflow = self.buckets[self.bounds.len()].load(Ordering::Relaxed);
         let total = cumulative.saturating_add(overflow);
-        let sum_secs = self.sum_nanos.load(Ordering::Relaxed) as f64 / 1_000_000_000.0;
+        let sum_secs = f64::from_bits(self.sum_secs_bits.load(Ordering::Relaxed));
         HistogramSnapshot {
             buckets: out,
             count: total,
@@ -206,5 +228,37 @@ impl GatewayTelemetry {
 impl Default for GatewayTelemetry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_histogram_handles_non_finite_and_large_cumulative_sums() {
+        let h = AtomicHistogram::new(RPC_LATENCY_BUCKETS);
+
+        // NaN and negative observations are ignored completely.
+        h.observe_secs(f64::NAN);
+        h.observe_secs(-1.0);
+        h.observe_secs(f64::NEG_INFINITY);
+        let snap0 = h.snapshot();
+        assert_eq!(snap0.count, 0);
+        assert_eq!(snap0.sum_secs, 0.0);
+
+        // +Inf lands strictly in the +Inf overflow bucket without polluting le="0.0005" or sum.
+        h.observe_secs(f64::INFINITY);
+        let snap1 = h.snapshot();
+        assert_eq!(snap1.count, 1);
+        assert_eq!(snap1.buckets[0].1, 0);
+        assert_eq!(snap1.sum_secs, 0.0);
+
+        // Cumulative sum exceeding u64::MAX nanoseconds (~1.84e10 s) does not wrap.
+        h.observe_secs(1.5e10);
+        h.observe_secs(1.5e10);
+        let snap2 = h.snapshot();
+        assert_eq!(snap2.count, 3);
+        assert!(snap2.sum_secs >= 2.99e10, "sum wrapped: {}", snap2.sum_secs);
     }
 }

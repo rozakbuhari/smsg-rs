@@ -1498,6 +1498,23 @@ async fn grpc_idempotency_key_deduplicates_without_double_charge() {
     assert_eq!(second.unit_rate_micros, first.unit_rate_micros);
     assert_eq!(second.parts, first.parts);
 
+    // Reusing the same idempotency_key with a DIFFERENT payload returns AlreadyExists (Conflict).
+    let mismatch_err = client
+        .submit(with_basic_auth(
+            SubmitRequest {
+                client_ref: "idem-mismatch".to_owned(),
+                to: "628999888777".to_owned(),
+                content: Some("different destination and text".to_owned()),
+                idempotency_key: Some("grpc-idem-key-001".to_owned()),
+                ..Default::default()
+            },
+            "alice",
+            "secret123",
+        ))
+        .await
+        .expect_err("mismatched payload with same idempotency_key must fail");
+    assert_eq!(mismatch_err.code(), tonic::Code::AlreadyExists);
+
     // SubmitBatch with the same key also reports idempotency_replayed = true.
     let batch = client
         .submit_batch(with_basic_auth(
@@ -1670,11 +1687,45 @@ async fn grpc_bearer_api_key_auth_works_and_respects_scopes_and_revocation() {
         .create_api_key(
             &alice_uid,
             "grpc-rw-key".to_owned(),
-            vec!["messages:write".to_owned(), "messages:read".to_owned()],
+            vec![
+                "messages:write".to_owned(),
+                "messages:read".to_owned(),
+                "balance:read".to_owned(),
+                "rate:read".to_owned(),
+            ],
             None,
         )
         .await
         .expect("create api key");
+
+    // Restricted key with only messages:write cannot call GetBalance or CheckRate.
+    let (_write_only_rec, write_only_key) = harness
+        .engine
+        .create_api_key(
+            &alice_uid,
+            "grpc-write-only".to_owned(),
+            vec!["messages:write".to_owned()],
+            None,
+        )
+        .await
+        .expect("create write-only api key");
+    let bal_denied = client
+        .get_balance(with_bearer_auth(BalanceRequest {}, &write_only_key))
+        .await
+        .expect_err("write-only key must be denied GetBalance");
+    assert_eq!(bal_denied.code(), tonic::Code::PermissionDenied);
+    let rate_denied = client
+        .check_rate(with_bearer_auth(
+            RateRequest {
+                to: "628123456789".to_owned(),
+                content: Some("denied rate".to_owned()),
+                ..Default::default()
+            },
+            &write_only_key,
+        ))
+        .await
+        .expect_err("write-only key must be denied CheckRate");
+    assert_eq!(rate_denied.code(), tonic::Code::PermissionDenied);
 
     // 1. GetBalance with Bearer API key
     let bal = client

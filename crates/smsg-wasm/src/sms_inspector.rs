@@ -51,6 +51,8 @@ pub struct AnalyzeSmsResult {
     pub sanitized: SanitizedPreview,
     pub nli_comparison: Option<NliComparison>,
     pub cost_estimate: Option<CostEstimate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -152,8 +154,22 @@ pub fn analyze_sms_json(text: &str, options_json: &str) -> String {
     serde_json::to_string(&result).unwrap_or_else(|e| format!(r#"{{"error":"{e}"}}"#))
 }
 
+/// Maximum number of Unicode scalar values analyzed by [`analyze_sms`] to prevent browser tab OOM.
+pub const MAX_SMS_INPUT_CHARS: usize = 65_536;
+
 /// Core pure-Rust SMS analyzer.
 pub fn analyze_sms(text: &str, options: &AnalyzeSmsOptions) -> AnalyzeSmsResult {
+    let mut warnings: Vec<String> = Vec::new();
+    let bounded_text: &str = match text.char_indices().nth(MAX_SMS_INPUT_CHARS) {
+        Some((byte_idx, _)) => {
+            warnings.push(format!(
+                "Input truncated to {MAX_SMS_INPUT_CHARS} characters for browser analysis safety."
+            ));
+            &text[..byte_idx]
+        }
+        None => text,
+    };
+    let text = bounded_text;
     let force_mode = normalize_force_encoding(&options.force_encoding);
     let split_mode = normalize_split_method(&options.split_method);
     let nli_mode = normalize_nli_mode(&options.nli_table);
@@ -220,6 +236,7 @@ pub fn analyze_sms(text: &str, options: &AnalyzeSmsOptions) -> AnalyzeSmsResult 
             split_mode,
             single_limit,
             multipart_limit,
+            &mut warnings,
         )
     };
 
@@ -245,20 +262,28 @@ pub fn analyze_sms(text: &str, options: &AnalyzeSmsOptions) -> AnalyzeSmsResult 
     let cost_estimate = options
         .cost_per_segment
         .filter(|c| c.is_finite() && *c >= 0.0)
-        .map(|cps| {
+        .and_then(|cps| {
             let vol = options.monthly_volume.unwrap_or(0);
             let per_message_cost = (segment_count as f64) * cps;
             let monthly_cost = per_message_cost * (vol as f64);
             let sanitized_monthly_cost = (sanitized.segment_count as f64) * cps * (vol as f64);
             let monthly_savings = (monthly_cost - sanitized_monthly_cost).max(0.0);
-            CostEstimate {
+            if !(per_message_cost.is_finite()
+                && monthly_cost.is_finite()
+                && sanitized_monthly_cost.is_finite()
+                && monthly_savings.is_finite())
+            {
+                warnings.push("Cost estimate overflowed finite floating-point range.".to_owned());
+                return None;
+            }
+            Some(CostEstimate {
                 cost_per_segment: cps,
                 monthly_volume: vol,
                 per_message_cost,
                 monthly_cost,
                 sanitized_monthly_cost,
                 monthly_savings,
-            }
+            })
         });
 
     AnalyzeSmsResult {
@@ -286,6 +311,7 @@ pub fn analyze_sms(text: &str, options: &AnalyzeSmsOptions) -> AnalyzeSmsResult 
         sanitized,
         nli_comparison,
         cost_estimate,
+        warnings,
     }
 }
 
@@ -530,6 +556,7 @@ fn compute_limits(
     (single_limit, multipart_limit)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_segments(
     encoded_body: &[u8],
     data_coding: u8,
@@ -538,6 +565,7 @@ fn build_segments(
     split_mode: SplitMode,
     single_limit: usize,
     multipart_limit: usize,
+    warnings: &mut Vec<String>,
 ) -> (Vec<SegmentInfo>, usize, usize) {
     let nli_udh = if use_ucs2 { None } else { shift.to_udh() };
     let unit_count = if use_ucs2 {
@@ -554,12 +582,19 @@ fn build_segments(
         }
         full_bytes.extend_from_slice(encoded_body);
 
+        if full_bytes.len() > u16::MAX as usize {
+            warnings.push(format!(
+                "SMPP message_payload TLV (0x0424) supports at most 65,535 bytes; wire_hex truncated from {} bytes.",
+                full_bytes.len()
+            ));
+        }
         let len_u16 = full_bytes.len().min(u16::MAX as usize) as u16;
+        let emitted_bytes = &full_bytes[..len_u16 as usize];
         let [len_hi, len_lo] = len_u16.to_be_bytes();
         let tlv_header = [0x04u8, 0x24, len_hi, len_lo];
-        let mut wire = Vec::with_capacity(4 + full_bytes.len());
+        let mut wire = Vec::with_capacity(4 + emitted_bytes.len());
         wire.extend_from_slice(&tlv_header);
-        wire.extend_from_slice(&full_bytes);
+        wire.extend_from_slice(emitted_bytes);
 
         let seg_text = if use_ucs2 {
             decode_text_with_shift(encoded_body, 8, NationalLanguageShift::DEFAULT)
@@ -578,7 +613,7 @@ fn build_segments(
             text: seg_text,
             units: unit_count,
             udh_hex: bytes_to_hex_spaced(&tlv_header),
-            payload_hex: bytes_to_hex_spaced(&full_bytes),
+            payload_hex: bytes_to_hex_spaced(emitted_bytes),
             wire_hex: bytes_to_hex_spaced(&wire),
             total_bytes: wire.len(),
             sar_tlvs_hex: None,
@@ -608,6 +643,17 @@ fn build_segments(
     // exceeds 140 octets on the air interface. Force multipart split respecting NLI UDH limits.
     let needs_nli_boundary_split =
         nli_udh.is_some() && !use_ucs2 && unit_count > single_limit && full_payload.len() <= 160;
+
+    let expected_unbounded_segments = if unit_count <= single_limit {
+        1
+    } else {
+        unit_count.div_ceil(multipart_limit)
+    };
+    if expected_unbounded_segments > 255 {
+        warnings.push(format!(
+            "Message requires {expected_unbounded_segments} segments, exceeding the SMPP UDH/SAR maximum of 255 parts; output truncated to 255 segments."
+        ));
+    }
 
     let raw_segments = if needs_nli_boundary_split {
         split_nli_boundary_gsm7(encoded_body, shift, method, multipart_limit)
@@ -840,6 +886,7 @@ fn build_sanitized_preview(
         } else {
             encode_text(&sanitized_text, 8).unwrap_or_default().to_vec()
         };
+        let mut ignored_warnings = Vec::new();
         let (_, seg_count, _) = build_segments(
             &body,
             if fully_gsm7 { 0 } else { 8 },
@@ -848,6 +895,7 @@ fn build_sanitized_preview(
             split_mode,
             single_lim,
             multi_lim,
+            &mut ignored_warnings,
         );
         seg_count
     };
@@ -898,6 +946,7 @@ fn build_nli_comparison(text: &str, split_mode: SplitMode) -> Option<NliComparis
     let ucs2_body = encode_text(text, 8).ok()?;
     let (ucs2_single, ucs2_multi) =
         compute_limits(true, NationalLanguageShift::DEFAULT, split_mode);
+    let mut ignored_warnings = Vec::new();
     let (_, ucs2_segments, _) = build_segments(
         &ucs2_body,
         8,
@@ -906,14 +955,23 @@ fn build_nli_comparison(text: &str, split_mode: SplitMode) -> Option<NliComparis
         split_mode,
         ucs2_single,
         ucs2_multi,
+        &mut ignored_warnings,
     );
 
     let mut best: Option<(NationalLanguageShift, usize, usize)> = None;
     for shift in candidates {
         if let Ok(encoded) = encode_gsm0338_with_shift(text, shift, false) {
             let (s_lim, m_lim) = compute_limits(false, shift, split_mode);
-            let (_, nli_segs, _) =
-                build_segments(&encoded, 0, false, shift, split_mode, s_lim, m_lim);
+            let (_, nli_segs, _) = build_segments(
+                &encoded,
+                0,
+                false,
+                shift,
+                split_mode,
+                s_lim,
+                m_lim,
+                &mut ignored_warnings,
+            );
             let score = (nli_segs, encoded.len());
             if best.is_none_or(|(_, b_segs, b_units)| score < (b_segs, b_units)) {
                 best = Some((shift, nli_segs, encoded.len()));
@@ -1347,5 +1405,39 @@ mod tests {
         assert_eq!(parsed.cost_bombs.len(), 3);
         assert!(parsed.sanitized.fully_gsm7);
         assert_eq!(parsed.sanitized.text, "Hello world-test...");
+    }
+
+    #[test]
+    fn overflow_cost_and_over_255_segments_and_input_cap_are_guarded() {
+        // Cost overflow (`1e308 * 10`) yields `None` + warning instead of Infinity -> JSON `null`.
+        let res = analyze_sms(
+            "Hello world",
+            &AnalyzeSmsOptions {
+                cost_per_segment: Some(1e308),
+                monthly_volume: Some(10),
+                ..Default::default()
+            },
+        );
+        assert!(res.cost_estimate.is_none());
+        assert!(!res.warnings.is_empty());
+
+        // >255 segments surfaces a truncation warning.
+        let long_text = "A".repeat(40_000);
+        let long_res = analyze_sms(&long_text, &AnalyzeSmsOptions::default());
+        assert!(
+            long_res.warnings.iter().any(|w| w.contains("255")),
+            "expected >255 segment warning, got {:?}",
+            long_res.warnings
+        );
+
+        // Input exceeding MAX_SMS_INPUT_CHARS is safely truncated with warning.
+        let huge_text = "A".repeat(MAX_SMS_INPUT_CHARS + 100);
+        let huge_res = analyze_sms(&huge_text, &AnalyzeSmsOptions::default());
+        assert_eq!(huge_res.char_count, MAX_SMS_INPUT_CHARS);
+        assert!(
+            huge_res.warnings.iter().any(|w| w.contains("truncated")),
+            "expected truncation warning, got {:?}",
+            huge_res.warnings
+        );
     }
 }

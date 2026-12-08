@@ -1003,14 +1003,25 @@ impl GatewayEngine {
 
         let live = self.live_dlr_cache.get(&row.msg_id);
         let row_is_dlr = is_dlr_status(row.status.as_str());
-        let (status, dlr_status, dlr_err, dlr_received_at) = match live {
-            Some(l) => (
+        let row_rank = dlr::status_monotonic_rank(row.status.as_str());
+        let use_live = live.as_ref().is_some_and(|l| {
+            let live_rank = dlr::status_monotonic_rank(l.status.as_str());
+            if live_rank > row_rank {
+                true
+            } else if live_rank < row_rank {
+                false
+            } else {
+                l.received_at >= row.updated_at
+            }
+        });
+        let (status, dlr_status, dlr_err, dlr_received_at) = match (use_live, live) {
+            (true, Some(l)) => (
                 l.status.clone(),
                 Some(l.status),
                 l.err.or(row.dlr_err),
                 Some(l.received_at),
             ),
-            None => (
+            _ => (
                 row.status.clone(),
                 row_is_dlr.then_some(row.status),
                 row.dlr_err,
@@ -1212,6 +1223,8 @@ fn is_dlr_status(status: &str) -> bool {
             | "UNKNOWN"
             | "REJECTD"
             | "ENROUTE"
+            | "SCHEDULED"
+            | "SKIPPED"
     )
 }
 

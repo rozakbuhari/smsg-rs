@@ -131,8 +131,23 @@ pub fn parse_dlr_text_json(dlr_text: &str) -> String {
     serde_json::to_string(&result).unwrap_or_else(|e| format!(r#"{{"valid":false,"error":"{e}"}}"#))
 }
 
+/// Maximum input length accepted by [`decode_smpp_hex`] to prevent browser tab OOM on multi-MB pastes.
+pub const MAX_HEX_INPUT_BYTES: usize = 262_144;
+
 /// Pure-Rust implementation of [`decode_smpp_hex_json`].
 pub fn decode_smpp_hex(hex_input: &str) -> DecodeSmppHexResult {
+    if hex_input.len() > MAX_HEX_INPUT_BYTES {
+        return DecodeSmppHexResult {
+            total_bytes: 0,
+            pdu_count: 0,
+            pdus: Vec::new(),
+            input_error: Some(format!(
+                "input exceeds maximum size of {MAX_HEX_INPUT_BYTES} bytes ({} bytes provided)",
+                hex_input.len()
+            )),
+        };
+    }
+
     let bytes = match parse_tolerant_hex(hex_input) {
         Ok(b) => b,
         Err(err) => {
@@ -304,7 +319,22 @@ fn strip_hexdump_line_framing(line: &str) -> &str {
                 None
             }
         } else if rest.starts_with("  ") || rest.starts_with('\t') {
-            Some(rest.trim_start())
+            let trimmed = rest.trim_start();
+            // Only treat a colon-less 4..=8 hex prefix as a Wireshark/`hexdump -C` offset when
+            // the remainder begins with byte-grouped 2-char hex tokens (e.g. `00 00 00 10 ...`),
+            // avoiding false positives on 2- or 4-byte grouped hex without offsets
+            // (e.g. `00000010  00000015  00000000  00000001`).
+            let first_tok_len = trimmed
+                .as_bytes()
+                .iter()
+                .take_while(|b| !b.is_ascii_whitespace())
+                .count();
+            let first_tok = &trimmed[..first_tok_len];
+            if first_tok_len == 2 && first_tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+                Some(trimmed)
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -1246,5 +1276,22 @@ mod tests {
         // Invalid character error
         let bad = decode_smpp_hex("00 ZZ");
         assert!(bad.input_error.is_some());
+    }
+
+    #[test]
+    fn grouped_hex_without_offsets_is_not_stripped_and_oversized_input_is_rejected() {
+        // 4-byte grouped enquire_link PDU without offset column: must NOT strip `00000010`.
+        let grouped = "00000010  00000015  00000000  00000001";
+        let res = decode_smpp_hex(grouped);
+        assert!(res.input_error.is_none(), "{:?}", res.input_error);
+        assert_eq!(res.pdu_count, 1);
+        assert_eq!(res.total_bytes, 16);
+        assert_eq!(res.pdus[0].command_name, "enquire_link");
+
+        // Input exceeding MAX_HEX_INPUT_BYTES returns a clean error without OOM.
+        let huge = "00".repeat(MAX_HEX_INPUT_BYTES);
+        let err_res = decode_smpp_hex(&huge);
+        assert!(err_res.input_error.is_some());
+        assert_eq!(err_res.pdu_count, 0);
     }
 }

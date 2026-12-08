@@ -6,13 +6,11 @@ ALTER TABLE submit_log ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 
 ALTER TABLE submit_log ADD COLUMN IF NOT EXISTS buy_rate_micros BIGINT;
 ALTER TABLE submit_log ADD COLUMN IF NOT EXISTS margin_micros BIGINT;
 
-UPDATE submit_log SET status = UPPER(status) WHERE status != UPPER(status);
-
 CREATE TABLE IF NOT EXISTS api_keys (
     key_id TEXT PRIMARY KEY NOT NULL,
     key_prefix TEXT NOT NULL UNIQUE,
     key_hash TEXT NOT NULL,
-    uid TEXT NOT NULL,
+    uid TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
     name TEXT NOT NULL,
     scopes_json TEXT NOT NULL DEFAULT '[]',
     created_at BIGINT NOT NULL,

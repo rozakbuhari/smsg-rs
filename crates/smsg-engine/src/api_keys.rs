@@ -100,11 +100,16 @@ pub fn generate_api_key(
     let full_key = format!("{key_prefix}_{secret_hex}");
     let key_hash = hash_api_key(&full_key);
 
-    let normalized_scopes: Vec<String> = scopes
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let mut normalized_scopes = Vec::with_capacity(scopes.len());
+    for raw_scope in scopes {
+        let trimmed = raw_scope.trim();
+        if trimmed.is_empty() {
+            return Err(GatewayError::Validation(
+                "API key scope entries must not be empty or whitespace".into(),
+            ));
+        }
+        normalized_scopes.push(trimmed.to_owned());
+    }
 
     let record = ApiKeyRecord {
         key_id: Uuid::now_v7().to_string(),
@@ -124,6 +129,7 @@ pub fn generate_api_key(
 
 /// Bounded debouncer ensuring `touch_api_key_last_used` writes occur at most once per minute
 /// per `key_id` so high-rate Bearer API key traffic does not hammer the config database.
+#[derive(Clone)]
 pub(crate) struct ApiKeyTouchDebouncer {
     recent: Cache<String, ()>,
 }
@@ -195,15 +201,31 @@ pub(crate) async fn authenticate_api_key_with_stores(
         return Err(GatewayError::Authentication("api_key".into()));
     };
 
+    if !verify_api_key_hash(bearer_token, &record.key_hash) {
+        record_failure(peer_ip);
+        return Err(GatewayError::Authentication("api_key".into()));
+    }
+
     let now = Utc::now().timestamp();
     if record.revoked_at.is_some() || record.expires_at.is_some_and(|exp| now >= exp) {
         record_failure(peer_ip);
         return Err(GatewayError::Authentication("api_key".into()));
     }
 
-    if !verify_api_key_hash(bearer_token, &record.key_hash) {
-        record_failure(peer_ip);
+    let snapshot = snapshots.load();
+    let Some(user) = snapshot.users_by_uid.get(&record.uid) else {
         return Err(GatewayError::Authentication("api_key".into()));
+    };
+    if !user.enabled || !snapshot.is_group_enabled(&user.gid) {
+        return Err(GatewayError::Authentication("api_key".into()));
+    }
+
+    if let Some(ip) = peer_ip
+        && !user.smpps.is_ip_allowed(ip)
+    {
+        return Err(GatewayError::Authorization(
+            "client IP not in user ip_allowlist".into(),
+        ));
     }
 
     if let Some(scope) = required_scope
@@ -213,22 +235,6 @@ pub(crate) async fn authenticate_api_key_with_stores(
         return Err(GatewayError::Authorization(format!(
             "API key missing required scope '{scope}'"
         )));
-    }
-
-    let snapshot = snapshots.load();
-    let Some(user) = snapshot.users_by_uid.get(&record.uid) else {
-        return Err(GatewayError::Authentication(record.uid.to_string()));
-    };
-    if !user.enabled || !snapshot.is_group_enabled(&user.gid) {
-        return Err(GatewayError::Authentication(user.username.to_string()));
-    }
-
-    if let Some(ip) = peer_ip
-        && !user.smpps.is_ip_allowed(ip)
-    {
-        return Err(GatewayError::Authorization(
-            "client IP not in user ip_allowlist".into(),
-        ));
     }
 
     if debouncer.should_touch(&record.key_id) {
