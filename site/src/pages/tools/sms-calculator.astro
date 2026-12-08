@@ -331,7 +331,7 @@ const defaultSms =
 
                 <div class="calc-addr-samples noc-mono">
                   <button type="button" class="calc-mini-btn is-active" data-addr="+6281234567890">+6281234567890</button>
-                  <button type="button" class="calc-mini-btn" data-addr="SPEKTROOM">SPEKTROOM</button>
+                  <button type="button" class="calc-mini-btn" data-addr="SMSGOTP">SMSGOTP</button>
                   <button type="button" class="calc-mini-btn" data-addr="8888">8888</button>
                   <button type="button" class="calc-mini-btn" data-addr="08123456789">08123456789</button>
                   <button type="button" class="calc-mini-btn" data-addr="TOO-LONG-SENDER-ID">Invalid Alpha</button>
@@ -755,7 +755,8 @@ const defaultSms =
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 1rem;
+    flex-wrap: wrap;
+    gap: 0.85rem 1rem;
     padding: 0.95rem 1.15rem;
     box-shadow: none;
   }
@@ -781,6 +782,7 @@ const defaultSms =
 
   .calc-banner-body {
     min-width: 0;
+    flex: 1 1 260px;
     display: flex;
     flex-direction: column;
     gap: 0.3rem;
@@ -1245,6 +1247,11 @@ const defaultSms =
       flex-direction: column;
       align-items: flex-start;
     }
+
+    .calc-banner-body {
+      flex: none;
+      width: 100%;
+    }
   }
 </style>
 
@@ -1435,7 +1442,8 @@ const defaultSms =
     // Sanitize / Status Banner
     if (sanitizeBanner && sanitizeHeadline && sanitizeDelta && sanitizeDesc && btnSanitize) {
       if (res.cost_bombs.length > 0) {
-        sanitizeBanner.className = 'calc-banner calc-banner-red noc-card';
+        sanitizeBanner.classList.add('calc-banner-red');
+        sanitizeBanner.classList.remove('calc-banner-emerald');
         sanitizeHeadline.textContent = `${res.cost_bombs.length} Unicode cost-bomb character${res.cost_bombs.length > 1 ? 's' : ''} detected`;
         if (res.sanitized.saved_segments > 0) {
           const pct = Math.round((res.sanitized.saved_segments / Math.max(1, res.segment_count)) * 100);
@@ -1459,7 +1467,8 @@ const defaultSms =
           btnSanitize.hidden = true;
         }
       } else {
-        sanitizeBanner.className = 'calc-banner calc-banner-emerald noc-card';
+        sanitizeBanner.classList.remove('calc-banner-red');
+        sanitizeBanner.classList.add('calc-banner-emerald');
         sanitizeHeadline.textContent = `Clean ${res.encoding} payload — optimal carrier rate`;
         sanitizeDelta.hidden = true;
         sanitizeDesc.textContent =

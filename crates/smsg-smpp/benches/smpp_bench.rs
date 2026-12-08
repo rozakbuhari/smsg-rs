@@ -11,7 +11,7 @@ fn sample_submit_sm() -> Pdu {
             service_type: CompactString::new("CMT"),
             source_addr_ton: 5,
             source_addr_npi: 0,
-            source_addr: CompactString::new("SPEKTROOM"),
+            source_addr: CompactString::new("SMSGOTP"),
             dest_addr_ton: 1,
             dest_addr_npi: 1,
             destination_addr: CompactString::new("6281234567890"),
@@ -45,7 +45,7 @@ fn sample_deliver_sm_dlr() -> Pdu {
             source_addr: CompactString::new("6281234567890"),
             dest_addr_ton: 5,
             dest_addr_npi: 0,
-            destination_addr: CompactString::new("SPEKTROOM"),
+            destination_addr: CompactString::new("SMSGOTP"),
             esm_class: 0x04,
             short_message: Bytes::from_static(
                 b"id:1234567890 sub:001 dlvrd:001 submit date:2612050700 done date:2612050701 stat:DELIVRD err:000 text:Your OTP",

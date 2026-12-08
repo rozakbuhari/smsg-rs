@@ -753,7 +753,8 @@ const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-
 
       if (res.cost_bombs.length > 0) {
         const segSaved = res.sanitized.saved_segments;
-        banner.className = 'hw-alert hw-alert-red';
+        banner.classList.add('hw-alert-red');
+        banner.classList.remove('hw-alert-emerald');
         const savingsCopy =
           segSaved > 0
             ? ` Sanitizing saves <strong>${segSaved} segment${segSaved > 1 ? 's' : ''} per SMS</strong> (${res.segment_count} → ${res.sanitized.segment_count}).`
@@ -761,7 +762,8 @@ const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-
         trapMsg.innerHTML = `<strong>${res.cost_bombs.length} Unicode trap char${res.cost_bombs.length > 1 ? 's' : ''}</strong> forced UCS-2.${savingsCopy}`;
         sanitizeBtn.hidden = res.sanitized.replacements_count === 0;
       } else {
-        banner.className = 'hw-alert hw-alert-emerald';
+        banner.classList.remove('hw-alert-red');
+        banner.classList.add('hw-alert-emerald');
         const extNote =
           res.extended_gsm7_chars.length > 0
             ? ` Includes ${res.extended_gsm7_chars.length} GSM-7 0x1B extension char${res.extended_gsm7_chars.length > 1 ? 's' : ''} (2 septets each).`
@@ -805,7 +807,8 @@ const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-
         const sanitized = sanitizeToGsm7(text);
         const cleanStats = analyzeSms(sanitized);
         const segSaved = stats.segments - cleanStats.segments;
-        banner.className = 'hw-alert hw-alert-red';
+        banner.classList.add('hw-alert-red');
+        banner.classList.remove('hw-alert-emerald');
         const savingsCopy =
           segSaved > 0
             ? ` Sanitizing saves <strong>${segSaved} segment${segSaved > 1 ? 's' : ''} per SMS</strong> (${stats.segments} → ${cleanStats.segments}).`
@@ -813,7 +816,8 @@ const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-
         trapMsg.innerHTML = `<strong>${stats.trapCount} Unicode trap char${stats.trapCount > 1 ? 's' : ''}</strong> forced UCS-2.${savingsCopy}`;
         sanitizeBtn.hidden = false;
       } else {
-        banner.className = 'hw-alert hw-alert-emerald';
+        banner.classList.remove('hw-alert-red');
+        banner.classList.add('hw-alert-emerald');
         const extNote =
           stats.extCount > 0
             ? ` Includes ${stats.extCount} GSM-7 0x1B extension char${stats.extCount > 1 ? 's' : ''} (2 septets each).`
