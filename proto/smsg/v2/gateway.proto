@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package smsg.v2;
 
+// SMS gateway service providing unary, batch, and bidirectional streaming MT
+// submission, balance/rate queries, and unified message delivery status lookup.
 service SmsgGateway {
   rpc Ping(PingRequest) returns (PingResponse);
   rpc GetBalance(BalanceRequest) returns (BalanceResponse);
@@ -9,6 +11,24 @@ service SmsgGateway {
   rpc Submit(SubmitRequest) returns (SubmitResponse);
   rpc SubmitBatch(SubmitBatchRequest) returns (SubmitBatchResponse);
   rpc StreamSubmit(stream SubmitRequest) returns (stream SubmitAck);
+  rpc GetMessageStatus(MessageStatusRequest) returns (MessageStatusResponse);
+}
+
+// HTTP method used when delivering outbound HTTP DLR callbacks.
+enum DlrMethod {
+  DLR_METHOD_UNSPECIFIED = 0;
+  DLR_METHOD_GET = 1;
+  DLR_METHOD_POST = 2;
+}
+
+// SMPP optional TLV value encoding type.
+enum TlvValueType {
+  TLV_VALUE_TYPE_UNSPECIFIED = 0;
+  TLV_VALUE_TYPE_OCTET_STRING = 1;
+  TLV_VALUE_TYPE_C_OCTET_STRING = 2;
+  TLV_VALUE_TYPE_UINT8 = 3;
+  TLV_VALUE_TYPE_UINT16 = 4;
+  TLV_VALUE_TYPE_UINT32 = 5;
 }
 
 message PingRequest {}
@@ -20,13 +40,14 @@ message PingResponse {
 message BalanceRequest {}
 
 message BalanceResponse {
-  optional double balance = 1;
+  // Account balance in fixed-point micro-units (1 unit = 1,000,000 micros).
+  optional int64 balance_micros = 1;
   optional uint64 sms_count = 2;
 }
 
 message CustomTlvProto {
   uint32 tag = 1;
-  string value_type = 2;
+  TlvValueType value_type = 2;
   bytes value = 3;
 }
 
@@ -36,6 +57,7 @@ message SubmitRequest {
   optional string from = 3;
   optional string content = 4;
   optional bytes raw_content = 5;
+  // SMPP data_coding (0..=255). Omitted enables automatic GSM-7/UCS-2 detection.
   optional uint32 coding = 6;
   optional uint32 priority = 7;
   optional string sdt = 8;
@@ -43,15 +65,21 @@ message SubmitRequest {
   optional bool dlr = 10;
   optional string dlr_url = 11;
   optional uint32 dlr_level = 12;
-  optional string dlr_method = 13;
+  DlrMethod dlr_method = 13;
   repeated string tags = 14;
   repeated CustomTlvProto custom_tlvs = 15;
+  // Optional caller-supplied idempotency key (1..=128 printable ASCII chars)
+  // to deduplicate retries without double-billing or duplicate MT dispatch.
+  optional string idempotency_key = 16;
 }
 
 message SubmitResponse {
   string message_id = 1;
   uint32 parts = 2;
-  double unit_rate = 3;
+  // Per-segment rate in fixed-point micro-units (1 unit = 1,000,000 micros).
+  int64 unit_rate_micros = 3;
+  // True when this response was replayed from the idempotency deduplication cache.
+  bool idempotency_replayed = 4;
 }
 
 message SubmitAck {
@@ -61,6 +89,10 @@ message SubmitAck {
   uint32 parts = 4;
   string error = 5;
   uint32 smpp_status = 6;
+  // Per-segment rate in fixed-point micro-units (1 unit = 1,000,000 micros).
+  int64 unit_rate_micros = 7;
+  // True when this acknowledgement was replayed from the idempotency deduplication cache.
+  bool idempotency_replayed = 8;
 }
 
 message SubmitBatchRequest {
@@ -78,6 +110,7 @@ message RateRequest {
   optional string from = 2;
   optional string content = 3;
   optional bytes raw_content = 4;
+  // SMPP data_coding (0..=255). Omitted enables automatic GSM-7/UCS-2 detection.
   optional uint32 coding = 5;
   optional uint32 priority = 6;
   optional uint32 validity_period_mins = 7;
@@ -85,6 +118,29 @@ message RateRequest {
 }
 
 message RateResponse {
-  double unit_rate = 1;
+  // Per-segment rate in fixed-point micro-units (1 unit = 1,000,000 micros).
+  int64 unit_rate_micros = 1;
   uint32 submit_sm_count = 2;
+}
+
+message MessageStatusRequest {
+  string message_id = 1;
+}
+
+message MessageStatusResponse {
+  string message_id = 1;
+  optional string client_ref = 2;
+  string source_addr = 3;
+  string dest_addr = 4;
+  uint32 parts = 5;
+  string status = 6;
+  optional string smpp_status = 7;
+  optional string connector_id = 8;
+  optional string smsc_msg_id = 9;
+  int64 unit_rate_micros = 10;
+  int64 total_charge_micros = 11;
+  int64 created_at_unix = 12;
+  optional string dlr_status = 13;
+  optional string dlr_err = 14;
+  optional int64 dlr_received_at_unix = 15;
 }

@@ -1,0 +1,17 @@
+version: v2
+modules:
+  - path: proto
+lint:
+  use:
+    - STANDARD
+  except:
+    # Preserve concise v2 contract names (`SmsgGateway`, `BalanceRequest`,
+    # `RateRequest`, `MessageStatusRequest`, and shared `SubmitRequest`/`SubmitAck`
+    # across unary `Submit`, batch `SubmitBatch`, and streaming `StreamSubmit`).
+    - SERVICE_SUFFIX
+    - RPC_REQUEST_STANDARD_NAME
+    - RPC_RESPONSE_STANDARD_NAME
+    - RPC_REQUEST_RESPONSE_UNIQUE
+breaking:
+  use:
+    - FILE
