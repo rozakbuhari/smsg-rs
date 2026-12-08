@@ -1,4 +1,6 @@
 ---
+import { SMSG_VERSION_TAG } from '../lib/version';
+
 interface Props {
   active?: 'home' | 'benchmarks' | 'tools' | 'playground';
 }
@@ -10,7 +12,7 @@ const { active = 'home' } = Astro.props;
     <a href="/" class="noc-brand" aria-label="smsg-rs home">
       <img src="/logo.svg" alt="" width="30" height="30" />
       <span class="noc-brand-name">smsg-rs</span>
-      <span class="noc-version-badge">v0.6.0</span>
+      <span class="noc-version-badge">{SMSG_VERSION_TAG}</span>
     </a>
 
     <nav class="noc-nav-links" aria-label="Primary">
