@@ -1,8 +1,8 @@
 # `smsg-rs` Public Roadmap
 
-`smsg-rs` is a pure-community, dual-licensed (`MIT OR Apache-2.0`) carrier-grade SMS gateway written in Rust. This roadmap outlines the path from `v0.6.0` to a stable, production-certified **`v1.0.0` LTS** release and beyond.
+`smsg-rs` is a dual-licensed (`MIT OR Apache-2.0`) carrier-grade SMS gateway written in Rust. This roadmap outlines the path from `v0.6.0` to a stable, production-certified **`v1.0.0` LTS** release and beyond.
 
-> **Governance & Licensing Commitment:** `smsg-rs` is 100% open source under `MIT OR Apache-2.0` with **no open-core or enterprise paywall split**. Production security and operations capabilities—including Admin RBAC, secret references, GDPR MSISDN controls, signed SLSA/Cosign/SBOM releases, and official client SDKs—ship directly to the community.
+> **Licensing:** `smsg-rs` is open source under `MIT OR Apache-2.0`. The core SMS gateway, active-active HA clustering, APIs, CLI, official client SDKs, and essential production security and operations controls—including Admin RBAC, secret references, GDPR MSISDN controls, and signed SLSA/Cosign/SBOM releases—ship in the open-source distribution.
 
 ---
 
@@ -175,13 +175,13 @@ Starting at `v1.0.0`, `smsg-rs` commits to the following Semantic Versioning bou
 
 Deferring heavyweight aggregator extensions until `v1.1+` keeps `v1.0.0` focused and shippable while reserving non-breaking schema hooks (`tenant_id`, `buy_rate_micros`, `margin_micros`) in `v0.6.0`:
 
-- **Planned for `v1.1.0`:**
+- **Post-1.0 Exploration (`v1.1+`, prioritized after `v1.0` adoption):**
   - Full A-Z Least-Cost Routing (LCR) buy/sell rate cards and negative-margin guard.
   - Full multi-tenant reseller hierarchy (`Tenant → Group → User`).
   - Native MNP/HLR lookup hooks with TTL cache (already achievable pre-1.1 via HTTP `mt_interceptors`).
   - OIDC/SAML SSO for Admin/UI (achievable pre-1.1 via `oauth2-proxy`).
   - Native Kafka CDR sink, declarative PostgreSQL `submit_log` partitioning, online `smsg backup` CLI, and Terraform Provider / Kubernetes Operator.
-- **Planned for `v1.2+`:**
+- **Longer-Term Exploration (`v1.2+`):**
   - Sandboxed WASM Component-Model in-process interceptors (`wasmtime` with deterministic fuel budgets).
   - SMPP transparent edge proxy / multiplexer mode.
   - SMPP v5.0 Cell Broadcast (`broadcast_sm`, `query_broadcast_sm`, `cancel_broadcast_sm`).

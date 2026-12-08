@@ -1,6 +1,6 @@
 # Contributing to `smsg-rs`
 
-Thank you for your interest in contributing to `smsg-rs`! `smsg-rs` is a pure-community, dual-licensed (`MIT OR Apache-2.0`) open-source project. Bug reports, carrier interoperability captures, documentation improvements, and pull requests are all welcome.
+Thank you for your interest in contributing to `smsg-rs`! `smsg-rs` is a dual-licensed (`MIT OR Apache-2.0`) open-source project. Bug reports, carrier interoperability captures, documentation improvements, and pull requests are all welcome.
 
 ---
 
