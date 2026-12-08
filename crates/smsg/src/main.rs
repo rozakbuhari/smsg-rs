@@ -3,22 +3,22 @@ mod migrate;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use config::{AppConfig, redact_nats_url};
+use config::{AppConfig, redact_db_url, redact_nats_url};
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 use smsg_core::PasswordHash;
-use smsg_engine::GatewayEngine;
+use smsg_engine::{CdrPipeline, EngineConfig, GatewayEngine};
 use smsg_grpc::{
-    GrpcServerConfig, ReloadableGrpcTls, bind_reuseport_listener as bind_grpc_reuseport_listener,
+    ReloadableGrpcTls, bind_reuseport_listener as bind_grpc_reuseport_listener,
     serve_grpc_listener_with_config,
 };
 use smsg_http::{
-    DEFAULT_TLS_WATCH_INTERVAL, HttpServerOptions, ReloadableHttpTls, TlsReloadRegistry,
-    bind_reuseport_listener, build_admin_router_with_options, build_legacy_router_with_options,
-    build_metrics_router, build_rest_router_with_options, serve_http, serve_http_reloadable,
+    DEFAULT_TLS_WATCH_INTERVAL, ReloadableHttpTls, TlsReloadRegistry, bind_reuseport_listener,
+    build_admin_router_with_options, build_legacy_router_with_options, build_metrics_router,
+    build_rest_router_with_options, serve_http, serve_http_reloadable,
 };
 use smsg_sim::{
     EsmeBindMode, EsmeLoadConfig, EsmeStreamEvent, GrpcLoadConfig, HttpLoadConfig,
@@ -26,6 +26,11 @@ use smsg_sim::{
     run_esme_load_with_observer, run_grpc_load, run_http_load,
 };
 use smsg_smpp::{ReloadableServerTls, SmppServer};
+use smsg_store::{
+    AnyCdrStore, AnyConfigStore, AnyDlrStore, AnyLedger, AnyMessageLog, StandaloneCdrStore,
+    StandaloneConfigStore, StandaloneDlrStore, StandaloneLedger, StandaloneMessageLog,
+    open_sqlite_pool_with_config, run_postgres_migrations_url, run_sqlite_migrations_at_path,
+};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -65,6 +70,8 @@ enum Commands {
         #[command(subcommand)]
         cfg: ConfigCommands,
     },
+    /// Database lifecycle utilities (run numbered SQLite or PostgreSQL migrations offline).
+    Db(DbArgs),
     /// Migration utilities (import from Jasmin SMS Gateway without executing pickle).
     Migrate {
         #[command(subcommand)]
@@ -264,6 +271,28 @@ enum ConfigCommands {
     },
 }
 
+#[derive(clap::Args)]
+struct DbArgs {
+    #[command(subcommand)]
+    command: DbCommands,
+}
+
+#[derive(Subcommand)]
+enum DbCommands {
+    /// Run pending numbered database migrations (SQLite standalone or PostgreSQL cluster) and exit.
+    Migrate {
+        /// Path to smsg TOML configuration file (optional when --sqlite-path or --postgres-url is provided).
+        #[arg(short = 'c', long = "config")]
+        config: Option<PathBuf>,
+        /// Explicit SQLite database file path override (runs SQLite migrations without starting listeners).
+        #[arg(long = "sqlite-path", conflicts_with = "postgres_url")]
+        sqlite_path: Option<PathBuf>,
+        /// Explicit PostgreSQL connection URL override (runs PostgreSQL migrations under an advisory lock).
+        #[arg(long = "postgres-url", conflicts_with = "sqlite_path")]
+        postgres_url: Option<String>,
+    },
+}
+
 #[derive(Subcommand)]
 enum MigrateCommands {
     /// Convert a Jasmin jcli text dump or JSON export into smsg-rs TOML or JSON (never executes pickle).
@@ -318,8 +347,12 @@ async fn main() -> Result<()> {
         Commands::Config { cfg } => match cfg {
             ConfigCommands::Check { config } => {
                 let loaded = AppConfig::load(&config)?;
+                for warning in &loaded.deprecation_warnings {
+                    eprintln!("WARNING: {warning}");
+                }
                 println!(
-                    "OK: mode={}, data_dir={}, legacy={}, rest={}, smpp={}, admin={}",
+                    "OK: schema_version={}, mode={}, data_dir={}, legacy={}, rest={}, smpp={}, admin={}",
+                    loaded.schema_version,
                     loaded.mode,
                     loaded.data_dir.display(),
                     loaded.http.legacy_bind,
@@ -337,6 +370,13 @@ async fn main() -> Result<()> {
                 file,
                 dry_run,
             } => migrate::cmd_config_apply(&config, &file, dry_run).await,
+        },
+        Commands::Db(db) => match db.command {
+            DbCommands::Migrate {
+                config,
+                sqlite_path,
+                postgres_url,
+            } => cmd_db_migrate(config, sqlite_path, postgres_url).await,
         },
         Commands::Migrate { migrate } => match migrate {
             MigrateCommands::Jasmin {
@@ -497,6 +537,196 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DbMigrateSummary {
+    mode: &'static str,
+    target: String,
+}
+
+async fn run_db_migrate(
+    config: Option<PathBuf>,
+    sqlite_path: Option<PathBuf>,
+    postgres_url: Option<String>,
+) -> Result<DbMigrateSummary> {
+    if let Some(path) = sqlite_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed to create parent directory for SQLite path '{}'",
+                    path.display()
+                )
+            })?;
+        }
+        run_sqlite_migrations_at_path(&path)
+            .await
+            .with_context(|| format!("failed to run SQLite migrations on '{}'", path.display()))?;
+        return Ok(DbMigrateSummary {
+            mode: "standalone",
+            target: path.display().to_string(),
+        });
+    }
+
+    if let Some(raw_url) = postgres_url {
+        let url = raw_url.trim();
+        if url.is_empty() {
+            anyhow::bail!("--postgres-url must not be empty");
+        }
+        let redacted = redact_db_url(url);
+        run_postgres_migrations_url(url).await.map_err(|err| {
+            anyhow::anyhow!(
+                "failed to run PostgreSQL migrations on '{redacted}': {}",
+                redact_db_url(&err.to_string())
+            )
+        })?;
+        return Ok(DbMigrateSummary {
+            mode: "cluster",
+            target: redacted,
+        });
+    }
+
+    let Some(cfg_path) = config else {
+        anyhow::bail!(
+            "smsg db migrate requires --config <path>, --sqlite-path <path>, or --postgres-url <url>"
+        );
+    };
+
+    let app_cfg = AppConfig::load_for_db_migrate(&cfg_path)?;
+    for warning in &app_cfg.deprecation_warnings {
+        eprintln!("WARNING: {warning}");
+    }
+
+    if app_cfg.mode == "cluster" {
+        let cluster = app_cfg
+            .cluster
+            .as_ref()
+            .context("mode = \"cluster\" requires [cluster] configuration")?;
+        let redacted = redact_db_url(&cluster.postgres_url);
+        run_postgres_migrations_url(&cluster.postgres_url)
+            .await
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "failed to run PostgreSQL migrations on '{redacted}': {}",
+                    redact_db_url(&err.to_string())
+                )
+            })?;
+        Ok(DbMigrateSummary {
+            mode: "cluster",
+            target: redacted,
+        })
+    } else {
+        std::fs::create_dir_all(&app_cfg.data_dir).with_context(|| {
+            format!("failed to create data_dir '{}'", app_cfg.data_dir.display())
+        })?;
+        let path = app_cfg.data_dir.join("config.db");
+        run_sqlite_migrations_at_path(&path)
+            .await
+            .with_context(|| format!("failed to run SQLite migrations on '{}'", path.display()))?;
+        Ok(DbMigrateSummary {
+            mode: "standalone",
+            target: path.display().to_string(),
+        })
+    }
+}
+
+async fn cmd_db_migrate(
+    config: Option<PathBuf>,
+    sqlite_path: Option<PathBuf>,
+    postgres_url: Option<String>,
+) -> Result<()> {
+    let summary = run_db_migrate(config, sqlite_path, postgres_url).await?;
+    println!(
+        "OK: database migrations completed (mode={}, target={})",
+        summary.mode, summary.target
+    );
+    Ok(())
+}
+
+async fn open_standalone_engine(
+    app_cfg: &AppConfig,
+    engine_cfg: EngineConfig,
+) -> Result<Arc<GatewayEngine>> {
+    let dir = &app_cfg.data_dir;
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("failed to create data_dir '{}'", dir.display()))?;
+
+    let sqlite_path = dir.join("config.db");
+    let store_cfg = app_cfg.to_standalone_store_config();
+    let pool = open_sqlite_pool_with_config(&sqlite_path, &store_cfg)
+        .await
+        .with_context(|| format!("failed to open SQLite store '{}'", sqlite_path.display()))?;
+
+    let config_store = Arc::new(
+        StandaloneConfigStore::from_pool(pool.clone())
+            .await
+            .context("failed to initialize StandaloneConfigStore")?,
+    );
+    let cdr_store = if engine_cfg.cdr.enabled && engine_cfg.cdr.store_enabled {
+        let store = StandaloneCdrStore::from_pool(pool.clone())
+            .await
+            .context("failed to initialize StandaloneCdrStore")?;
+        Some(AnyCdrStore::standalone(Arc::new(store)))
+    } else {
+        None
+    };
+    let ledger = Arc::new(
+        StandaloneLedger::from_pool(pool)
+            .await
+            .context("failed to initialize StandaloneLedger")?,
+    );
+
+    let wal_path = dir.join("wal");
+    let wal_cfg = app_cfg.to_wal_config()?;
+    let watermarks = ledger.user_checkpoint_watermarks();
+    let (message_log, recovery) = StandaloneMessageLog::open_with_watermarks(
+        &wal_path,
+        wal_cfg,
+        ledger.checkpoint_wal_seq(),
+        &watermarks,
+    )
+    .context("failed to open standalone WAL")?;
+    let message_log = Arc::new(message_log);
+
+    if !recovery.uncheckpointed_early_charges.is_empty() {
+        let early_replayed = ledger
+            .replay_early_charges(&recovery.uncheckpointed_early_charges)
+            .await
+            .context("failed to replay uncheckpointed WAL early charges")?;
+        info!(early_replayed, "replayed uncheckpointed WAL early charges");
+    }
+
+    if !recovery.uncheckpointed_billing.is_empty() {
+        let replayed = ledger
+            .replay_billing_events(&recovery.uncheckpointed_billing)
+            .await
+            .context("failed to replay uncheckpointed WAL billing events")?;
+        info!(replayed, "replayed uncheckpointed WAL billing events");
+    }
+
+    let dlr_path = dir.join("dlr");
+    let dlr_cfg = app_cfg.to_dlr_config();
+    let dlr_store = Arc::new(
+        StandaloneDlrStore::open(&dlr_path, dlr_cfg)
+            .context("failed to open standalone DLR store")?,
+    );
+
+    let cdr = Arc::new(CdrPipeline::new(engine_cfg.cdr.clone(), cdr_store, None));
+    let engine = GatewayEngine::new_with_backends_and_cdr(
+        engine_cfg,
+        AnyMessageLog::standalone(message_log),
+        AnyDlrStore::standalone(dlr_store),
+        AnyLedger::standalone(ledger),
+        AnyConfigStore::standalone(config_store),
+        cdr,
+    );
+    engine
+        .reload_snapshot()
+        .await
+        .context("failed to load initial gateway snapshot")?;
+    Ok(engine)
+}
+
 async fn cmd_run(config_path: PathBuf) -> Result<()> {
     let app_cfg = AppConfig::load(&config_path)?;
     let telemetry_guard = init_tracing(
@@ -504,6 +734,9 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
         app_cfg.logging.json,
         Some(&app_cfg.telemetry),
     );
+    for warning in &app_cfg.deprecation_warnings {
+        warn!("{warning}");
+    }
 
     let engine_cfg = app_cfg.to_engine_config()?;
     let engine = if app_cfg.mode == "cluster" {
@@ -529,7 +762,7 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
             .await
             .context("failed to initialize GatewayEngine in cluster mode")?
     } else {
-        GatewayEngine::open(&app_cfg.data_dir, engine_cfg)
+        open_standalone_engine(&app_cfg, engine_cfg)
             .await
             .context("failed to initialize GatewayEngine")?
     };
@@ -539,15 +772,12 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
     let cancel = CancellationToken::new();
     let trusted_proxies = app_cfg.parsed_trusted_proxies()?;
     let tls_registry = Arc::new(TlsReloadRegistry::new());
+    let base_http_opts = app_cfg.http.to_server_options(trusted_proxies.clone());
 
     // 1. Legacy HTTP (:1401)
     let legacy_listener = bind_reuseport_listener(app_cfg.http.legacy_bind)
         .with_context(|| format!("failed to bind legacy HTTP {}", app_cfg.http.legacy_bind))?;
-    let legacy_opts = HttpServerOptions {
-        trusted_proxies: trusted_proxies.clone(),
-        expose_metrics: app_cfg.http.expose_metrics,
-        ..HttpServerOptions::default()
-    };
+    let legacy_opts = base_http_opts.clone();
     let legacy_app = build_legacy_router_with_options(engine.clone(), legacy_opts);
     let legacy_tls = match app_cfg.http.legacy_tls_config()? {
         Some(ref cfg) => {
@@ -580,10 +810,7 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
     // 2. REST + v2 HTTP (:1402)
     let rest_listener = bind_reuseport_listener(app_cfg.http.rest_bind)
         .with_context(|| format!("failed to bind REST/v2 HTTP {}", app_cfg.http.rest_bind))?;
-    let rest_opts = HttpServerOptions {
-        trusted_proxies: trusted_proxies.clone(),
-        ..HttpServerOptions::default()
-    };
+    let rest_opts = base_http_opts.clone();
     let rest_app = build_rest_router_with_options(engine.clone(), rest_opts);
     let rest_tls = match app_cfg.http.rest_tls_config()? {
         Some(ref cfg) => {
@@ -610,12 +837,9 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
     // 3. Admin REST API (127.0.0.1:8991)
     let admin_listener = bind_reuseport_listener(app_cfg.admin.bind)
         .with_context(|| format!("failed to bind Admin HTTP {}", app_cfg.admin.bind))?;
-    let admin_opts = HttpServerOptions {
-        trusted_proxies: trusted_proxies.clone(),
-        cors_allowed_origins: app_cfg.admin.cors_allowed_origins.clone(),
-        tls_reload_registry: Some(tls_registry.clone()),
-        ..HttpServerOptions::default()
-    };
+    let mut admin_opts = base_http_opts;
+    admin_opts.cors_allowed_origins = app_cfg.admin.cors_allowed_origins.clone();
+    admin_opts.tls_reload_registry = Some(tls_registry.clone());
     let admin_app = build_admin_router_with_options(
         engine.clone(),
         app_cfg.effective_admin_token(),
@@ -689,29 +913,18 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
 
     // 5. Optional SMPP TLS Server
     let smpp_tls_task = if let Some(tls_bind) = app_cfg.smpp_server.tls_bind {
-        let cert_path = app_cfg
+        let (cert_path, key_path) = app_cfg
             .smpp_server
-            .cert_path
-            .as_ref()
-            .context("tls_bind requires cert_path")?;
-        let key_path = app_cfg
-            .smpp_server
-            .key_path
-            .as_ref()
-            .context("tls_bind requires key_path")?;
-        let tls = ReloadableServerTls::from_files(cert_path, key_path)
+            .tls_pair()?
+            .context("[smpp_server].tls_bind requires both tls_cert_path and tls_key_path")?;
+        let tls = ReloadableServerTls::from_files(&cert_path, &key_path)
             .context("failed to load SMPP server TLS certificates")?;
         let tls_for_reload = tls.clone();
-        tls_registry.register(
-            "smpp_tls",
-            cert_path.clone(),
-            key_path.clone(),
-            move |cert, key| {
-                tls_for_reload
-                    .reload_from_files(cert, key)
-                    .map_err(|e| e.to_string())
-            },
-        );
+        tls_registry.register("smpp_tls", cert_path, key_path, move |cert, key| {
+            tls_for_reload
+                .reload_from_files(cert, key)
+                .map_err(|e| e.to_string())
+        });
         let tls_server = SmppServer::new(
             smpp_cfg,
             engine.smpp_handler(),
@@ -756,12 +969,9 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
             }
             None => None,
         };
-        let grpc_cfg = GrpcServerConfig {
-            tls: None,
-            reloadable_tls: grpc_reloadable_tls,
-            trusted_proxies,
-            ..GrpcServerConfig::default()
-        };
+        let grpc_cfg = app_cfg
+            .grpc
+            .to_server_config(trusted_proxies, grpc_reloadable_tls);
         let grpc_engine = engine.clone();
         let grpc_cancel = cancel.clone();
         let local_grpc_addr = grpc_listener.local_addr()?;
@@ -1149,6 +1359,12 @@ insecure_dev_admin = false
                 (k == "SMSG_ADMIN_TOKEN").then(|| "prod-strong-token-example-0123456789".to_owned())
             })
             .expect("config/smsg.example.toml should parse with strong SMSG_ADMIN_TOKEN");
+            assert_eq!(cfg.schema_version, 1);
+            assert!(
+                cfg.deprecation_warnings.is_empty(),
+                "config/smsg.example.toml must not use deprecated TLS keys: {:?}",
+                cfg.deprecation_warnings
+            );
             assert_eq!(cfg.mode, "standalone");
             assert_eq!(cfg.grpc.bind.as_deref(), Some("127.0.0.1:50051"));
             assert!(cfg.compat.refund_on_permanent_failure);
@@ -1686,5 +1902,837 @@ trusted_proxies = ["not-a-cidr"]
             }
             _ => panic!("expected SimCommands::Web"),
         }
+    }
+
+    #[test]
+    fn schema_version_validation_accepts_v1_and_rejects_unknown_versions() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Omitted schema_version defaults to 1.
+        let omitted = dir.path().join("omitted.toml");
+        std::fs::write(
+            &omitted,
+            r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+"#,
+        )
+        .unwrap();
+        let cfg = AppConfig::load_with_env(&omitted, |_| None).expect("default schema_version");
+        assert_eq!(cfg.schema_version, 1);
+
+        // Explicit schema_version = 1 succeeds.
+        let v1 = dir.path().join("v1.toml");
+        std::fs::write(
+            &v1,
+            r#"
+schema_version = 1
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+"#,
+        )
+        .unwrap();
+        let cfg_v1 = AppConfig::load_with_env(&v1, |_| None).expect("explicit schema_version = 1");
+        assert_eq!(cfg_v1.schema_version, 1);
+
+        // Future schema_version = 99 and invalid 0 are rejected with a clear message.
+        for bad in [0u32, 2, 99] {
+            let path = dir.path().join(format!("v{bad}.toml"));
+            std::fs::write(
+                &path,
+                format!(
+                    r#"
+schema_version = {bad}
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+"#
+                ),
+            )
+            .unwrap();
+            let err = AppConfig::load_with_env(&path, |_| None)
+                .expect_err("unknown schema_version must be rejected");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("schema_version") && msg.contains(&bad.to_string()),
+                "expected clear schema_version error for {bad}, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn deny_unknown_fields_rejects_misspelled_top_level_and_nested_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases: &[(&str, &str)] = &[
+            (
+                "top_level",
+                r#"
+schema_version = 1
+mod_typo = "standalone"
+[admin]
+insecure_dev_admin = true
+"#,
+            ),
+            (
+                "compat_refund_typo",
+                r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[compat]
+refund_on_perm_failure = false
+"#,
+            ),
+            (
+                "http_typo",
+                r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[http]
+max_body_bytez = 1024
+"#,
+            ),
+            (
+                "smpp_typo",
+                r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[smpp_server]
+system_ids = "smsg"
+"#,
+            ),
+            (
+                "grpc_typo",
+                r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[grpc]
+max_batch_sizes = 500
+"#,
+            ),
+            (
+                "admin_typo",
+                r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+tokens = "abc"
+"#,
+            ),
+            (
+                "cluster_typo",
+                r#"
+mode = "cluster"
+[admin]
+insecure_dev_admin = true
+[cluster]
+nats_urls = ["nats://127.0.0.1:4222"]
+postgres_url = "postgres://smsg@127.0.0.1:5432/smsg"
+pg_max_conns = 16
+"#,
+            ),
+            (
+                "security_typo",
+                r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[security]
+allow_priv_webhooks = true
+"#,
+            ),
+            (
+                "logging_typo",
+                r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[logging]
+levels = "debug"
+"#,
+            ),
+            (
+                "cdr_typo",
+                r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[cdr]
+store_enable = true
+"#,
+            ),
+            (
+                "telemetry_typo",
+                r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[telemetry]
+sample_rate = 0.5
+"#,
+            ),
+            (
+                "storage_typo",
+                r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[storage]
+sqlite_max_conns = 16
+"#,
+            ),
+            (
+                "wal_typo",
+                r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[wal]
+sync_modes = "sync_data"
+"#,
+            ),
+            (
+                "dlr_typo",
+                r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[dlr]
+retention_hrs = 24
+"#,
+            ),
+            (
+                "engine_typo",
+                r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[engine]
+dlr_max_retry = 5
+"#,
+            ),
+            (
+                "bootstrap_user_typo",
+                r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[[bootstrap.users]]
+uid = "u1"
+gid = "g1"
+username = "demo"
+password = "pw"
+balnce = 10.0
+"#,
+            ),
+            (
+                "bootstrap_connector_typo",
+                r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[[bootstrap.smpp_connectors]]
+cid = "c1"
+host = "127.0.0.1"
+port = 2776
+max_windo = 128
+"#,
+            ),
+        ];
+
+        for (name, content) in cases {
+            let path = dir.path().join(format!("{name}.toml"));
+            std::fs::write(&path, content).unwrap();
+            let err = AppConfig::load_with_env(&path, |_| None)
+                .expect_err(&format!("misspelled key case '{name}' must fail parse"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("unknown field"),
+                "expected 'unknown field' error for '{name}', got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn smpp_server_supports_canonical_tls_keys_and_deprecated_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Canonical tls_cert_path / tls_key_path -> no deprecation warnings.
+        let canonical = dir.path().join("canonical.toml");
+        std::fs::write(
+            &canonical,
+            r#"
+schema_version = 1
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[smpp_server]
+bind = "0.0.0.0:2775"
+tls_bind = "0.0.0.0:2776"
+tls_cert_path = "/etc/smsg/tls/server.crt"
+tls_key_path = "/etc/smsg/tls/server.key"
+"#,
+        )
+        .unwrap();
+        let cfg = AppConfig::load_with_env(&canonical, |_| None).expect("canonical SMPP TLS");
+        assert!(cfg.deprecation_warnings.is_empty());
+        let (cert, key) = cfg.smpp_server.tls_pair().unwrap().unwrap();
+        assert_eq!(cert, PathBuf::from("/etc/smsg/tls/server.crt"));
+        assert_eq!(key, PathBuf::from("/etc/smsg/tls/server.key"));
+
+        // Deprecated cert_path / key_path aliases still parse and surface warnings.
+        let legacy = dir.path().join("legacy.toml");
+        std::fs::write(
+            &legacy,
+            r#"
+schema_version = 1
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[smpp_server]
+bind = "0.0.0.0:2775"
+tls_bind = "0.0.0.0:2776"
+cert_path = "/etc/smsg/tls/legacy.crt"
+key_path = "/etc/smsg/tls/legacy.key"
+"#,
+        )
+        .unwrap();
+        let cfg_legacy = AppConfig::load_with_env(&legacy, |_| None).expect("legacy SMPP TLS");
+        let (l_cert, l_key) = cfg_legacy.smpp_server.tls_pair().unwrap().unwrap();
+        assert_eq!(l_cert, PathBuf::from("/etc/smsg/tls/legacy.crt"));
+        assert_eq!(l_key, PathBuf::from("/etc/smsg/tls/legacy.key"));
+        assert!(
+            cfg_legacy
+                .deprecation_warnings
+                .iter()
+                .any(|w| w.contains("[smpp_server].cert_path")),
+            "expected deprecation warning for cert_path, got: {:?}",
+            cfg_legacy.deprecation_warnings
+        );
+        assert!(
+            cfg_legacy
+                .deprecation_warnings
+                .iter()
+                .any(|w| w.contains("[smpp_server].key_path")),
+            "expected deprecation warning for key_path, got: {:?}",
+            cfg_legacy.deprecation_warnings
+        );
+
+        // tls_bind without cert/key must fail validation.
+        let missing_tls = dir.path().join("missing-smpp-tls.toml");
+        std::fs::write(
+            &missing_tls,
+            r#"
+mode = "standalone"
+[admin]
+insecure_dev_admin = true
+[smpp_server]
+tls_bind = "0.0.0.0:2776"
+"#,
+        )
+        .unwrap();
+        assert!(AppConfig::load_with_env(&missing_tls, |_| None).is_err());
+    }
+
+    #[test]
+    fn all_tuning_knobs_parse_and_map_accurately() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tuned.toml");
+        std::fs::write(
+            &path,
+            r#"
+schema_version = 1
+mode = "cluster"
+data_dir = "/tmp/smsg-tuned"
+
+[storage]
+sqlite_max_connections = 16
+
+[wal]
+cache_size_bytes = 536870912
+segment_max_bytes = 134217728
+segment_max_entries = 100000
+group_commit_max_msgs = 8192
+channel_capacity = 32768
+max_queue_depth = 2000000
+sync_mode = "sync_all"
+
+[dlr]
+cache_size_bytes = 268435456
+moka_max_capacity = 3000000
+pending_msg_capacity = 750000
+retention_hours = 96
+
+[engine]
+dlr_http_timeout_secs = 15
+dlr_retry_delay_secs = 20
+dlr_max_retries = 5
+mo_http_timeout_secs = 12
+mo_retry_delay_secs = 25
+mo_max_retries = 4
+submit_not_ready_retry_secs = 10
+submit_not_ready_max_age_secs = 600
+idempotency_ttl_secs = 3600
+idempotency_max_entries = 50000
+
+[http]
+legacy_bind = "127.0.0.1:1401"
+rest_bind = "127.0.0.1:1402"
+request_timeout_secs = 45
+max_body_bytes = 4194304
+max_batch_recipients = 25000
+max_v2_batch_items = 5000
+max_concurrent_batches = 128
+max_schedule_horizon_secs = 86400
+admin_auth_max_failures_per_min = 20
+
+[grpc]
+bind = "127.0.0.1:50051"
+max_batch_size = 2000
+concurrency_limit_per_connection = 512
+request_timeout_secs = 60
+max_decoding_message_size = 33554432
+stream_max_in_flight = 1024
+
+[admin]
+insecure_dev_admin = true
+
+[cluster]
+node_id = "node-tuned"
+nats_urls = ["nats://nats-1:4222"]
+postgres_url = "postgres://smsg:pw@pg:5432/smsg"
+stream_replicas = 3
+lease_ttl_secs = 20
+lease_renew_secs = 6
+self_fence_secs = 12.5
+credit_lease_chunk = 250.0
+credit_lease_ttl_secs = 90
+mt_stream_max_bytes = 8589934592
+mt_stream_max_msgs = 20000000
+mt_stream_max_age_secs = 1209600
+dlq_stream_max_bytes = 4294967296
+dlq_stream_max_msgs = 10000000
+dlq_stream_max_age_secs = 5184000
+dlr_ttl_hours = 120
+dlr_pending_ttl_hours = 48
+pg_max_connections = 64
+"#,
+        )
+        .unwrap();
+
+        let cfg = AppConfig::load_with_env(&path, |_| None).expect("tuned config should parse");
+
+        // StandaloneStoreConfig
+        let store_cfg = cfg.to_standalone_store_config();
+        assert_eq!(store_cfg.sqlite_max_connections, 16);
+
+        // WalConfig
+        let wal_cfg = cfg.to_wal_config().unwrap();
+        assert_eq!(wal_cfg.cache_size_bytes, 536_870_912);
+        assert_eq!(wal_cfg.segment_max_bytes, 134_217_728);
+        assert_eq!(wal_cfg.segment_max_entries, 100_000);
+        assert_eq!(wal_cfg.group_commit_max_msgs, 8_192);
+        assert_eq!(wal_cfg.channel_capacity, 32_768);
+        assert_eq!(wal_cfg.max_queue_depth, 2_000_000);
+        assert_eq!(wal_cfg.sync_mode, fjall::PersistMode::SyncAll);
+
+        // Test sync_mode = "buffered" and "sync_data" and invalid rejection
+        let mut wal_toml = cfg.wal.clone();
+        wal_toml.sync_mode = "buffered".to_owned();
+        assert_eq!(
+            wal_toml.to_wal_config().unwrap().sync_mode,
+            fjall::PersistMode::Buffer
+        );
+        wal_toml.sync_mode = "sync_data".to_owned();
+        assert_eq!(
+            wal_toml.to_wal_config().unwrap().sync_mode,
+            fjall::PersistMode::SyncData
+        );
+        wal_toml.sync_mode = "bogus".to_owned();
+        assert!(wal_toml.to_wal_config().is_err());
+
+        // DlrConfig
+        let dlr_cfg = cfg.to_dlr_config();
+        assert_eq!(dlr_cfg.cache_size_bytes, 268_435_456);
+        assert_eq!(dlr_cfg.moka_max_capacity, 3_000_000);
+        assert_eq!(dlr_cfg.pending_msg_capacity, 750_000);
+        assert_eq!(dlr_cfg.retention_hours, 96);
+
+        // EngineConfig
+        let eng_cfg = cfg.to_engine_config().unwrap();
+        assert_eq!(eng_cfg.dlr_http_timeout_secs, 15);
+        assert_eq!(eng_cfg.dlr_retry_delay_secs, 20);
+        assert_eq!(eng_cfg.dlr_max_retries, 5);
+        assert_eq!(eng_cfg.mo_http_timeout_secs, 12);
+        assert_eq!(eng_cfg.mo_retry_delay_secs, 25);
+        assert_eq!(eng_cfg.mo_max_retries, 4);
+        assert_eq!(eng_cfg.submit_not_ready_retry_secs, 10);
+        assert_eq!(eng_cfg.submit_not_ready_max_age_secs, 600);
+        assert_eq!(eng_cfg.idempotency_ttl_secs, 3_600);
+        assert_eq!(eng_cfg.idempotency_max_entries, 50_000);
+
+        // HttpServerOptions
+        let http_opts = cfg.http.to_server_options(Vec::new());
+        assert_eq!(http_opts.request_timeout, Some(Duration::from_secs(45)));
+        assert_eq!(http_opts.max_body_bytes, 4_194_304);
+        assert_eq!(http_opts.max_batch_recipients, 25_000);
+        assert_eq!(http_opts.max_v2_batch_items, 5_000);
+        assert_eq!(http_opts.max_concurrent_batches, 128);
+        assert_eq!(http_opts.max_schedule_horizon, Duration::from_secs(86_400));
+        assert_eq!(http_opts.admin_auth_max_failures_per_min, 20);
+
+        // GrpcServerConfig
+        let grpc_cfg = cfg.grpc.to_server_config(Vec::new(), None);
+        assert_eq!(grpc_cfg.max_batch_size, 2_000);
+        assert_eq!(grpc_cfg.concurrency_limit_per_connection, 512);
+        assert_eq!(grpc_cfg.request_timeout, Some(Duration::from_secs(60)));
+        assert_eq!(grpc_cfg.max_decoding_message_size, 33_554_432);
+        assert_eq!(grpc_cfg.stream_max_in_flight, 1_024);
+
+        // ClusterStoreConfig
+        let cluster_cfg = cfg.cluster.as_ref().unwrap().to_store_config();
+        assert_eq!(cluster_cfg.mt_stream_max_bytes, 8_589_934_592);
+        assert_eq!(cluster_cfg.mt_stream_max_msgs, 20_000_000);
+        assert_eq!(cluster_cfg.mt_stream_max_age_secs, 1_209_600);
+        assert_eq!(cluster_cfg.dlq_stream_max_bytes, 4_294_967_296);
+        assert_eq!(cluster_cfg.dlq_stream_max_msgs, 10_000_000);
+        assert_eq!(cluster_cfg.dlq_stream_max_age_secs, 5_184_000);
+        assert_eq!(cluster_cfg.dlr_ttl_hours, 120);
+        assert_eq!(cluster_cfg.dlr_pending_ttl_hours, 48);
+        assert_eq!(cluster_cfg.pg_max_connections, 64);
+
+        // request_timeout_secs = 0 disables timeout (None) for both HTTP and gRPC.
+        let mut http_zero = cfg.http.clone();
+        http_zero.request_timeout_secs = 0;
+        assert_eq!(
+            http_zero.to_server_options(Vec::new()).request_timeout,
+            None
+        );
+        let mut grpc_zero = cfg.grpc.clone();
+        grpc_zero.request_timeout_secs = 0;
+        assert_eq!(
+            grpc_zero.to_server_config(Vec::new(), None).request_timeout,
+            None
+        );
+    }
+
+    #[test]
+    fn db_url_redaction_strips_all_password_forms() {
+        assert_eq!(
+            redact_db_url("postgres://smsg:s3cr3t@pg.internal:5432/smsg"),
+            "postgres://***@pg.internal:5432/smsg"
+        );
+        assert_eq!(
+            redact_db_url("postgresql://smsg:p@ss!word@pg.internal:5432/smsg?sslmode=require"),
+            "postgresql://***@pg.internal:5432/smsg?sslmode=require"
+        );
+        assert_eq!(
+            redact_db_url("postgres://smsg@pg:5432/smsg?password=topsecret&sslmode=verify-full"),
+            "postgres://***@pg:5432/smsg?password=***&sslmode=verify-full"
+        );
+        assert_eq!(
+            redact_db_url(
+                "host=pg.internal port=5432 user=smsg password='my secret pass' dbname=smsg"
+            ),
+            "host=pg.internal port=5432 user=smsg password=*** dbname=smsg"
+        );
+        assert_eq!(
+            redact_db_url("host=pg user=smsg password=plainpass dbname=smsg"),
+            "host=pg user=smsg password=*** dbname=smsg"
+        );
+        assert_eq!(
+            redact_db_url("postgres://pg.internal:5432/smsg"),
+            "postgres://pg.internal:5432/smsg"
+        );
+    }
+
+    #[test]
+    fn cli_parses_db_migrate_subcommands() {
+        let by_cfg = Cli::try_parse_from(["smsg", "db", "migrate", "--config", "smsg.toml"])
+            .expect("parse db migrate --config");
+        match by_cfg.command {
+            Commands::Db(DbArgs {
+                command:
+                    DbCommands::Migrate {
+                        config,
+                        sqlite_path,
+                        postgres_url,
+                    },
+            }) => {
+                assert_eq!(config, Some(PathBuf::from("smsg.toml")));
+                assert!(sqlite_path.is_none());
+                assert!(postgres_url.is_none());
+            }
+            _ => panic!("expected Commands::Db"),
+        }
+
+        let by_sqlite =
+            Cli::try_parse_from(["smsg", "db", "migrate", "--sqlite-path", "/tmp/a.db"])
+                .expect("parse db migrate --sqlite-path");
+        match by_sqlite.command {
+            Commands::Db(DbArgs {
+                command:
+                    DbCommands::Migrate {
+                        sqlite_path,
+                        postgres_url,
+                        ..
+                    },
+            }) => {
+                assert_eq!(sqlite_path, Some(PathBuf::from("/tmp/a.db")));
+                assert!(postgres_url.is_none());
+            }
+            _ => panic!("expected Commands::Db"),
+        }
+
+        let by_pg = Cli::try_parse_from([
+            "smsg",
+            "db",
+            "migrate",
+            "--postgres-url",
+            "postgres://smsg:secret@127.0.0.1:5432/smsg",
+        ])
+        .expect("parse db migrate --postgres-url");
+        assert!(matches!(
+            by_pg.command,
+            Commands::Db(DbArgs {
+                command: DbCommands::Migrate {
+                    postgres_url: Some(_),
+                    ..
+                }
+            })
+        ));
+
+        // --sqlite-path and --postgres-url are mutually exclusive.
+        assert!(
+            Cli::try_parse_from([
+                "smsg",
+                "db",
+                "migrate",
+                "--sqlite-path",
+                "/tmp/a.db",
+                "--postgres-url",
+                "postgres://pg/smsg",
+            ])
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn db_migrate_runs_on_fresh_and_legacy_v053_sqlite_databases() {
+        use sqlx::Row;
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Fresh SQLite database via --sqlite-path override.
+        let fresh_db = dir.path().join("fresh/config.db");
+        let summary = run_db_migrate(None, Some(fresh_db.clone()), None)
+            .await
+            .expect("fresh sqlite migration");
+        assert_eq!(summary.mode, "standalone");
+        assert_eq!(summary.target, fresh_db.display().to_string());
+
+        let fresh_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&fresh_db))
+            .await
+            .unwrap();
+        let api_keys_exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'api_keys'",
+        )
+        .fetch_one(&fresh_pool)
+        .await
+        .unwrap();
+        assert_eq!(api_keys_exists, 1);
+        fresh_pool.close().await;
+
+        // 2. Fresh SQLite database via --config (without SMSG_ADMIN_TOKEN, as in K8s init containers).
+        let cfg_data_dir = dir.path().join("from-config-data");
+        let cfg_path = dir.path().join("migrate-standalone.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+schema_version = 1
+mode = "standalone"
+data_dir = "{}"
+[admin]
+insecure_dev_admin = false
+"#,
+                cfg_data_dir.display()
+            ),
+        )
+        .unwrap();
+        let cfg_summary = run_db_migrate(Some(cfg_path), None, None)
+            .await
+            .expect("config-driven standalone sqlite migration");
+        assert_eq!(cfg_summary.mode, "standalone");
+        assert!(cfg_data_dir.join("config.db").exists());
+
+        // 3. Legacy pre-v0.6.0 / v0.5.3 SQLite database (no _sqlx_migrations, no tenant_id, no api_keys,
+        //    no lease_seq on user_quotas, lowercase status in submit_log).
+        let legacy_db = dir.path().join("legacy-v053.db");
+        let legacy_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&legacy_db)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            r#"
+CREATE TABLE groups (
+    gid TEXT PRIMARY KEY NOT NULL,
+    enabled INTEGER NOT NULL
+);
+CREATE TABLE users (
+    uid TEXT PRIMARY KEY NOT NULL,
+    gid TEXT NOT NULL,
+    username TEXT NOT NULL UNIQUE,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE user_quotas (
+    uid TEXT PRIMARY KEY NOT NULL,
+    balance_micros INTEGER,
+    sms_count INTEGER,
+    early_percent INTEGER,
+    http_throughput REAL,
+    smpps_throughput REAL,
+    wal_seq INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE submit_log (
+    msg_id TEXT PRIMARY KEY NOT NULL,
+    server_msgid TEXT,
+    client_ref TEXT,
+    uid TEXT,
+    gid TEXT,
+    source_connector TEXT NOT NULL,
+    routed_cid TEXT,
+    source_addr TEXT NOT NULL,
+    destination_addr TEXT NOT NULL,
+    parts INTEGER NOT NULL DEFAULT 1,
+    unit_rate_micros INTEGER NOT NULL DEFAULT 0,
+    total_charge_micros INTEGER NOT NULL DEFAULT 0,
+    short_message TEXT,
+    status TEXT NOT NULL,
+    status_code TEXT,
+    dlr_err TEXT,
+    trials INTEGER NOT NULL DEFAULT 0,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+INSERT INTO groups (gid, enabled) VALUES ('g1', 1);
+INSERT INTO users (uid, gid, username, payload_json) VALUES ('u1', 'g1', 'alice', '{}');
+INSERT INTO user_quotas (uid, balance_micros, wal_seq) VALUES ('u1', 5000000, 42);
+INSERT INTO submit_log (msg_id, source_connector, source_addr, destination_addr, status, created_at, updated_at)
+VALUES ('m1', 'http', 'SMSG', '62812345', 'delivrd', '2026-01-01T00:00:00Z', '2026-01-01T00:00:01Z');
+"#,
+        )
+        .execute(&legacy_pool)
+        .await
+        .unwrap();
+        legacy_pool.close().await;
+
+        // Run migration twice to prove idempotency.
+        run_db_migrate(None, Some(legacy_db.clone()), None)
+            .await
+            .expect("legacy v0.5.3 migration pass 1");
+        run_db_migrate(None, Some(legacy_db.clone()), None)
+            .await
+            .expect("legacy v0.5.3 migration pass 2 (idempotent)");
+
+        let verify_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&legacy_db))
+            .await
+            .unwrap();
+        let row = sqlx::query(
+            "SELECT tenant_id, status, buy_rate_micros, margin_micros FROM submit_log WHERE msg_id = 'm1'",
+        )
+        .fetch_one(&verify_pool)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<String, _>("tenant_id"), "default");
+        assert_eq!(row.get::<String, _>("status"), "DELIVRD");
+        assert!(row.get::<Option<i64>, _>("buy_rate_micros").is_none());
+        assert!(row.get::<Option<i64>, _>("margin_micros").is_none());
+
+        let lease_seq: i64 =
+            sqlx::query_scalar("SELECT lease_seq FROM user_quotas WHERE uid = 'u1'")
+                .fetch_one(&verify_pool)
+                .await
+                .unwrap();
+        assert_eq!(lease_seq, 0);
+
+        let api_keys_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_keys")
+            .fetch_one(&verify_pool)
+            .await
+            .unwrap();
+        assert_eq!(api_keys_count, 0);
+        verify_pool.close().await;
+
+        // 4. Missing all arguments must fail cleanly.
+        assert!(run_db_migrate(None, None, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn open_standalone_engine_respects_toml_tuning_knobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("engine-data");
+        let cfg_path = dir.path().join("engine.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+schema_version = 1
+mode = "standalone"
+data_dir = "{}"
+
+[storage]
+sqlite_max_connections = 4
+
+[wal]
+cache_size_bytes = 16777216
+segment_max_bytes = 4194304
+segment_max_entries = 1000
+max_queue_depth = 10000
+sync_mode = "buffered"
+
+[dlr]
+cache_size_bytes = 16777216
+moka_max_capacity = 10000
+retention_hours = 24
+
+[engine]
+dlr_http_timeout_secs = 15
+idempotency_ttl_secs = 600
+idempotency_max_entries = 2048
+
+[admin]
+insecure_dev_admin = true
+"#,
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let app_cfg = AppConfig::load_with_env(&cfg_path, |_| None).unwrap();
+        let engine_cfg = app_cfg.to_engine_config().unwrap();
+        assert_eq!(engine_cfg.dlr_http_timeout_secs, 15);
+        assert_eq!(engine_cfg.idempotency_ttl_secs, 600);
+        assert_eq!(engine_cfg.idempotency_max_entries, 2048);
+
+        let engine = open_standalone_engine(&app_cfg, engine_cfg)
+            .await
+            .expect("open standalone engine with custom tuning");
+        engine.shutdown().await;
     }
 }

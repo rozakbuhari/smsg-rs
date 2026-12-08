@@ -1,7 +1,7 @@
 use crate::config::{
     AppConfig, BootstrapConfig, BootstrapFilter, BootstrapGroup, BootstrapHttpConnector,
     BootstrapMoRoute, BootstrapMoWeightedTarget, BootstrapMtRoute, BootstrapMtWeightedTarget,
-    BootstrapSmppConnector, BootstrapUser,
+    BootstrapSmppConnector, BootstrapUser, CURRENT_SCHEMA_VERSION,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{NaiveDate, NaiveTime};
@@ -20,7 +20,7 @@ use smsg_router::{
 use smsg_store::{
     AnyConfigStore, ConfigStore, FilterRecord, InterceptorDirection, InterceptorRecord,
     MoRouteRecord, MtRouteRecord, StandaloneConfigStore, connect_cluster_stores_with_nats,
-    open_sqlite_pool,
+    open_sqlite_pool_with_config,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -3342,8 +3342,13 @@ pub fn render_migrated_output(
         OutputFormat::Toml => {
             let (bootstrap, toml_warnings) = report.snapshot.to_bootstrap_config();
             let app_cfg = AppConfig {
+                schema_version: CURRENT_SCHEMA_VERSION,
                 mode: "standalone".to_owned(),
                 data_dir: std::path::PathBuf::from("/var/lib/smsg"),
+                storage: Default::default(),
+                wal: Default::default(),
+                dlr: Default::default(),
+                engine: Default::default(),
                 http: Default::default(),
                 smpp_server: Default::default(),
                 grpc: Default::default(),
@@ -3359,6 +3364,7 @@ pub fn render_migrated_output(
                 cdr: Default::default(),
                 telemetry: Default::default(),
                 bootstrap,
+                deprecation_warnings: Vec::new(),
             };
             let body = toml::to_string_pretty(&app_cfg)
                 .context("failed to serialize migrated config to TOML")?;
@@ -3445,9 +3451,12 @@ pub async fn open_config_store(app_cfg: &AppConfig) -> Result<Arc<AnyConfigStore
             format!("failed to create data_dir '{}'", app_cfg.data_dir.display())
         })?;
         let sqlite_path = app_cfg.data_dir.join("config.db");
-        let pool = open_sqlite_pool(&sqlite_path)
-            .await
-            .with_context(|| format!("failed to open SQLite store '{}'", sqlite_path.display()))?;
+        let pool =
+            open_sqlite_pool_with_config(&sqlite_path, &app_cfg.to_standalone_store_config())
+                .await
+                .with_context(|| {
+                    format!("failed to open SQLite store '{}'", sqlite_path.display())
+                })?;
         let store = Arc::new(
             StandaloneConfigStore::from_pool(pool)
                 .await
@@ -3805,6 +3814,7 @@ pub async fn cmd_config_apply(config_path: &Path, file_path: &Path, dry_run: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smsg_store::open_sqlite_pool;
 
     #[test]
     fn rejects_binary_pickle_protocols_2_through_5() {
