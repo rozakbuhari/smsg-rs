@@ -36,6 +36,8 @@ jobs:
         with:
           fetch-depth: 0
       - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ github.token }}
       - name: Lint protobuf schemas
         run: buf lint
       - name: Check protobuf breaking changes against main (post-v0.6.0 contract freeze)
