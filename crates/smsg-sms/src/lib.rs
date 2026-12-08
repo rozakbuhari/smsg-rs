@@ -20,10 +20,14 @@ pub use gsm0338::{
     encode_gsm0338_unpacked, encode_gsm0338_with_shift, pack_septets,
     select_national_language_shift, unpack_septets,
 };
+#[cfg(feature = "reassembly")]
 pub use reassembly::{
     DEFAULT_MAX_REASSEMBLY_BYTES, DEFAULT_MAX_REASSEMBLY_ENTRIES, DEFAULT_REASSEMBLY_TTL,
-    MoReassembler, MultipartHeader, detect_multipart, detect_multipart_with_nli,
-    parse_udh_national_language, strip_udh_and_parse_nli, udh_body_offset,
+    MoReassembler,
+};
+pub use reassembly::{
+    MultipartHeader, detect_multipart, detect_multipart_with_nli, parse_udh_national_language,
+    strip_udh_and_parse_nli, udh_body_offset,
 };
 pub use receipt::{
     DlrPduMode, ESM_CLASS_DELIVERY_RECEIPT, ESM_CLASS_INTERMEDIATE_NOTIFICATION, OutboundReceipt,

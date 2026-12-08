@@ -4,22 +4,33 @@
 use crate::coding::is_sim_data_download;
 use crate::gsm0338::NationalLanguageShift;
 use crate::split::ESM_CLASS_UDHI;
+#[cfg(feature = "reassembly")]
 use bytes::{Bytes, BytesMut};
+#[cfg(feature = "reassembly")]
 use compact_str::CompactString;
+#[cfg(feature = "reassembly")]
 use scc::HashMap as SccHashMap;
+#[cfg(feature = "reassembly")]
 use scc::hash_map::Entry;
+#[cfg(feature = "reassembly")]
 use smsg_core::Cid;
+#[cfg(feature = "reassembly")]
 use std::collections::BTreeMap;
+#[cfg(feature = "reassembly")]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "reassembly")]
 use std::time::{Duration, Instant};
 
 /// Default TTL for incomplete multipart MO reassembly entries (300 seconds).
+#[cfg(feature = "reassembly")]
 pub const DEFAULT_REASSEMBLY_TTL: Duration = Duration::from_secs(300);
 
 /// Default cap on concurrent incomplete multipart MO assemblies to prevent OOM DoS.
+#[cfg(feature = "reassembly")]
 pub const DEFAULT_MAX_REASSEMBLY_ENTRIES: usize = 10_000;
 
 /// Default cap on total buffered payload bytes across all incomplete MO assemblies (32 MiB).
+#[cfg(feature = "reassembly")]
 pub const DEFAULT_MAX_REASSEMBLY_BYTES: usize = 32 * 1024 * 1024;
 
 /// Extracted multipart concatenation metadata from an inbound MO PDU.
@@ -168,8 +179,10 @@ pub fn detect_multipart(
     None
 }
 
+#[cfg(feature = "reassembly")]
 type ReassemblyKey = (Cid, CompactString, CompactString, u16, u8);
 
+#[cfg(feature = "reassembly")]
 struct ReassemblyEntry {
     /// Received segments keyed by 1-based sequence number (avoids upfront 255-slot allocation DoS).
     parts: BTreeMap<u8, Bytes>,
@@ -177,6 +190,7 @@ struct ReassemblyEntry {
     created_at: Instant,
 }
 
+#[cfg(feature = "reassembly")]
 impl ReassemblyEntry {
     fn new(now: Instant) -> Self {
         Self {
@@ -196,6 +210,7 @@ impl ReassemblyEntry {
 }
 
 /// Thread-safe, TTL- and memory-bounded multipart MO reassembler backed by `scc::HashMap`.
+#[cfg(feature = "reassembly")]
 pub struct MoReassembler {
     entries: SccHashMap<ReassemblyKey, ReassemblyEntry>,
     ttl: Duration,
@@ -204,12 +219,14 @@ pub struct MoReassembler {
     total_bytes: AtomicUsize,
 }
 
+#[cfg(feature = "reassembly")]
 impl Default for MoReassembler {
     fn default() -> Self {
         Self::new(DEFAULT_REASSEMBLY_TTL)
     }
 }
 
+#[cfg(feature = "reassembly")]
 impl MoReassembler {
     /// Create a new reassembler with the given expiration TTL and default memory/entry caps.
     pub fn new(ttl: Duration) -> Self {
@@ -432,7 +449,7 @@ impl MoReassembler {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "reassembly"))]
 mod tests {
     use super::*;
 
