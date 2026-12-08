@@ -2,10 +2,12 @@ use crate::cdr::{CdrEvent, CdrEventKind, CdrPipeline, format_status_code};
 use crate::cluster_ha::{ClusterEsmeRouter, ClusterMoReassembler};
 use crate::config::EngineConfig;
 use crate::dlr::{
-    DlrDispatchCtx, TaskDrainTracker, dispatch_dlr_receipt_with_ctx, dispatch_level1_dlr_with_ctx,
-    emit_dlr_cdr_with_tlvs, handle_inbound_dlr_with_ctx, is_inbound_dlr,
+    DlrDispatchCtx, LiveDlrCache, TaskDrainTracker, dispatch_dlr_receipt_with_ctx,
+    dispatch_level1_dlr_with_ctx, emit_dlr_cdr_with_tlvs, handle_inbound_dlr_with_ctx,
+    is_inbound_dlr, observe_dlr_turnaround,
 };
 use crate::interceptor::InterceptorClient;
+use crate::metrics::GatewayTelemetry;
 use crate::mo::{MoDispatchCtx, handle_inbound_mo_with_ctx};
 use crate::privacy::redact_content;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -125,6 +127,7 @@ pub struct ConnectorManager {
     interceptor_client: Arc<InterceptorClient>,
     mo_reassembler: Arc<MoReassembler>,
     cdr: Arc<CdrPipeline>,
+    telemetry: Arc<GatewayTelemetry>,
     engine_config: EngineConfig,
     outbound_tracker: TaskDrainTracker,
     dlr_dispatch_ctx: DlrDispatchCtx,
@@ -145,11 +148,48 @@ impl ConnectorManager {
         cdr: Arc<CdrPipeline>,
         engine_config: EngineConfig,
     ) -> Self {
+        Self::new_with_telemetry(
+            snapshots,
+            message_log,
+            dlr_store,
+            ledger,
+            smpp_registry,
+            interceptor_client,
+            mo_reassembler,
+            cdr,
+            Arc::new(GatewayTelemetry::new()),
+            LiveDlrCache::new(),
+            engine_config,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_telemetry(
+        snapshots: Arc<SnapshotStore>,
+        message_log: Arc<AnyMessageLog>,
+        dlr_store: Arc<AnyDlrStore>,
+        ledger: Arc<AnyLedger>,
+        smpp_registry: Arc<SmppServerRegistry>,
+        interceptor_client: Arc<InterceptorClient>,
+        mo_reassembler: Arc<MoReassembler>,
+        cdr: Arc<CdrPipeline>,
+        telemetry: Arc<GatewayTelemetry>,
+        live_dlr: LiveDlrCache,
+        engine_config: EngineConfig,
+    ) -> Self {
         let shared_http_client = interceptor_client.http_client().clone();
         let outbound_tracker = TaskDrainTracker::default();
-        let dlr_dispatch_ctx =
-            DlrDispatchCtx::new(shared_http_client.clone(), outbound_tracker.clone());
-        let mo_dispatch_ctx = MoDispatchCtx::new(shared_http_client, outbound_tracker.clone());
+        let dlr_dispatch_ctx = DlrDispatchCtx::new(
+            shared_http_client.clone(),
+            outbound_tracker.clone(),
+            telemetry.clone(),
+            live_dlr,
+        );
+        let mo_dispatch_ctx = MoDispatchCtx::new(
+            shared_http_client,
+            outbound_tracker.clone(),
+            telemetry.clone(),
+        );
         Self {
             pools: RwLock::new(HashMap::new()),
             slots: RwLock::new(HashMap::new()),
@@ -163,12 +203,19 @@ impl ConnectorManager {
             interceptor_client,
             mo_reassembler,
             cdr,
+            telemetry,
             engine_config,
             outbound_tracker,
             dlr_dispatch_ctx,
             mo_dispatch_ctx: RwLock::new(mo_dispatch_ctx),
             level1_dedup: Level1MultipartDedup::default(),
         }
+    }
+
+    /// Returns the shared [`GatewayTelemetry`] attached to this connector manager.
+    #[inline]
+    pub fn telemetry(&self) -> &Arc<GatewayTelemetry> {
+        &self.telemetry
     }
 
     /// Attaches a cluster-wide lease health predicate so [`Self::is_bound`] returns `true`
@@ -434,6 +481,10 @@ impl ConnectorManager {
                 h.shutdown();
             }
         }
+        // Drain any remaining in-flight submit workers unblocked by forced session shutdown.
+        if pool.egress_tracker.active_count() > 0 {
+            pool.egress_tracker.drain(Duration::from_secs(3)).await;
+        }
 
         // 3. Stop inbound DLR/MO tasks after sessions have closed.
         pool.inbound_cancel.cancel();
@@ -629,6 +680,10 @@ impl ConnectorManager {
         {
             warn!(cid = %cid, slot, "cluster SMPP slot unbind timed out after 5s; forcing shutdown");
             entry.handle.shutdown();
+        }
+        // Drain any remaining in-flight submit workers unblocked by forced session shutdown.
+        if entry.egress_tracker.active_count() > 0 {
+            entry.egress_tracker.drain(Duration::from_secs(3)).await;
         }
 
         // 3. Stop inbound DLR/MO task.
@@ -955,6 +1010,10 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
             settle_late_bill: None,
         };
         let _ = message_log.settle_egress(disp).await;
+        dlr_dispatch_ctx
+            .telemetry
+            .dlq_enqueued_total
+            .fetch_add(1, Ordering::Relaxed);
         emit_dead_letter_cdr(
             cdr,
             &leased,
@@ -1088,6 +1147,10 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
                 settle_late_bill: None,
             };
             let _ = message_log.settle_egress(disp).await;
+            dlr_dispatch_ctx
+                .telemetry
+                .dlq_enqueued_total
+                .fetch_add(1, Ordering::Relaxed);
             emit_dead_letter_cdr(
                 cdr,
                 &leased,
@@ -1334,6 +1397,22 @@ async fn handle_submit_success(
                     dlr_dispatch_ctx.tlv_stash.take(&key)
                 };
                 for receipt in early_receipts {
+                    let now = Utc::now();
+                    dlr_dispatch_ctx
+                        .telemetry
+                        .dlr_early_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    dlr_dispatch_ctx
+                        .telemetry
+                        .dlr_matched_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    observe_dlr_turnaround(&dlr_dispatch_ctx.telemetry, &reg, now);
+                    dlr_dispatch_ctx.live_dlr.record(
+                        reg.parent_msg_id,
+                        receipt.stat.clone(),
+                        (!receipt.err.is_empty()).then(|| receipt.err.clone()),
+                        now,
+                    );
                     debug!(
                         cid = %cfg.cid,
                         msg_id = %part.parent_msg_id,
@@ -1474,6 +1553,10 @@ async fn handle_submit_remote_error(
         settle_late_bill: None,
     };
     let _ = message_log.settle_egress(disp).await;
+    dlr_dispatch_ctx
+        .telemetry
+        .dlq_enqueued_total
+        .fetch_add(1, Ordering::Relaxed);
     emit_dead_letter_cdr(
         cdr,
         leased,
@@ -1554,6 +1637,10 @@ async fn handle_not_ready(
             settle_late_bill: None,
         };
         let _ = message_log.settle_egress(disp).await;
+        dlr_dispatch_ctx
+            .telemetry
+            .dlq_enqueued_total
+            .fetch_add(1, Ordering::Relaxed);
         emit_dead_letter_cdr(
             cdr,
             leased,

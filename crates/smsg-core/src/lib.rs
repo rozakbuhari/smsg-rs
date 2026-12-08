@@ -1,3 +1,4 @@
+#[cfg(feature = "runtime")]
 pub mod auth;
 pub mod connector;
 pub mod error;
@@ -5,9 +6,11 @@ pub mod group;
 pub mod ids;
 pub mod money;
 pub mod routable;
+#[cfg(feature = "runtime")]
 pub mod trace;
 pub mod user;
 
+#[cfg(feature = "runtime")]
 pub use auth::{AuthCache, AuthSuccess, DEFAULT_LOCKOUT_DURATION, MAX_LOCKOUT_MULTIPLIER};
 pub use connector::{
     AddressValidationError, BindMode, CustomTlv, DlrMsgIdBase, HttpConnector, HttpMethod,
@@ -23,10 +26,13 @@ pub use group::Group;
 pub use ids::{Cid, Fid, Gid, IdError, Uid, validate_username};
 pub use money::{BillingPolicy, Money, default_refund_on_permanent_failure};
 pub use routable::{DlrLevel, PduParamLocks, RoutableMo, RoutableMt};
+#[cfg(feature = "runtime")]
 pub use trace::{TRACEPARENT_HEADER, TraceContext};
+#[cfg(feature = "runtime")]
+pub use user::CompiledValueFilters;
 pub use user::{
-    CompiledValueFilters, MtAuthorizations, MtCredential, MtDefaults, MtQuotas, MtValueFilters,
-    PasswordHash, RedactedUser, SmppsCredential, User,
+    MtAuthorizations, MtCredential, MtDefaults, MtQuotas, MtValueFilters, PasswordHash,
+    RedactedUser, SmppsCredential, User,
 };
 
 #[cfg(test)]
@@ -73,6 +79,7 @@ mod tests {
         assert!(!cred.is_ip_allowed(denied));
     }
 
+    #[cfg(feature = "runtime")]
     #[tokio::test]
     async fn auth_cache_respects_epoch_and_group_disable() {
         let cache = AuthCache::default();
@@ -269,6 +276,7 @@ mod tests {
         assert!(!locks.contains(PduParamLocks::VALIDITY_PERIOD));
     }
 
+    #[cfg(feature = "runtime")]
     #[test]
     fn redacted_user_and_connector_dtos_omit_secrets() {
         let uid = Uid::new("u1").unwrap();
@@ -313,6 +321,7 @@ mod tests {
         assert!(!cfg.redacted().password_set);
     }
 
+    #[cfg(feature = "runtime")]
     #[tokio::test]
     async fn auth_cache_throttles_unknown_probes_with_exponential_lockout() {
         use std::time::Duration;
@@ -368,6 +377,7 @@ mod tests {
         assert!(!cache.is_ip_blocked(ip));
     }
 
+    #[cfg(feature = "runtime")]
     #[tokio::test]
     async fn auth_cache_prunes_stale_failure_limiter_entries() {
         use std::net::Ipv4Addr;

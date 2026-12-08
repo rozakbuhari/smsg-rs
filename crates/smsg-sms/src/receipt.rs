@@ -3,11 +3,9 @@
 
 use bytes::Bytes;
 use compact_str::CompactString;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use smsg_core::DlrMsgIdBase;
 use std::borrow::Cow;
-use std::sync::LazyLock;
 
 /// SMPP `esm_class` bit marking an SMSC Delivery Receipt (`deliver_sm` / `data_sm`).
 pub const ESM_CLASS_DELIVERY_RECEIPT: u8 = 0x04;
@@ -74,28 +72,139 @@ pub struct OutboundReceiptParams<'a> {
     pub mode: DlrPduMode,
 }
 
-static RE_TEXT_SPLIT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)\btext:(.*)$").expect("valid regex"));
-static RE_ANY_META_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:id|sub|dlvrd|submit[ _]*date|done[ _]*date|stat|err):")
-        .expect("valid regex")
-});
-static RE_TRAILING_ERR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\berr:\s*(\S+)\s*$").expect("valid regex"));
-static RE_ID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bid:\s*(\S+)").expect("valid regex"));
-static RE_SUB: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bsub:\s*(\S+)").expect("valid regex"));
-static RE_DLVRD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bdlvrd:\s*(\S+)").expect("valid regex"));
-static RE_SUBMIT_DATE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bsubmit[ _]*date:\s*(\S+)").expect("valid regex"));
-static RE_DONE_DATE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bdone[ _]*date:\s*(\S+)").expect("valid regex"));
-static RE_STAT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bstat:\s*(\S+)").expect("valid regex"));
-static RE_ERR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\berr:\s*(\S+)").expect("valid regex"));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetaKey {
+    Id,
+    Sub,
+    Dlvrd,
+    SubmitDate,
+    DoneDate,
+    Stat,
+    Err,
+}
+
+#[inline]
+fn is_word_boundary_before(s: &str, byte_idx: usize) -> bool {
+    if byte_idx == 0 {
+        return true;
+    }
+    s[..byte_idx]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_')
+}
+
+/// Checks whether `s[pos..]` starts with an ASCII case-insensitive literal followed by `:`
+/// (or for `SubmitDate`/`DoneDate`, `submit`/`done` + `[ _]*` + `date:`), returning the byte
+/// index immediately after `:`.
+fn match_key_at(s: &str, pos: usize, key: MetaKey) -> Option<usize> {
+    if !is_word_boundary_before(s, pos) {
+        return None;
+    }
+    let rest = &s.as_bytes()[pos..];
+    match key {
+        MetaKey::Id => match_ascii_ci_colon(rest, b"id").map(|n| pos + n),
+        MetaKey::Sub => match_ascii_ci_colon(rest, b"sub").map(|n| pos + n),
+        MetaKey::Dlvrd => match_ascii_ci_colon(rest, b"dlvrd").map(|n| pos + n),
+        MetaKey::Stat => match_ascii_ci_colon(rest, b"stat").map(|n| pos + n),
+        MetaKey::Err => match_ascii_ci_colon(rest, b"err").map(|n| pos + n),
+        MetaKey::SubmitDate => match_date_key(rest, b"submit").map(|n| pos + n),
+        MetaKey::DoneDate => match_date_key(rest, b"done").map(|n| pos + n),
+    }
+}
+
+#[inline]
+fn match_ascii_ci_colon(bytes: &[u8], lit: &[u8]) -> Option<usize> {
+    if bytes.len() <= lit.len() {
+        return None;
+    }
+    if bytes[..lit.len()].eq_ignore_ascii_case(lit) && bytes[lit.len()] == b':' {
+        Some(lit.len() + 1)
+    } else {
+        None
+    }
+}
+
+fn match_date_key(bytes: &[u8], prefix: &[u8]) -> Option<usize> {
+    if bytes.len() < prefix.len() + 5 {
+        return None;
+    }
+    if !bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let mut i = prefix.len();
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'_') {
+        i += 1;
+    }
+    if bytes.len() > i + 4 && bytes[i..i + 4].eq_ignore_ascii_case(b"date") && bytes[i + 4] == b':'
+    {
+        Some(i + 5)
+    } else {
+        None
+    }
+}
+
+/// Finds the first word-boundary `text:` (case-insensitive), returning `(before, after)`.
+fn split_text_field(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    for (idx, _) in s.char_indices() {
+        if bytes.len() >= idx + 5
+            && bytes[idx..idx + 4].eq_ignore_ascii_case(b"text")
+            && bytes[idx + 4] == b':'
+            && is_word_boundary_before(s, idx)
+        {
+            return Some((&s[..idx], &s[idx + 5..]));
+        }
+    }
+    None
+}
+
+/// Finds the byte index of the first word-boundary metadata key (`id:`, `sub:`, `dlvrd:`,
+/// `submit[ _]*date:`, `done[ _]*date:`, `stat:`, `err:`).
+fn find_any_meta_key(s: &str) -> Option<usize> {
+    const ALL_KEYS: [MetaKey; 7] = [
+        MetaKey::Id,
+        MetaKey::Sub,
+        MetaKey::Dlvrd,
+        MetaKey::SubmitDate,
+        MetaKey::DoneDate,
+        MetaKey::Stat,
+        MetaKey::Err,
+    ];
+    s.char_indices().map(|(idx, _)| idx).find(|&idx| {
+        ALL_KEYS
+            .iter()
+            .any(|&key| match_key_at(s, idx, key).is_some())
+    })
+}
+
+/// Finds a trailing `(?i)\berr:\s*(\S+)\s*$` at the end of `s`, returning its byte start index.
+fn find_trailing_err(s: &str) -> Option<usize> {
+    for (idx, _) in s.char_indices() {
+        if let Some(after_colon) = match_key_at(s, idx, MetaKey::Err) {
+            let tail = s[after_colon..].trim_start();
+            let token_end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+            if token_end > 0 && tail[token_end..].trim().is_empty() {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+/// Captures the first non-whitespace token following `<key>:\s*` (case-insensitive, word-bounded).
+fn capture_field(key: MetaKey, text: &str) -> Option<&str> {
+    for (idx, _) in text.char_indices() {
+        if let Some(after_colon) = match_key_at(text, idx, key) {
+            let trimmed = text[after_colon..].trim_start();
+            let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+            if end > 0 {
+                return Some(&trimmed[..end]);
+            }
+        }
+    }
+    None
+}
 
 /// Map an SMPP v3.4/v5.0 `message_state` TLV byte (`0..=9`) to its canonical DLR `stat` string.
 #[inline]
@@ -270,27 +379,23 @@ pub fn parse_dlr_with_coding(
 
     // Split off `text:` / `Text:` first so trailing user text cannot shadow metadata keys,
     // while still recovering trailing `stat:` / `err:` when a carrier puts `text:` mid-body.
-    let (meta_head, meta_tail, text) = if let Some(m) = RE_TEXT_SPLIT.captures(&body) {
-        let full = m.get(0).unwrap();
-        let before = &body[..full.start()];
-        let after = m.get(1).map_or("", |g| g.as_str());
-
-        let has_id_before = tlv_id.is_some() || capture_field(&RE_ID, before).is_some();
-        let has_stat_before = tlv_stat.is_some() || capture_field(&RE_STAT, before).is_some();
+    let (meta_head, meta_tail, text) = if let Some((before, after)) = split_text_field(&body) {
+        let has_id_before = tlv_id.is_some() || capture_field(MetaKey::Id, before).is_some();
+        let has_stat_before = tlv_stat.is_some() || capture_field(MetaKey::Stat, before).is_some();
 
         if !has_id_before || !has_stat_before {
-            if let Some(key_match) = RE_ANY_META_KEY.find(after) {
-                let text_part = after[..key_match.start()].trim_end();
-                let tail_part = &after[key_match.start()..];
+            if let Some(key_start) = find_any_meta_key(after) {
+                let text_part = after[..key_start].trim_end();
+                let tail_part = &after[key_start..];
                 (before, tail_part, CompactString::new(text_part))
             } else {
                 (before, "", CompactString::new(after))
             }
-        } else if capture_field(&RE_ERR, before).is_none()
-            && let Some(err_match) = RE_TRAILING_ERR.find(after)
+        } else if capture_field(MetaKey::Err, before).is_none()
+            && let Some(err_start) = find_trailing_err(after)
         {
-            let text_part = after[..err_match.start()].trim_end();
-            let tail_part = &after[err_match.start()..];
+            let text_part = after[..err_start].trim_end();
+            let tail_part = &after[err_start..];
             (before, tail_part, CompactString::new(text_part))
         } else {
             (before, "", CompactString::new(after))
@@ -299,36 +404,36 @@ pub fn parse_dlr_with_coding(
         (body.as_ref(), "", CompactString::default())
     };
 
-    let find_meta = |re: &Regex| {
-        capture_field(re, meta_head).or_else(|| {
+    let find_meta = |key: MetaKey| {
+        capture_field(key, meta_head).or_else(|| {
             if meta_tail.is_empty() {
                 None
             } else {
-                capture_field(re, meta_tail)
+                capture_field(key, meta_tail)
             }
         })
     };
 
     let (id, id_from_tlv) = match tlv_id {
         Some(tid) => (tid, true),
-        None => (CompactString::new(find_meta(&RE_ID)?), false),
+        None => (CompactString::new(find_meta(MetaKey::Id)?), false),
     };
 
-    let stat = tlv_stat.or_else(|| find_meta(&RE_STAT).map(normalize_dlr_stat))?;
+    let stat = tlv_stat.or_else(|| find_meta(MetaKey::Stat).map(normalize_dlr_stat))?;
 
-    let sub = find_meta(&RE_SUB)
+    let sub = find_meta(MetaKey::Sub)
         .map(zero_pad_3)
         .unwrap_or_else(|| CompactString::const_new("ND"));
-    let dlvrd = find_meta(&RE_DLVRD)
+    let dlvrd = find_meta(MetaKey::Dlvrd)
         .map(zero_pad_3)
         .unwrap_or_else(|| CompactString::const_new("ND"));
-    let submit_date = find_meta(&RE_SUBMIT_DATE)
+    let submit_date = find_meta(MetaKey::SubmitDate)
         .map(CompactString::new)
         .unwrap_or_else(|| CompactString::const_new("ND"));
-    let done_date = find_meta(&RE_DONE_DATE)
+    let done_date = find_meta(MetaKey::DoneDate)
         .map(CompactString::new)
         .unwrap_or_else(|| CompactString::const_new("ND"));
-    let err = find_meta(&RE_ERR)
+    let err = find_meta(MetaKey::Err)
         .map(zero_pad_3)
         .unwrap_or_else(|| CompactString::const_new("ND"));
 
@@ -343,11 +448,6 @@ pub fn parse_dlr_with_coding(
         text,
         id_from_tlv,
     })
-}
-
-#[inline]
-fn capture_field<'a>(re: &Regex, text: &'a str) -> Option<&'a str> {
-    re.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str())
 }
 
 fn zero_pad_3(val: &str) -> CompactString {

@@ -90,5 +90,5 @@ curl -s "http://127.0.0.1:1401/rate?username=demo&password=secret&to=62812345678
 ## Related References
 
 - [REST & Modern HTTP v2 API (:1402)](/reference/api-rest-v2/)
-- [gRPC v2 API (:50051)](/reference/api-grpc-v2/)
+- [gRPC v2 Reference (:50051)](/reference/grpc-v2/)
 - [Prometheus Metrics Catalog](/reference/metrics/)

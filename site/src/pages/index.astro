@@ -6,6 +6,7 @@ import BenchmarkShowcase from '../components/BenchmarkShowcase.astro';
 import PipelineExplorer from '../components/PipelineExplorer.astro';
 import QuickstartTabs from '../components/QuickstartTabs.astro';
 import SiteFooter from '../components/SiteFooter.astro';
+import { SMSG_VERSION_TAG } from '../lib/version';
 
 const siteUrl = (import.meta.env.SITE || 'https://smsg-rs.dev').replace(/\/$/, '');
 const pageTitle = 'smsg-rs — Carrier-grade SMS infrastructure in one static Rust binary';
@@ -131,7 +132,7 @@ const comparisonRows = [
           <div class="hero-copy">
             <div class="hero-eyebrow noc-mono">
               <span class="hero-status-dot" aria-hidden="true"></span>
-              v0.5.3 · Dual-Licensed MIT / Apache-2.0 · Standalone or Active-Active Cluster
+              {SMSG_VERSION_TAG} · Dual-Licensed MIT / Apache-2.0 · Standalone or Active-Active Cluster
             </div>
             <h1 class="hero-title">
               Carrier-grade SMS infrastructure.

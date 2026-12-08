@@ -937,9 +937,21 @@ async fn crash_recovery_requeues_unacked_and_conserves_balance() {
     .await
     .expect("start healthy smsc");
 
-    let reopened = GatewayEngine::open(dir.path(), crash_cfg)
-        .await
-        .expect("reopen engine");
+    // Under instrumented/slow runners, wait briefly if the dropped background task has not yet
+    // released the fjall file lock.
+    let reopen_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let reopened = loop {
+        match GatewayEngine::open(dir.path(), crash_cfg.clone()).await {
+            Ok(engine) => break engine,
+            Err(err)
+                if err.to_string().contains("Locked")
+                    && std::time::Instant::now() < reopen_deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => panic!("reopen engine: {err:?}"),
+        }
+    };
 
     // Update connector endpoint to the healthy SMSC and reload.
     let mut conn_cfg = reopened

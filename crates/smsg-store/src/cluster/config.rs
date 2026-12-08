@@ -1,7 +1,8 @@
 use crate::error::{StoreError, StoreResult};
+use crate::migrations::run_postgres_migrations;
 use crate::traits::{
-    ConfigStore, FilterRecord, InterceptorDirection, InterceptorRecord, MoRouteRecord,
-    MtRouteRecord,
+    ApiKeyRecord, ConfigStore, FilterRecord, InterceptorDirection, InterceptorRecord,
+    MoRouteRecord, MtRouteRecord,
 };
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
@@ -13,58 +14,6 @@ pub const CLUSTER_CONFIG_CHANGED_SUBJECT: &str = "smsg.cluster.config.changed";
 
 const CONFIG_META_KEY: &str = "config";
 
-const PG_CONFIG_SCHEMA_STATEMENTS: &[&str] = &[
-    r#"CREATE TABLE IF NOT EXISTS groups (
-        gid TEXT PRIMARY KEY NOT NULL,
-        enabled BOOLEAN NOT NULL
-    )"#,
-    r#"CREATE TABLE IF NOT EXISTS users (
-        uid TEXT PRIMARY KEY NOT NULL,
-        gid TEXT NOT NULL REFERENCES groups(gid) ON DELETE CASCADE,
-        username TEXT NOT NULL UNIQUE,
-        payload_json TEXT NOT NULL
-    )"#,
-    r#"CREATE INDEX IF NOT EXISTS idx_users_gid ON users(gid)"#,
-    r#"CREATE TABLE IF NOT EXISTS smpp_connectors (
-        cid TEXT PRIMARY KEY NOT NULL,
-        payload_json TEXT NOT NULL
-    )"#,
-    r#"CREATE TABLE IF NOT EXISTS http_connectors (
-        cid TEXT PRIMARY KEY NOT NULL,
-        payload_json TEXT NOT NULL
-    )"#,
-    r#"CREATE TABLE IF NOT EXISTS filters (
-        fid TEXT PRIMARY KEY NOT NULL,
-        kind TEXT NOT NULL,
-        payload_json TEXT NOT NULL
-    )"#,
-    r#"CREATE TABLE IF NOT EXISTS mt_routes (
-        route_order BIGINT PRIMARY KEY NOT NULL,
-        kind TEXT NOT NULL,
-        payload_json TEXT NOT NULL
-    )"#,
-    r#"CREATE TABLE IF NOT EXISTS mo_routes (
-        route_order BIGINT PRIMARY KEY NOT NULL,
-        kind TEXT NOT NULL,
-        payload_json TEXT NOT NULL
-    )"#,
-    r#"CREATE TABLE IF NOT EXISTS mt_interceptors (
-        interceptor_order BIGINT PRIMARY KEY NOT NULL,
-        kind TEXT NOT NULL,
-        payload_json TEXT NOT NULL
-    )"#,
-    r#"CREATE TABLE IF NOT EXISTS mo_interceptors (
-        interceptor_order BIGINT PRIMARY KEY NOT NULL,
-        kind TEXT NOT NULL,
-        payload_json TEXT NOT NULL
-    )"#,
-    r#"CREATE TABLE IF NOT EXISTS cluster_meta (
-        key TEXT PRIMARY KEY NOT NULL,
-        version BIGINT NOT NULL DEFAULT 1
-    )"#,
-    r#"INSERT INTO cluster_meta (key, version) VALUES ('config', 1) ON CONFLICT (key) DO NOTHING"#,
-];
-
 /// Notification payload published to [`CLUSTER_CONFIG_CHANGED_SUBJECT`] on config changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigChangeEvent {
@@ -72,12 +21,9 @@ pub struct ConfigChangeEvent {
     pub version: i64,
 }
 
-/// Ensures all PostgreSQL configuration tables and `cluster_meta` exist.
+/// Runs all numbered PostgreSQL migrations under a session advisory lock.
 pub async fn init_pg_config_schema(pool: &PgPool) -> StoreResult<()> {
-    for stmt in PG_CONFIG_SCHEMA_STATEMENTS {
-        sqlx::query(stmt).execute(pool).await?;
-    }
-    Ok(())
+    run_postgres_migrations(pool).await
 }
 
 /// PostgreSQL-backed `ConfigStore` with NATS core change-notification broadcasts.
@@ -221,6 +167,10 @@ impl ConfigStore for ClusterConfigStore {
 
     async fn delete_group(&self, gid: &Gid) -> StoreResult<bool> {
         let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM api_keys WHERE uid IN (SELECT uid FROM users WHERE gid = $1)")
+            .bind(gid.as_str())
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM users WHERE gid = $1")
             .bind(gid.as_str())
             .execute(&mut *tx)
@@ -313,13 +263,32 @@ impl ConfigStore for ClusterConfigStore {
     }
 
     async fn delete_user(&self, uid: &Uid) -> StoreResult<bool> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM api_keys WHERE uid = $1")
+            .bind(uid.as_str())
+            .execute(&mut *tx)
+            .await?;
         let res = sqlx::query("DELETE FROM users WHERE uid = $1")
             .bind(uid.as_str())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         let deleted = res.rows_affected() > 0;
-        if deleted {
-            self.bump_version_and_notify().await?;
+        let new_version = if deleted {
+            let row = sqlx::query(
+                "INSERT INTO cluster_meta (key, version) VALUES ($1, 1)
+                 ON CONFLICT (key) DO UPDATE SET version = cluster_meta.version + 1
+                 RETURNING version",
+            )
+            .bind(CONFIG_META_KEY)
+            .fetch_one(&mut *tx)
+            .await?;
+            Some(row.try_get::<i64, _>(0)?)
+        } else {
+            None
+        };
+        tx.commit().await?;
+        if let Some(version) = new_version {
+            self.publish_change(version).await?;
         }
         Ok(deleted)
     }
@@ -668,4 +637,123 @@ impl ConfigStore for ClusterConfigStore {
         }
         Ok(deleted)
     }
+
+    async fn create_api_key(&self, record: &ApiKeyRecord) -> StoreResult<()> {
+        let scopes_json = to_json(&record.scopes)?;
+        sqlx::query(
+            "INSERT INTO api_keys (
+                key_id, key_prefix, key_hash, uid, name, scopes_json,
+                created_at, expires_at, revoked_at, last_used_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(&record.key_id)
+        .bind(&record.key_prefix)
+        .bind(&record.key_hash)
+        .bind(record.uid.as_str())
+        .bind(&record.name)
+        .bind(scopes_json)
+        .bind(record.created_at)
+        .bind(record.expires_at)
+        .bind(record.revoked_at)
+        .bind(record.last_used_at)
+        .execute(&self.pool)
+        .await?;
+        self.bump_version_and_notify().await?;
+        Ok(())
+    }
+
+    async fn get_api_key_by_prefix(&self, key_prefix: &str) -> StoreResult<Option<ApiKeyRecord>> {
+        let row = sqlx::query(
+            "SELECT key_id, key_prefix, key_hash, uid, name, scopes_json,
+                    created_at, expires_at, revoked_at, last_used_at
+             FROM api_keys WHERE key_prefix = $1",
+        )
+        .bind(key_prefix)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.as_ref().map(decode_pg_api_key_row).transpose()
+    }
+
+    async fn list_api_keys(&self, uid: Option<&Uid>) -> StoreResult<Vec<ApiKeyRecord>> {
+        let rows = match uid {
+            Some(u) => {
+                sqlx::query(
+                    "SELECT key_id, key_prefix, key_hash, uid, name, scopes_json,
+                            created_at, expires_at, revoked_at, last_used_at
+                     FROM api_keys WHERE uid = $1 ORDER BY created_at DESC, key_id ASC",
+                )
+                .bind(u.as_str())
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "SELECT key_id, key_prefix, key_hash, uid, name, scopes_json,
+                            created_at, expires_at, revoked_at, last_used_at
+                     FROM api_keys ORDER BY created_at DESC, key_id ASC",
+                )
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(decode_pg_api_key_row(row)?);
+        }
+        Ok(out)
+    }
+
+    async fn revoke_api_key(&self, key_id: &str, revoked_at: i64) -> StoreResult<bool> {
+        let res = sqlx::query(
+            "UPDATE api_keys SET revoked_at = $1 WHERE key_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(revoked_at)
+        .bind(key_id)
+        .execute(&self.pool)
+        .await?;
+        let revoked = res.rows_affected() > 0;
+        if revoked {
+            self.bump_version_and_notify().await?;
+        }
+        Ok(revoked)
+    }
+
+    async fn touch_api_key_last_used(&self, key_id: &str, used_at: i64) -> StoreResult<bool> {
+        let res = sqlx::query(
+            "UPDATE api_keys SET last_used_at = GREATEST(COALESCE(last_used_at, 0), $1) WHERE key_id = $2",
+        )
+        .bind(used_at)
+        .bind(key_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+}
+
+fn decode_pg_api_key_row(row: &sqlx::postgres::PgRow) -> StoreResult<ApiKeyRecord> {
+    let key_id: String = row.try_get(0)?;
+    let key_prefix: String = row.try_get(1)?;
+    let key_hash: String = row.try_get(2)?;
+    let uid: String = row.try_get(3)?;
+    let name: String = row.try_get(4)?;
+    let scopes_json: String = row.try_get(5)?;
+    let scopes: Vec<String> = from_json(&scopes_json)?;
+    let created_at: i64 = row.try_get(6)?;
+    let expires_at: Option<i64> = row.try_get(7)?;
+    let revoked_at: Option<i64> = row.try_get(8)?;
+    let last_used_at: Option<i64> = row.try_get(9)?;
+    Ok(ApiKeyRecord {
+        key_id,
+        key_prefix,
+        key_hash,
+        uid: Uid::new_unchecked(uid),
+        name,
+        scopes,
+        created_at,
+        expires_at,
+        revoked_at,
+        last_used_at,
+    })
 }

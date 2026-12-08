@@ -1,10 +1,14 @@
 use crate::cdr::{CdrEvent, CdrEventKind, CdrPipeline};
 use crate::cluster_ha::ClusterEsmeRouter;
 use crate::config::EngineConfig;
-use crate::throwers::{HttpDlrPayload, throw_http_dlr_with_client, throw_http_dlr_with_tlvs};
+use crate::metrics::GatewayTelemetry;
+use crate::throwers::{
+    HttpDlrPayload, throw_http_dlr_with_client_and_telemetry, throw_http_dlr_with_tlvs,
+};
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use compact_str::CompactString;
+use moka::sync::Cache;
 use parking_lot::Mutex;
 use smsg_core::{Cid, CustomTlv, DlrLevel, DlrMsgIdBase, TlvValueType};
 use smsg_smpp::{
@@ -124,6 +128,107 @@ impl DlrTlvStash {
     }
 }
 
+/// Live correlated DLR state kept in a bounded cache so `GatewayEngine::get_message_status`
+/// can enrich `submit_log` rows immediately (before async CDR persistence finishes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveDlrState {
+    pub(crate) status: CompactString,
+    pub(crate) err: Option<CompactString>,
+    pub(crate) received_at: DateTime<Utc>,
+}
+
+/// Bounded in-memory cache of the most recent correlated DLR receipt per `parent_msg_id`.
+#[derive(Clone)]
+pub(crate) struct LiveDlrCache {
+    entries: Cache<Uuid, LiveDlrState>,
+}
+
+impl Default for LiveDlrCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Monotonic severity rank for message status aggregation:
+/// - `1`: non-terminal / intermediate (`SUBMITTED`, `ENROUTE`, `ACCEPTD`, `SCHEDULED`)
+/// - `2`: terminal success (`DELIVRD`)
+/// - `3`: terminal failure (`UNDELIV`, `EXPIRED`, `REJECTD`, `DELETED`, `UNKNOWN`, `DEAD_LETTER`, `FAILED`, `SKIPPED`)
+///
+/// Ensures intermediate DLRs never downgrade terminal states and multipart failure parts are not
+/// clobbered by another part's `DELIVRD`/`ENROUTE` receipt.
+pub(crate) fn status_monotonic_rank(status: &str) -> u8 {
+    match status.to_ascii_uppercase().as_str() {
+        "UNDELIV" | "EXPIRED" | "REJECTD" | "DELETED" | "UNKNOWN" | "DEAD_LETTER" | "FAILED"
+        | "SKIPPED" => 3,
+        "DELIVRD" => 2,
+        "ENROUTE" | "ACCEPTD" | "SCHEDULED" | "SUBMITTED" => 1,
+        _ => 0,
+    }
+}
+
+impl LiveDlrCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Cache::builder()
+                .max_capacity(250_000)
+                .time_to_live(Duration::from_secs(24 * 3600))
+                .build(),
+        }
+    }
+
+    pub(crate) fn record(
+        &self,
+        msg_id: Uuid,
+        status: CompactString,
+        err: Option<CompactString>,
+        received_at: DateTime<Utc>,
+    ) {
+        let incoming_rank = status_monotonic_rank(status.as_str());
+        if let Some(existing) = self.entries.get(&msg_id) {
+            let existing_rank = status_monotonic_rank(existing.status.as_str());
+            if existing_rank > incoming_rank {
+                return;
+            }
+            if existing_rank == incoming_rank && existing.received_at > received_at {
+                return;
+            }
+        }
+        self.entries.insert(
+            msg_id,
+            LiveDlrState {
+                status,
+                err,
+                received_at,
+            },
+        );
+    }
+
+    pub(crate) fn get(&self, msg_id: &Uuid) -> Option<LiveDlrState> {
+        self.entries.get(msg_id)
+    }
+}
+
+/// Computes end-to-end DLR turnaround duration from `DlrRegistration` (using `sub_date` or the
+/// UUIDv7 creation timestamp embedded in `parent_msg_id`) and observes it into `telemetry`.
+pub(crate) fn observe_dlr_turnaround(
+    telemetry: &GatewayTelemetry,
+    reg: &DlrRegistration,
+    now: DateTime<Utc>,
+) {
+    let submitted_at = match &reg.origin {
+        DlrOrigin::Smpps { sub_date, .. } => Some(*sub_date),
+        DlrOrigin::Http { .. } => reg.parent_msg_id.get_timestamp().and_then(|ts| {
+            let (secs, nanos) = ts.to_unix();
+            DateTime::from_timestamp(secs as i64, nanos)
+        }),
+    };
+    if let Some(sub_ts) = submitted_at
+        && let Ok(dur) = now.signed_duration_since(sub_ts).to_std()
+    {
+        telemetry.dlr_turnaround_latency.observe(dur);
+    }
+}
+
 /// Shared runtime resources for bounded, tracked outbound DLR dispatch.
 #[derive(Clone)]
 pub(crate) struct DlrDispatchCtx {
@@ -131,15 +236,24 @@ pub(crate) struct DlrDispatchCtx {
     pub(crate) semaphore: Arc<Semaphore>,
     pub(crate) tracker: TaskDrainTracker,
     pub(crate) tlv_stash: DlrTlvStash,
+    pub(crate) telemetry: Arc<GatewayTelemetry>,
+    pub(crate) live_dlr: LiveDlrCache,
 }
 
 impl DlrDispatchCtx {
-    pub(crate) fn new(http_client: reqwest::Client, tracker: TaskDrainTracker) -> Self {
+    pub(crate) fn new(
+        http_client: reqwest::Client,
+        tracker: TaskDrainTracker,
+        telemetry: Arc<GatewayTelemetry>,
+        live_dlr: LiveDlrCache,
+    ) -> Self {
         Self {
             http_client,
             semaphore: Arc::new(Semaphore::new(DEFAULT_DLR_CONCURRENCY)),
             tracker,
             tlv_stash: DlrTlvStash::default(),
+            telemetry,
+            live_dlr,
         }
     }
 }
@@ -265,8 +379,24 @@ pub(crate) async fn handle_inbound_dlr_with_ctx<D: DlrStore>(
     };
 
     let key = DlrKey::new(cid.clone(), canonical_id.clone());
-    match dlr_store.on_receipt(key.clone(), receipt.clone()).await {
-        Ok(Some(reg)) => {
+    match dlr_store
+        .on_receipt_outcome(key.clone(), receipt.clone())
+        .await
+    {
+        Ok(smsg_store::DlrReceiptOutcome::Matched(reg)) => {
+            if let Some(ctx) = dispatch_ctx {
+                let now = Utc::now();
+                ctx.telemetry
+                    .dlr_matched_total
+                    .fetch_add(1, Ordering::Relaxed);
+                observe_dlr_turnaround(&ctx.telemetry, &reg, now);
+                ctx.live_dlr.record(
+                    reg.parent_msg_id,
+                    receipt.stat.clone(),
+                    (!receipt.err.is_empty()).then(|| receipt.err.clone()),
+                    now,
+                );
+            }
             debug!(
                 cid = %cid,
                 smsc_id = %canonical_id,
@@ -289,19 +419,40 @@ pub(crate) async fn handle_inbound_dlr_with_ctx<D: DlrStore>(
             )
             .await;
         }
-        Ok(None) => {
+        Ok(smsg_store::DlrReceiptOutcome::StashedEarly) => {
             if let Some(ctx) = dispatch_ctx {
+                // Early DLRs are stashed ahead of `submit_sm_resp` and will be counted as
+                // `dlr_early_total` + `dlr_matched_total` when replayed; do not count as a miss.
                 ctx.tlv_stash.insert(key, extra_tlvs, is_intermediate);
             }
             debug!(
                 cid = %cid,
                 smsc_id = %canonical_id,
                 stat = %receipt.stat,
-                "stashed early DLR or ignored already-dispatched receipt"
+                "stashed early DLR ahead of submit_sm_resp"
+            );
+        }
+        Ok(smsg_store::DlrReceiptOutcome::Duplicate) => {
+            debug!(
+                cid = %cid,
+                smsc_id = %canonical_id,
+                stat = %receipt.stat,
+                "ignored duplicate terminal DLR receipt"
+            );
+        }
+        Ok(smsg_store::DlrReceiptOutcome::Expired) => {
+            if let Some(ctx) = dispatch_ctx {
+                ctx.telemetry.dlr_miss_total.fetch_add(1, Ordering::Relaxed);
+            }
+            debug!(
+                cid = %cid,
+                smsc_id = %canonical_id,
+                stat = %receipt.stat,
+                "DLR registration expired before receipt arrived"
             );
         }
         Err(err) => {
-            warn!(cid = %cid, smsc_id = %canonical_id, error = %err, "DlrStore::on_receipt failed");
+            warn!(cid = %cid, smsc_id = %canonical_id, error = %err, "DlrStore::on_receipt_outcome failed");
         }
     }
 }
@@ -837,12 +988,13 @@ async fn spawn_http_dlr_task(
     };
     let track_guard = dispatch_ctx.map(|ctx| ctx.tracker.track());
     let shared_client = dispatch_ctx.map(|ctx| ctx.http_client.clone());
+    let telemetry = dispatch_ctx.map(|ctx| ctx.telemetry.clone());
 
     tokio::spawn(async move {
         let _permit = permit;
         let _guard = track_guard;
         if let Some(client) = shared_client {
-            throw_http_dlr_with_client(
+            throw_http_dlr_with_client_and_telemetry(
                 &client,
                 &url_owned,
                 method_copy,
@@ -850,6 +1002,7 @@ async fn spawn_http_dlr_task(
                 &extra_tlvs,
                 tp_owned.as_deref(),
                 &cfg,
+                telemetry.as_deref(),
             )
             .await;
         } else {

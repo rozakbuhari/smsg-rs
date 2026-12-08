@@ -6,6 +6,7 @@ metadata:
     {{- include "smsg-rs.labels" . | nindent 4 }}
 data:
   smsg.toml: |
+    schema_version = 1
     mode = {{ .Values.config.mode | quote }}
     data_dir = {{ .Values.config.dataDir | quote }}
 
@@ -17,8 +18,8 @@ data:
     bind = "0.0.0.0:{{ .Values.ports.smpp }}"
     {{- if .Values.smppTls.enabled }}
     tls_bind = "0.0.0.0:{{ .Values.ports.smppTls }}"
-    cert_path = {{ printf "%s/%s" (.Values.smppTls.mountPath | trimSuffix "/") .Values.smppTls.certFile | quote }}
-    key_path = {{ printf "%s/%s" (.Values.smppTls.mountPath | trimSuffix "/") .Values.smppTls.keyFile | quote }}
+    tls_cert_path = {{ printf "%s/%s" (.Values.smppTls.mountPath | trimSuffix "/") .Values.smppTls.certFile | quote }}
+    tls_key_path = {{ printf "%s/%s" (.Values.smppTls.mountPath | trimSuffix "/") .Values.smppTls.keyFile | quote }}
     {{- end }}
     system_id = {{ .Values.config.smppServer.systemId | quote }}
     bind_timeout_secs = {{ .Values.config.smppServer.bindTimeoutSecs }}

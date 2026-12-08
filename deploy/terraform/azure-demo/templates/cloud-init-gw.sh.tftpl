@@ -78,6 +78,7 @@ chmod 0640 /etc/smsg/tls/fullchain.pem /etc/smsg/tls/privkey.pem
 
 echo "[5/7] Writing /etc/smsg/smsg.toml and validating config..."
 cat >/etc/smsg/smsg.toml <<EOF
+schema_version = 1
 mode = "standalone"
 data_dir = "/var/lib/smsg"
 
@@ -91,8 +92,8 @@ metrics_bind = "127.0.0.1:9100"
 bind = "0.0.0.0:2775"
 %{ if enable_smpp_tls ~}
 tls_bind = "0.0.0.0:2776"
-cert_path = "/etc/smsg/tls/fullchain.pem"
-key_path = "/etc/smsg/tls/privkey.pem"
+tls_cert_path = "/etc/smsg/tls/fullchain.pem"
+tls_key_path = "/etc/smsg/tls/privkey.pem"
 %{ endif ~}
 system_id = "smsg-demo"
 bind_timeout_secs = 30

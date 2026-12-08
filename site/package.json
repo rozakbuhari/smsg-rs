@@ -1,21 +1,24 @@
 {
   "name": "smsg-rs-site",
   "type": "module",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "private": true,
   "scripts": {
     "dev": "astro dev",
     "start": "astro dev",
-    "build": "astro build",
+    "generate": "node scripts/generate-smpp-reference.mjs && node scripts/sync-api-specs.mjs",
+    "build": "npm run generate && astro build",
     "preview": "astro preview",
     "astro": "astro",
     "gen:smpp": "node scripts/generate-smpp-reference.mjs"
   },
   "dependencies": {
     "@astrojs/starlight": "^0.37.7",
+    "@scalar/api-reference": "^1.87.0",
     "astro": "^5.18.2",
     "mermaid": "^11.12.2",
-    "sharp": "^0.34.5"
+    "sharp": "^0.34.5",
+    "starlight-llms-txt": "^0.7.0"
   },
   "devDependencies": {
     "starlight-links-validator": "^0.19.2"

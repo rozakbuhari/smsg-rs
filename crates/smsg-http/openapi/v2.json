@@ -1,0 +1,4829 @@
+{
+  "components": {
+    "parameters": {
+      "IdempotencyKeyHeader": {
+        "description": "Client-supplied idempotency key (1..=128 printable ASCII characters) to deduplicate retries without double-billing or duplicate SMS delivery. On POST /v2/messages:batch, acts as a prefix expanded per item as '<key>:<index>' when an item omits its own idempotency_key.",
+        "in": "header",
+        "name": "Idempotency-Key",
+        "required": false,
+        "schema": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "TraceparentHeader": {
+        "description": "Optional W3C Trace Context traceparent header for distributed tracing propagation.",
+        "in": "header",
+        "name": "traceparent",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    "schemas": {
+      "AdminErrorResponse": {
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "AnalyticsDailyResponse": {
+        "properties": {
+          "days": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "store_enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "store_enabled",
+          "days"
+        ],
+        "type": "object"
+      },
+      "AnalyticsSummaryResponse": {
+        "properties": {
+          "delivered": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failed": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sent": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "store_enabled": {
+            "type": "boolean"
+          },
+          "total_charge": {
+            "format": "double",
+            "type": "number"
+          },
+          "total_charge_micros": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "total_messages": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "store_enabled",
+          "total_messages",
+          "delivered",
+          "sent",
+          "failed",
+          "total_charge_micros",
+          "total_charge"
+        ],
+        "type": "object"
+      },
+      "ApiKeyRecord": {
+        "description": "Redacted API key metadata record (never includes key_hash or plaintext secret).",
+        "properties": {
+          "created_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "expires_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "key_id": {
+            "type": "string"
+          },
+          "key_prefix": {
+            "example": "smsg_live_0123456789ab",
+            "type": "string"
+          },
+          "last_used_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "revoked_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "uid": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key_id",
+          "key_prefix",
+          "uid",
+          "name",
+          "scopes",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "AuditEvent": {
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "event": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "resource_id": {
+            "type": "string"
+          },
+          "resource_type": {
+            "type": "string"
+          },
+          "source_ip": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ts",
+          "event",
+          "actor",
+          "resource_type",
+          "resource_id",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "BalanceResponse": {
+        "properties": {
+          "balance": {
+            "description": "Remaining monetary balance in whole currency units, or null if unlimited.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "balance_micros": {
+            "description": "Remaining monetary balance in micro-units, or null if unlimited.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sms_count": {
+            "description": "Remaining SMS count quota, or null if unlimited.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "balance_micros",
+          "balance",
+          "sms_count"
+        ],
+        "type": "object"
+      },
+      "BatchItemAccepted": {
+        "properties": {
+          "client_ref": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "idempotency_replayed": {
+            "type": "boolean"
+          },
+          "parts": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "accepted"
+            ],
+            "type": "string"
+          },
+          "unit_rate_micros": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "parts",
+          "unit_rate_micros",
+          "status",
+          "idempotency_replayed"
+        ],
+        "type": "object"
+      },
+      "BatchItemError": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          },
+          "smpp_status": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "maximum": 599,
+            "minimum": 400,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "status",
+          "code",
+          "error",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "BatchSendRequest": {
+        "oneOf": [
+          {
+            "items": {
+              "$ref": "#/components/schemas/SendMessageRequest"
+            },
+            "type": "array"
+          },
+          {
+            "properties": {
+              "messages": {
+                "items": {
+                  "$ref": "#/components/schemas/SendMessageRequest"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "messages"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "BatchSendResponse": {
+        "properties": {
+          "accepted": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failed": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "results": {
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/BatchItemAccepted"
+                },
+                {
+                  "$ref": "#/components/schemas/BatchItemError"
+                }
+              ]
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "accepted",
+          "failed",
+          "results"
+        ],
+        "type": "object"
+      },
+      "ClusterInfoResponse": {
+        "properties": {
+          "mode": {
+            "enum": [
+              "standalone",
+              "cluster"
+            ],
+            "type": "string"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "owned_slots": {
+            "items": {
+              "properties": {
+                "cid": {
+                  "type": "string"
+                },
+                "slot": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "cid",
+                "slot"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "snapshot_version": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "mode",
+          "node_id",
+          "snapshot_version",
+          "owned_slots"
+        ],
+        "type": "object"
+      },
+      "CreateApiKeyRequest": {
+        "properties": {
+          "expires_at": {
+            "description": "Optional Unix timestamp (seconds) when the key expires.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "scopes": {
+            "description": "Optional scope allowlist (e.g. ['messages:write', 'messages:read', 'balance:read', 'rate:read']). Empty allows all scopes.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "uid": {
+            "description": "Existing gateway user UID.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "uid",
+          "name"
+        ],
+        "type": "object"
+      },
+      "CreateApiKeyResponse": {
+        "properties": {
+          "key": {
+            "$ref": "#/components/schemas/ApiKeyRecord"
+          },
+          "token": {
+            "description": "One-time plaintext Bearer API key (smsg_live_<prefix>_<secret>). Store securely; it cannot be retrieved again.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "token"
+        ],
+        "type": "object"
+      },
+      "DlqEntry": {
+        "properties": {
+          "attempts": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cid": {
+            "type": "string"
+          },
+          "dead_lettered_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "destination_addr": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "parent_msg_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "part_no": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "total_parts": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "cid",
+          "reason",
+          "dead_lettered_at"
+        ],
+        "type": "object"
+      },
+      "DlqPurgeResponse": {
+        "properties": {
+          "cid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "purged": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "purged"
+        ],
+        "type": "object"
+      },
+      "DlqReplayResponse": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "replayed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "replayed",
+          "id"
+        ],
+        "type": "object"
+      },
+      "FilterRecord": {
+        "properties": {
+          "fid": {
+            "type": "string"
+          },
+          "filter": {
+            "description": "Tagged FilterDef object (e.g. {\"DestinationAddr\": \"^62\"}).",
+            "type": "object"
+          }
+        },
+        "required": [
+          "fid",
+          "filter"
+        ],
+        "type": "object"
+      },
+      "Group": {
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "gid": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "gid",
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "HttpConnector": {
+        "properties": {
+          "base_url": {
+            "format": "uri",
+            "type": "string"
+          },
+          "cid": {
+            "type": "string"
+          },
+          "method": {
+            "enum": [
+              "GET",
+              "POST"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "cid",
+          "base_url",
+          "method"
+        ],
+        "type": "object"
+      },
+      "InterceptorRecord": {
+        "properties": {
+          "fail_open": {
+            "type": "boolean"
+          },
+          "order": {
+            "type": "integer"
+          },
+          "timeout_ms": {
+            "type": "integer"
+          },
+          "url": {
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "order",
+          "url"
+        ],
+        "type": "object"
+      },
+      "LogsResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "limit": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "store_enabled": {
+            "type": "boolean"
+          },
+          "total": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "store_enabled",
+          "total",
+          "limit",
+          "offset",
+          "items"
+        ],
+        "type": "object"
+      },
+      "MessageStatusResponse": {
+        "properties": {
+          "client_ref": {
+            "type": "string"
+          },
+          "connector_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "dest_addr": {
+            "type": "string"
+          },
+          "dlr_err": {
+            "type": "string"
+          },
+          "dlr_received_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "dlr_status": {
+            "type": "string"
+          },
+          "msg_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "parts": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "smpp_status": {
+            "type": "string"
+          },
+          "smsc_msg_id": {
+            "type": "string"
+          },
+          "source_addr": {
+            "type": "string"
+          },
+          "status": {
+            "description": "Latest lifecycle or carrier DLR status (e.g. ESME_ROK, DELIVRD, UNDELIV).",
+            "type": "string"
+          },
+          "total_charge_micros": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "uid": {
+            "type": "string"
+          },
+          "unit_rate_micros": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "msg_id",
+          "source_addr",
+          "dest_addr",
+          "parts",
+          "status",
+          "unit_rate_micros",
+          "total_charge_micros",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "MoRoute": {
+        "properties": {
+          "filters": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "description": "Externally-tagged MoRouteKind object (e.g. {\"Static\": {\"cid\": \"http-mo\"}}).",
+            "type": "object"
+          },
+          "order": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "order",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "MtRoute": {
+        "properties": {
+          "filters": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "description": "Externally-tagged MtRouteKind object (e.g. {\"Static\": {\"cid\": \"smpp-1\"}}).",
+            "type": "object"
+          },
+          "order": {
+            "type": "integer"
+          },
+          "rate": {
+            "description": "Per-segment unit rate in signed int64 micros (1_000_000 = 1.000000).",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "order",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "ProblemDetails": {
+        "description": "RFC 9457 Problem Details error object returned with Content-Type: application/problem+json.",
+        "properties": {
+          "code": {
+            "enum": [
+              "UNAUTHORIZED",
+              "FORBIDDEN",
+              "INVALID_REQUEST",
+              "INSUFFICIENT_BALANCE",
+              "RATE_LIMITED",
+              "NO_ROUTE",
+              "CONNECTOR_UNAVAILABLE",
+              "NOT_FOUND",
+              "INTERCEPTOR_REJECTED",
+              "INTERNAL_ERROR",
+              "SERVICE_UNAVAILABLE"
+            ],
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "smpp_status": {
+            "description": "Optional canonical SMPP v3.4/v5.0 command_status code associated with the error.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "example": 401,
+            "maximum": 599,
+            "minimum": 400,
+            "type": "integer"
+          },
+          "title": {
+            "example": "Unauthorized",
+            "type": "string"
+          },
+          "type": {
+            "example": "https://smsg-rs.dev/errors/unauthorized",
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "code",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "QuotaOp": {
+        "description": "Externally-tagged quota mutation operation (monetary amounts are signed int64 micros).",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "SetBalance": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "SetBalance"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "AdjustBalance": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "AdjustBalance"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "SetSmsCount": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "SetSmsCount"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "AdjustSmsCount": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "AdjustSmsCount"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "SetEarlyPercent": {
+                "maximum": 100,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "SetEarlyPercent"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "SetHttpThroughput": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "SetHttpThroughput"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "SetSmppsThroughput": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "SetSmppsThroughput"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "RateCheckRequest": {
+        "properties": {
+          "coding": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "content": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "hex_content": {
+            "type": "string"
+          },
+          "priority": {
+            "maximum": 3,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tags": {
+            "oneOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "to": {
+            "type": "string"
+          },
+          "validity_period": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "to"
+        ],
+        "type": "object"
+      },
+      "RateCheckResponse": {
+        "properties": {
+          "parts": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "unit_rate": {
+            "format": "double",
+            "type": "number"
+          },
+          "unit_rate_micros": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "unit_rate_micros",
+          "unit_rate",
+          "parts"
+        ],
+        "type": "object"
+      },
+      "ReadyzResponse": {
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "ok",
+              "not_ready"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "type": "object"
+      },
+      "RevokeApiKeyResponse": {
+        "properties": {
+          "key_id": {
+            "type": "string"
+          },
+          "revoked": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "revoked",
+          "key_id"
+        ],
+        "type": "object"
+      },
+      "RouteRecord": {
+        "$ref": "#/components/schemas/MtRoute"
+      },
+      "RouteTestRequest": {
+        "properties": {
+          "cid": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "data_coding": {
+            "type": "integer"
+          },
+          "destination_addr": {
+            "type": "string"
+          },
+          "direction": {
+            "default": "mt",
+            "enum": [
+              "mt",
+              "mo"
+            ],
+            "type": "string"
+          },
+          "gid": {
+            "type": "string"
+          },
+          "source_addr": {
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "uid": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "SendMessageRequest": {
+        "properties": {
+          "client_ref": {
+            "description": "Optional caller correlation / campaign reference ID.",
+            "type": "string"
+          },
+          "coding": {
+            "description": "SMPP data_coding value.",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "content": {
+            "description": "UTF-8 text body (mutually exclusive with hex_content).",
+            "type": "string"
+          },
+          "custom_tlvs": {
+            "description": "Optional custom SMPP TLVs as object {\"0x1401:OctetString\": \"val\"} or tuple array [[0x1401, \"OctetString\", \"val\"]].",
+            "oneOf": [
+              {
+                "type": "object"
+              },
+              {
+                "items": {
+                  "type": "array"
+                },
+                "type": "array"
+              }
+            ]
+          },
+          "dlr": {
+            "description": "Request delivery receipt callbacks.",
+            "type": "boolean"
+          },
+          "dlr_level": {
+            "description": "1 = SMSC only, 2 = terminal only, 3 = both.",
+            "enum": [
+              1,
+              2,
+              3
+            ],
+            "type": "integer"
+          },
+          "dlr_method": {
+            "description": "HTTP method for DLR callback delivery.",
+            "enum": [
+              "GET",
+              "POST"
+            ],
+            "type": "string"
+          },
+          "dlr_url": {
+            "description": "Webhook URL for HTTP DLR callbacks.",
+            "format": "uri",
+            "type": "string"
+          },
+          "from": {
+            "description": "Optional originator / sender ID.",
+            "type": "string"
+          },
+          "hex_content": {
+            "description": "Hex-encoded binary payload (mutually exclusive with content).",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "description": "Optional idempotency key (must not conflict with the Idempotency-Key HTTP header if both are provided).",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "priority": {
+            "description": "SMPP priority_flag (0..=3).",
+            "maximum": 3,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sdt": {
+            "description": "SMPP schedule_delivery_time string.",
+            "type": "string"
+          },
+          "tags": {
+            "description": "Optional routing/filter tags.",
+            "oneOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "to": {
+            "description": "Destination MSISDN / address.",
+            "type": "string"
+          },
+          "validity_period": {
+            "description": "SMPP validity_period string.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "to"
+        ],
+        "type": "object"
+      },
+      "SendMessageResponse": {
+        "properties": {
+          "client_ref": {
+            "description": "Echoed caller correlation reference if provided.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Gateway message ID (UUIDv7 or custom interceptor ID).",
+            "type": "string"
+          },
+          "idempotency_replayed": {
+            "description": "True when replayed from the idempotency deduplication cache.",
+            "type": "boolean"
+          },
+          "parts": {
+            "description": "Number of SMS segments.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "accepted"
+            ],
+            "type": "string"
+          },
+          "unit_rate_micros": {
+            "description": "Per-segment unit rate in micro-units (1e-6 currency units).",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "parts",
+          "unit_rate_micros",
+          "status",
+          "idempotency_replayed"
+        ],
+        "type": "object"
+      },
+      "SmppConnector": {
+        "properties": {
+          "cid": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "host": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cid",
+          "host",
+          "port"
+        ],
+        "type": "object"
+      },
+      "TlsListenerReloadResult": {
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "reloaded": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "reloaded"
+        ],
+        "type": "object"
+      },
+      "TlsReloadSummary": {
+        "properties": {
+          "failed": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "listeners": {
+            "items": {
+              "$ref": "#/components/schemas/TlsListenerReloadResult"
+            },
+            "type": "array"
+          },
+          "reloaded": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "reloaded",
+          "failed",
+          "listeners"
+        ],
+        "type": "object"
+      },
+      "User": {
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "gid": {
+            "type": "string"
+          },
+          "uid": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "uid",
+          "gid",
+          "username",
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "UserQuotasUpdate": {
+        "description": "Single QuotaOp or array of QuotaOp mutations applied atomically.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/QuotaOp"
+          },
+          {
+            "items": {
+              "$ref": "#/components/schemas/QuotaOp"
+            },
+            "type": "array"
+          }
+        ]
+      },
+      "UserUpsertRequest": {
+        "properties": {
+          "enabled": {
+            "default": true,
+            "type": "boolean"
+          },
+          "gid": {
+            "type": "string"
+          },
+          "password": {
+            "description": "Plaintext password (hashed server-side with Argon2id) or pre-hashed PHC string.",
+            "type": "string"
+          },
+          "uid": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "uid",
+          "gid",
+          "username",
+          "password"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "AdminBearerAuth": {
+        "description": "Static constant-time verified Admin API Bearer token.",
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "BasicAuth": {
+        "description": "HTTP Basic authentication using gateway user credentials (base64(username:password)).",
+        "scheme": "basic",
+        "type": "http"
+      },
+      "BearerApiKey": {
+        "bearerFormat": "smsg_live_<12-hex-prefix>_<48-hex-secret>",
+        "description": "Revocable gateway Bearer API key provisioned via POST /admin/api-keys. Tokens must start with 'smsg_live_'. Optional scopes: 'messages:write', 'messages:read', 'balance:read', 'rate:read', or '*' (empty scopes allow all).",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "description": "OpenAPI 3.1.0 specification for smsg-rs covering the modern JSON REST /v2 API (mounted on :1402 alongside Jasmin REST) and the Admin Management /admin API (mounted on 127.0.0.1:8991). All /v2 error responses conform to RFC 9457 Problem Details (application/problem+json).",
+    "license": {
+      "identifier": "MIT",
+      "name": "MIT"
+    },
+    "summary": "High-performance SMS gateway modern REST v2 and Admin Management APIs",
+    "title": "smsg-rs HTTP & Admin API",
+    "version": "0.6.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/admin/analytics/daily": {
+      "get": {
+        "operationId": "adminAnalyticsDaily",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "gid",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "uid",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "client_ref",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalyticsDailyResponse"
+                }
+              }
+            },
+            "description": "Daily CDR breakdown."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Get daily CDR delivery and billing time series",
+        "tags": [
+          "Admin Observability"
+        ]
+      }
+    },
+    "/admin/analytics/summary": {
+      "get": {
+        "operationId": "adminAnalyticsSummary",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "gid",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "uid",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "client_ref",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalyticsSummaryResponse"
+                }
+              }
+            },
+            "description": "Aggregated CDR summary."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Get aggregated CDR delivery and billing summary",
+        "tags": [
+          "Admin Observability"
+        ]
+      }
+    },
+    "/admin/api-keys": {
+      "get": {
+        "description": "Lists persisted API key metadata (never returning hashes or plaintext tokens), optionally filtered by user UID.",
+        "operationId": "adminListApiKeys",
+        "parameters": [
+          {
+            "description": "Optional user UID filter.",
+            "in": "query",
+            "name": "uid",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ApiKeyRecord"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Array of redacted API key records."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid uid query parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized Admin Bearer token"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "List revocable Bearer API keys (redacted)",
+        "tags": [
+          "Admin API Keys"
+        ]
+      },
+      "post": {
+        "description": "Creates a cryptographically random 'smsg_live_...' API key bound to an existing gateway user. The plaintext token is returned ONLY ONCE in this response; only its BLAKE3 hash is persisted.",
+        "operationId": "adminCreateApiKey",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateApiKeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateApiKeyResponse"
+                }
+              }
+            },
+            "description": "API key created with one-time plaintext token."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid UID, name, scopes, expires_at, or user not found"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized Admin Bearer token"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Internal store error"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Provision a revocable Bearer API key",
+        "tags": [
+          "Admin API Keys"
+        ]
+      }
+    },
+    "/admin/api-keys/{id}": {
+      "delete": {
+        "operationId": "adminRevokeApiKey",
+        "parameters": [
+          {
+            "description": "API key UUID (key_id).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokeApiKeyResponse"
+                }
+              }
+            },
+            "description": "API key revoked."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized Admin Bearer token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "API key not found or already revoked"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Revoke an API key immediately",
+        "tags": [
+          "Admin API Keys"
+        ]
+      }
+    },
+    "/admin/audit": {
+      "get": {
+        "operationId": "adminListAuditEvents",
+        "parameters": [
+          {
+            "description": "Maximum number of recent audit events to return (default 100).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AuditEvent"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Array of audit events."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Query recent admin audit events",
+        "tags": [
+          "Admin Observability"
+        ]
+      }
+    },
+    "/admin/cluster": {
+      "get": {
+        "operationId": "adminGetClusterInfo",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClusterInfoResponse"
+                }
+              }
+            },
+            "description": "Cluster topology and lease status."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Get cluster node mode, snapshot version, and owned connector lease slots",
+        "tags": [
+          "Admin Observability"
+        ]
+      }
+    },
+    "/admin/connectors/http": {
+      "get": {
+        "operationId": "adminListHttpConnectors",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/HttpConnector"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Array of HTTP connectors."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "List outbound MO HTTP connectors",
+        "tags": [
+          "Admin Connectors"
+        ]
+      },
+      "post": {
+        "operationId": "adminUpsertHttpConnector",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HttpConnector"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpConnector"
+                }
+              }
+            },
+            "description": "Upserted HTTP connector."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Create or update an outbound MO HTTP connector",
+        "tags": [
+          "Admin Connectors"
+        ]
+      }
+    },
+    "/admin/connectors/http/{cid}": {
+      "delete": {
+        "operationId": "adminDeleteHttpConnector",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "cid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Connector deleted."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Connector not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Delete an outbound HTTP connector",
+        "tags": [
+          "Admin Connectors"
+        ]
+      },
+      "get": {
+        "operationId": "adminGetHttpConnector",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "cid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpConnector"
+                }
+              }
+            },
+            "description": "HTTP connector."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Connector not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Get an outbound HTTP connector by CID",
+        "tags": [
+          "Admin Connectors"
+        ]
+      }
+    },
+    "/admin/connectors/smpp": {
+      "get": {
+        "operationId": "adminListSmppConnectors",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/SmppConnector"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Array of SMPP connectors."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "List upstream SMPP client connectors (redacted)",
+        "tags": [
+          "Admin Connectors"
+        ]
+      },
+      "post": {
+        "operationId": "adminUpsertSmppConnector",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SmppConnector"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SmppConnector"
+                }
+              }
+            },
+            "description": "Upserted SMPP connector."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid SMPP connector config"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Create or replace an upstream SMPP client connector",
+        "tags": [
+          "Admin Connectors"
+        ]
+      }
+    },
+    "/admin/connectors/smpp/{cid}": {
+      "delete": {
+        "operationId": "adminDeleteSmppConnector",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "cid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Connector deleted."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Connector not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Delete an upstream SMPP connector",
+        "tags": [
+          "Admin Connectors"
+        ]
+      },
+      "get": {
+        "operationId": "adminGetSmppConnector",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "cid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SmppConnector"
+                }
+              }
+            },
+            "description": "Redacted SMPP connector."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Connector not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Get an upstream SMPP connector by CID",
+        "tags": [
+          "Admin Connectors"
+        ]
+      },
+      "patch": {
+        "operationId": "adminPatchSmppConnector",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "cid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SmppConnector"
+                }
+              }
+            },
+            "description": "Updated SMPP connector."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Connector not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Partially update an upstream SMPP connector",
+        "tags": [
+          "Admin Connectors"
+        ]
+      },
+      "put": {
+        "operationId": "adminPutSmppConnector",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "cid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SmppConnector"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SmppConnector"
+                }
+              }
+            },
+            "description": "Updated SMPP connector."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Replace an upstream SMPP connector",
+        "tags": [
+          "Admin Connectors"
+        ]
+      }
+    },
+    "/admin/connectors/smpp/{cid}/start": {
+      "post": {
+        "operationId": "adminStartSmppConnector",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "cid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SmppConnector"
+                }
+              }
+            },
+            "description": "Connector started."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Connector not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Enable and start an upstream SMPP connector",
+        "tags": [
+          "Admin Connectors"
+        ]
+      }
+    },
+    "/admin/connectors/smpp/{cid}/stop": {
+      "post": {
+        "operationId": "adminStopSmppConnector",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "cid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SmppConnector"
+                }
+              }
+            },
+            "description": "Connector stopped."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Connector not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Disable and stop an upstream SMPP connector",
+        "tags": [
+          "Admin Connectors"
+        ]
+      }
+    },
+    "/admin/dlq": {
+      "delete": {
+        "operationId": "adminPurgeDlq",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "cid",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DlqPurgeResponse"
+                }
+              }
+            },
+            "description": "DLQ purge result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid cid filter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized Admin Bearer token"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Purge dead-lettered MT entries",
+        "tags": [
+          "Admin DLQ"
+        ]
+      },
+      "get": {
+        "operationId": "adminListDlq",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "cid",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DlqEntry"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Array of DLQ entries."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid cid filter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized Admin Bearer token"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "List dead-lettered MT entries",
+        "tags": [
+          "Admin DLQ"
+        ]
+      }
+    },
+    "/admin/dlq/{id}/replay": {
+      "post": {
+        "operationId": "adminReplayDlq",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DlqReplayResponse"
+                }
+              }
+            },
+            "description": "DLQ entry replayed."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized Admin Bearer token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "DLQ entry not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Replay a dead-lettered MT entry back into the active message log",
+        "tags": [
+          "Admin DLQ"
+        ]
+      }
+    },
+    "/admin/filters": {
+      "get": {
+        "operationId": "adminListFilters",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/FilterRecord"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Array of filters."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "List routing/interceptor filters",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      },
+      "post": {
+        "operationId": "adminUpsertFilter",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FilterRecord"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FilterRecord"
+                }
+              }
+            },
+            "description": "Upserted filter."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Create or update a filter",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      }
+    },
+    "/admin/filters/{fid}": {
+      "delete": {
+        "operationId": "adminDeleteFilter",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "fid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Filter deleted."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Filter not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Delete a filter",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      },
+      "get": {
+        "operationId": "adminGetFilter",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "fid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FilterRecord"
+                }
+              }
+            },
+            "description": "Filter record."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Filter not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Get a filter by FID",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      }
+    },
+    "/admin/groups": {
+      "get": {
+        "operationId": "adminListGroups",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Group"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Array of groups."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized Admin Bearer token"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "List all groups",
+        "tags": [
+          "Admin Users & Groups"
+        ]
+      },
+      "post": {
+        "operationId": "adminUpsertGroup",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Group"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Group"
+                }
+              }
+            },
+            "description": "Upserted group."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid group ID"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized Admin Bearer token"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Create or update a group",
+        "tags": [
+          "Admin Users & Groups"
+        ]
+      }
+    },
+    "/admin/groups/{gid}": {
+      "delete": {
+        "operationId": "adminDeleteGroup",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "gid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Group deleted."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized Admin Bearer token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Group not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Delete a group",
+        "tags": [
+          "Admin Users & Groups"
+        ]
+      }
+    },
+    "/admin/groups/{gid}/disable": {
+      "post": {
+        "operationId": "adminDisableGroup",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "gid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Group"
+                }
+              }
+            },
+            "description": "Group disabled."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Group not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Disable a group",
+        "tags": [
+          "Admin Users & Groups"
+        ]
+      }
+    },
+    "/admin/groups/{gid}/enable": {
+      "post": {
+        "operationId": "adminEnableGroup",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "gid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Group"
+                }
+              }
+            },
+            "description": "Group enabled."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Group not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Enable a group",
+        "tags": [
+          "Admin Users & Groups"
+        ]
+      }
+    },
+    "/admin/interceptors/mo": {
+      "get": {
+        "operationId": "adminListMoInterceptors",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/InterceptorRecord"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Array of MO interceptors."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "List MO webhook interceptors",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      },
+      "post": {
+        "operationId": "adminUpsertMoInterceptor",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InterceptorRecord"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InterceptorRecord"
+                }
+              }
+            },
+            "description": "Upserted MO interceptor."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Create or update an MO webhook interceptor",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      }
+    },
+    "/admin/interceptors/mo/{order}": {
+      "delete": {
+        "operationId": "adminDeleteMoInterceptor",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "order",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Interceptor deleted."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Interceptor not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Delete an MO webhook interceptor",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      }
+    },
+    "/admin/interceptors/mt": {
+      "get": {
+        "operationId": "adminListMtInterceptors",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/InterceptorRecord"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Array of MT interceptors."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "List MT webhook interceptors",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      },
+      "post": {
+        "operationId": "adminUpsertMtInterceptor",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InterceptorRecord"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InterceptorRecord"
+                }
+              }
+            },
+            "description": "Upserted MT interceptor."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Create or update an MT webhook interceptor",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      }
+    },
+    "/admin/interceptors/mt/{order}": {
+      "delete": {
+        "operationId": "adminDeleteMtInterceptor",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "order",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Interceptor deleted."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Interceptor not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Delete an MT webhook interceptor",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      }
+    },
+    "/admin/logs": {
+      "get": {
+        "operationId": "adminListLogs",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "uid",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "gid",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cid",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "destination_addr",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "client_ref",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 50,
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogsResponse"
+                }
+              }
+            },
+            "description": "Paginated CDR submit logs."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Query paginated CDR message logs",
+        "tags": [
+          "Admin Observability"
+        ]
+      }
+    },
+    "/admin/routes/mo": {
+      "delete": {
+        "operationId": "adminFlushMoRoutes",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "MO routes flushed."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Flush all MO routes",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      },
+      "get": {
+        "operationId": "adminListMoRoutes",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/MoRoute"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Array of MO routes."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "List MO routes",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      },
+      "post": {
+        "operationId": "adminUpsertMoRoute",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoRoute"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MoRoute"
+                }
+              }
+            },
+            "description": "Upserted MO route."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Create or update an MO route",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      }
+    },
+    "/admin/routes/mo/{order}": {
+      "delete": {
+        "operationId": "adminDeleteMoRoute",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "order",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Route deleted."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Route not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Delete an MO route by order",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      },
+      "get": {
+        "operationId": "adminGetMoRoute",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "order",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MoRoute"
+                }
+              }
+            },
+            "description": "MO route."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Route not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Get an MO route by order",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      }
+    },
+    "/admin/routes/mt": {
+      "delete": {
+        "operationId": "adminFlushMtRoutes",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "MT routes flushed."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Flush all MT routes",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      },
+      "get": {
+        "operationId": "adminListMtRoutes",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/RouteRecord"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Array of MT routes."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "List MT routes",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      },
+      "post": {
+        "operationId": "adminUpsertMtRoute",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RouteRecord"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RouteRecord"
+                }
+              }
+            },
+            "description": "Upserted MT route."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Create or update an MT route",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      }
+    },
+    "/admin/routes/mt/{order}": {
+      "delete": {
+        "operationId": "adminDeleteMtRoute",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "order",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Route deleted."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Route not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Delete an MT route by order",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      },
+      "get": {
+        "operationId": "adminGetMtRoute",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "order",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MtRoute"
+                }
+              }
+            },
+            "description": "MT route."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Route not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Get an MT route by order",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      }
+    },
+    "/admin/routes/test": {
+      "post": {
+        "operationId": "adminTestRoute",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RouteTestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Dry-run routing decision."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Dry-run MT or MO route matching",
+        "tags": [
+          "Admin Routing & Interceptors"
+        ]
+      }
+    },
+    "/admin/stats": {
+      "get": {
+        "operationId": "adminGetStats",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Combined gateway statistics snapshot."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Get live HTTP, SMPP Server, and SMPP Connector statistics",
+        "tags": [
+          "Admin Observability"
+        ]
+      }
+    },
+    "/admin/stats/connectors/{cid}": {
+      "get": {
+        "operationId": "adminGetConnectorStats",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "cid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Connector statistics."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Connector not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Get live bind and PDU stats for an upstream SMPP connector",
+        "tags": [
+          "Admin Observability"
+        ]
+      }
+    },
+    "/admin/stats/smpps": {
+      "get": {
+        "operationId": "adminGetSmppsStats",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "SMPP Server statistics."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Get live SMPP Server statistics",
+        "tags": [
+          "Admin Observability"
+        ]
+      }
+    },
+    "/admin/stats/users": {
+      "get": {
+        "operationId": "adminGetUsersStats",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Array of user statistics."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Get live quotas and SMPP stats for all users",
+        "tags": [
+          "Admin Observability"
+        ]
+      }
+    },
+    "/admin/stats/users/{uid}": {
+      "get": {
+        "operationId": "adminGetUserStats",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "uid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "User statistics."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "User not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Get live quotas and SMPP stats for a single user",
+        "tags": [
+          "Admin Observability"
+        ]
+      }
+    },
+    "/admin/tls/reload": {
+      "post": {
+        "operationId": "adminReloadTls",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TlsReloadSummary"
+                }
+              }
+            },
+            "description": "All registered TLS listeners reloaded successfully."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized Admin Bearer token"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TlsReloadSummary"
+                }
+              }
+            },
+            "description": "One or more TLS listeners failed to reload."
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Hot-reload TLS certificates across all registered listeners",
+        "tags": [
+          "Admin TLS"
+        ]
+      }
+    },
+    "/admin/users": {
+      "get": {
+        "operationId": "adminListUsers",
+        "parameters": [
+          {
+            "description": "Optional group ID filter.",
+            "in": "query",
+            "name": "gid",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/User"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Array of redacted users."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized Admin Bearer token"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "List all users (redacted)",
+        "tags": [
+          "Admin Users & Groups"
+        ]
+      },
+      "post": {
+        "operationId": "adminUpsertUser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserUpsertRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            },
+            "description": "Upserted user."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid user payload"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Create or replace a user",
+        "tags": [
+          "Admin Users & Groups"
+        ]
+      }
+    },
+    "/admin/users/{uid}": {
+      "delete": {
+        "operationId": "adminDeleteUser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "uid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "User deleted."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "User not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Delete a user",
+        "tags": [
+          "Admin Users & Groups"
+        ]
+      },
+      "get": {
+        "operationId": "adminGetUser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "uid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            },
+            "description": "Redacted user record."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "User not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Get a user by UID (redacted)",
+        "tags": [
+          "Admin Users & Groups"
+        ]
+      },
+      "patch": {
+        "operationId": "adminPatchUser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "uid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            },
+            "description": "Updated user record."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "User not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Partially update a user",
+        "tags": [
+          "Admin Users & Groups"
+        ]
+      }
+    },
+    "/admin/users/{uid}/ban": {
+      "post": {
+        "operationId": "adminBanUser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "uid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "User banned."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "User not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Ban a user and disconnect active SMPP Server sessions",
+        "tags": [
+          "Admin Users & Groups"
+        ]
+      }
+    },
+    "/admin/users/{uid}/disable": {
+      "post": {
+        "operationId": "adminDisableUser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "uid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            },
+            "description": "User disabled."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "User not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Disable a user and kick active SMPP sessions",
+        "tags": [
+          "Admin Users & Groups"
+        ]
+      }
+    },
+    "/admin/users/{uid}/enable": {
+      "post": {
+        "operationId": "adminEnableUser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "uid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            },
+            "description": "User enabled."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "User not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Enable a user",
+        "tags": [
+          "Admin Users & Groups"
+        ]
+      }
+    },
+    "/admin/users/{uid}/quotas": {
+      "post": {
+        "operationId": "adminUpdateUserQuotas",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "uid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserQuotasUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Updated live quotas."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid quota mutation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "User not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Adjust or set user balance, SMS count, and throughput quotas",
+        "tags": [
+          "Admin Users & Groups"
+        ]
+      }
+    },
+    "/admin/users/{uid}/unbind": {
+      "post": {
+        "operationId": "adminUnbindUser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "uid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Unbind result."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "User not found"
+          }
+        },
+        "security": [
+          {
+            "AdminBearerAuth": []
+          }
+        ],
+        "summary": "Disconnect active SMPP Server sessions for a user",
+        "tags": [
+          "Admin Users & Groups"
+        ]
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "operationId": "getOpenApiSpec",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OpenAPI 3.1.0 JSON specification document."
+          }
+        },
+        "summary": "Serve OpenAPI 3.1.0 specification",
+        "tags": [
+          "Meta"
+        ]
+      }
+    },
+    "/readyz": {
+      "get": {
+        "operationId": "getReadiness",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadyzResponse"
+                }
+              }
+            },
+            "description": "Gateway is ready to serve traffic."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadyzResponse"
+                }
+              }
+            },
+            "description": "Gateway is shutting down or a dependency is unhealthy."
+          }
+        },
+        "summary": "Deep dependency readiness probe",
+        "tags": [
+          "Meta"
+        ]
+      }
+    },
+    "/v2/balance": {
+      "get": {
+        "description": "Returns the authenticated user's live ledger balance (in micro-units and floating-point units) and remaining SMS count quota. Requires BearerApiKey (scope 'balance:read') or BasicAuth.",
+        "operationId": "getBalanceV2",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BalanceResponse"
+                }
+              }
+            },
+            "description": "Current live user balance and SMS count quota."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing, malformed, expired, or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "User lacks http_balance authorization or API key lacks 'balance:read' scope"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal gateway error"
+          }
+        },
+        "security": [
+          {
+            "BearerApiKey": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "summary": "Query live user balance and SMS count quota",
+        "tags": [
+          "Billing v2"
+        ]
+      }
+    },
+    "/v2/messages": {
+      "post": {
+        "description": "Validates, charges, and durably enqueues an MT SMS message. Requires BearerApiKey (scope 'messages:write') or BasicAuth. Supports single-flight retry deduplication via the Idempotency-Key header or JSON idempotency_key field (conflicting values are rejected with 400 INVALID_REQUEST).",
+        "operationId": "sendMessageV2",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKeyHeader"
+          },
+          {
+            "$ref": "#/components/parameters/TraceparentHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendMessageResponse"
+                }
+              }
+            },
+            "description": "Message accepted for delivery (or replayed from idempotency cache).",
+            "headers": {
+              "Idempotency-Replayed": {
+                "description": "Set to 'true' when the response was replayed from the idempotency deduplication cache.",
+                "schema": {
+                  "enum": [
+                    "true"
+                  ],
+                  "type": "string"
+                }
+              },
+              "traceparent": {
+                "description": "Propagated W3C Trace Context header.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid request payload, parameters, or conflicting idempotency key"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing, malformed, expired, or revoked credentials"
+          },
+          "402": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient account balance or SMS count quota"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authenticated principal lacks required scope or user authorization"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No matching MT route found for destination"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "User throughput rate limit exceeded"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal gateway error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No bound upstream connector or required interceptor unavailable"
+          }
+        },
+        "security": [
+          {
+            "BearerApiKey": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "summary": "Submit a single SMS message",
+        "tags": [
+          "Messages v2"
+        ]
+      }
+    },
+    "/v2/messages/{id}": {
+      "get": {
+        "description": "Returns unified delivery status, carrier DLR state, and billing details for a message owned by the authenticated user. Requires BearerApiKey (scope 'messages:read') or BasicAuth.",
+        "operationId": "getMessageStatusV2",
+        "parameters": [
+          {
+            "description": "Gateway message UUID returned by POST /v2/messages.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageStatusResponse"
+                }
+              }
+            },
+            "description": "Message lifecycle, DLR, and billing status."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing, malformed, expired, or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "API key lacks 'messages:read' scope"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Message not found or owned by another user"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal gateway error"
+          }
+        },
+        "security": [
+          {
+            "BearerApiKey": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "summary": "Get message status and DLR state",
+        "tags": [
+          "Messages v2"
+        ]
+      }
+    },
+    "/v2/messages:batch": {
+      "post": {
+        "description": "Authenticates and verifies http_bulk authorization upfront, then processes each item independently. Requires BearerApiKey (scope 'messages:write') or BasicAuth. Per-item 'idempotency_key' takes precedence; otherwise an optional request-level 'Idempotency-Key' header is expanded as '<key>:<index>' (0-based).",
+        "operationId": "sendMessageBatchV2",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKeyHeader"
+          },
+          {
+            "$ref": "#/components/parameters/TraceparentHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchSendRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchSendResponse"
+                }
+              }
+            },
+            "description": "Batch processed with per-item acceptance or RFC 9457-style error details.",
+            "headers": {
+              "traceparent": {
+                "description": "Propagated W3C Trace Context header shared across the batch.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Malformed JSON payload or batch item cap exceeded"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing, malformed, expired, or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "User lacks http_bulk authorization or API key lacks 'messages:write' scope"
+          }
+        },
+        "security": [
+          {
+            "BearerApiKey": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "summary": "Submit a batch of SMS messages",
+        "tags": [
+          "Messages v2"
+        ]
+      }
+    },
+    "/v2/openapi.json": {
+      "get": {
+        "operationId": "getOpenApiSpecV2Alias",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OpenAPI 3.1.0 JSON specification document."
+          }
+        },
+        "summary": "Serve OpenAPI 3.1.0 specification (/v2 alias)",
+        "tags": [
+          "Meta"
+        ]
+      }
+    },
+    "/v2/rate": {
+      "post": {
+        "description": "Evaluates segmentation, MT interceptors (in rate_check mode), and MT route pricing without charging balance or enqueuing an SMS. Requires BearerApiKey (scope 'rate:read') or BasicAuth.",
+        "operationId": "checkRateV2",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TraceparentHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RateCheckRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RateCheckResponse"
+                }
+              }
+            },
+            "description": "Computed per-segment unit rate and total SMS segment count."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid JSON body or validation error"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing, malformed, expired, or revoked credentials"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "User lacks http_rate authorization or API key lacks 'rate:read' scope"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No matching MT route found"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "MT interceptor unavailable"
+          }
+        },
+        "security": [
+          {
+            "BearerApiKey": []
+          },
+          {
+            "BasicAuth": []
+          }
+        ],
+        "summary": "Estimate MT route rate and SMS segment count",
+        "tags": [
+          "Billing v2"
+        ]
+      }
+    }
+  },
+  "servers": [
+    {
+      "description": "Modern REST /v2 API listener",
+      "url": "http://localhost:1402"
+    },
+    {
+      "description": "Admin Management API listener",
+      "url": "http://127.0.0.1:8991"
+    }
+  ],
+  "tags": [
+    {
+      "description": "Modern JSON SMS submission, batch submission, and delivery status lookup",
+      "name": "Messages v2"
+    },
+    {
+      "description": "Account balance and route rate estimation",
+      "name": "Billing v2"
+    },
+    {
+      "description": "OpenAPI schema discovery and readiness probes",
+      "name": "Meta"
+    },
+    {
+      "description": "Revocable Bearer API key lifecycle management",
+      "name": "Admin API Keys"
+    },
+    {
+      "description": "Hot-reload TLS certificates across listeners",
+      "name": "Admin TLS"
+    },
+    {
+      "description": "Dead-letter queue inspection, replay, and purge",
+      "name": "Admin DLQ"
+    },
+    {
+      "description": "Gateway group, user, session, and quota management",
+      "name": "Admin Users & Groups"
+    },
+    {
+      "description": "Upstream SMPP client and outbound HTTP connector management",
+      "name": "Admin Connectors"
+    },
+    {
+      "description": "Filter, MT/MO route, dry-run route testing, and webhook interceptor rules",
+      "name": "Admin Routing & Interceptors"
+    },
+    {
+      "description": "Audit logs, CDR submit logs, analytics, cluster status, and live statistics",
+      "name": "Admin Observability"
+    }
+  ]
+}

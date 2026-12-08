@@ -1,4 +1,5 @@
 use crate::config::EngineConfig;
+use crate::metrics::GatewayTelemetry;
 use crate::security::{
     DEFAULT_WEBHOOK_ACK_MAX_BYTES, MAX_LOG_BODY_EXCERPT_BYTES, TRACEPARENT_HEADER,
     WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER, read_bounded_body_truncating,
@@ -12,7 +13,8 @@ use smsg_core::{Cid, CustomTlv, DlrLevel, HttpMethod};
 use smsg_sms::decode_text;
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -140,6 +142,32 @@ pub async fn throw_http_dlr_with_client(
     traceparent: Option<&str>,
     config: &EngineConfig,
 ) -> bool {
+    throw_http_dlr_with_client_and_telemetry(
+        client,
+        url,
+        method,
+        payload,
+        custom_tlvs,
+        traceparent,
+        config,
+        None,
+    )
+    .await
+}
+
+/// Internal variant of [`throw_http_dlr_with_client`] recording webhook telemetry into
+/// [`GatewayTelemetry`] when supplied.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn throw_http_dlr_with_client_and_telemetry(
+    client: &reqwest::Client,
+    url: &str,
+    method: HttpMethod,
+    payload: &HttpDlrPayload,
+    custom_tlvs: &[CustomTlv],
+    traceparent: Option<&str>,
+    config: &EngineConfig,
+    telemetry: Option<&GatewayTelemetry>,
+) -> bool {
     let level_str = match payload.level {
         DlrLevel::SmscOnly => "1",
         DlrLevel::TerminalOnly => "2",
@@ -191,6 +219,7 @@ pub async fn throw_http_dlr_with_client(
         &config.allowed_webhook_cidrs,
         config.dlr_max_retries,
         Duration::from_secs(config.dlr_retry_delay_secs),
+        telemetry,
     )
     .await
 }
@@ -232,6 +261,32 @@ pub async fn throw_http_mo_with_client(
     decoded_content_override: Option<&str>,
     traceparent: Option<&str>,
     config: &EngineConfig,
+) -> bool {
+    throw_http_mo_with_client_and_telemetry(
+        client,
+        url,
+        method,
+        payload,
+        decoded_content_override,
+        traceparent,
+        config,
+        None,
+    )
+    .await
+}
+
+/// Internal variant of [`throw_http_mo_with_client`] recording webhook telemetry into
+/// [`GatewayTelemetry`] when supplied.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn throw_http_mo_with_client_and_telemetry(
+    client: &reqwest::Client,
+    url: &str,
+    method: HttpMethod,
+    payload: &HttpMoPayload,
+    decoded_content_override: Option<&str>,
+    traceparent: Option<&str>,
+    config: &EngineConfig,
+    telemetry: Option<&GatewayTelemetry>,
 ) -> bool {
     let decoded_content = match decoded_content_override {
         Some(text) => text.to_owned(),
@@ -281,6 +336,7 @@ pub async fn throw_http_mo_with_client(
         &config.allowed_webhook_cidrs,
         config.mo_max_retries,
         Duration::from_secs(config.mo_retry_delay_secs),
+        telemetry,
     )
     .await
 }
@@ -313,16 +369,25 @@ async fn throw_with_retries(
     allowed_cidrs: &[ipnet::IpNet],
     max_retries: u32,
     retry_delay: Duration,
+    telemetry: Option<&GatewayTelemetry>,
 ) -> bool {
     let total_attempts = max_retries.saturating_add(1);
     let active_secret = signing_secret.filter(|s| !s.is_empty());
     let active_traceparent = traceparent.map(str::trim).filter(|s| !s.is_empty());
 
     for attempt in 1..=total_attempts {
+        if attempt > 1
+            && let Some(t) = telemetry
+        {
+            t.webhook_retry_total.fetch_add(1, Ordering::Relaxed);
+        }
         let validated_url = match validate_webhook_url(raw_url, allow_private, allowed_cidrs).await
         {
             Ok(u) => u,
             Err(err) => {
+                if let Some(t) = telemetry {
+                    t.webhook_ssrf_blocked_total.fetch_add(1, Ordering::Relaxed);
+                }
                 warn!(url = %raw_url, error = %err, "webhook callback blocked by SSRF/URL validation");
                 return false;
             }
@@ -370,9 +435,19 @@ async fn throw_with_retries(
             req = req.header(TRACEPARENT_HEADER, tp);
         }
 
+        let rtt_start = Instant::now();
         match req.send().await {
             Ok(resp) => {
+                let rtt = rtt_start.elapsed();
                 let status = resp.status();
+                if let Some(t) = telemetry {
+                    t.webhook_rtt_latency.observe(rtt);
+                    if status.is_client_error() {
+                        t.webhook_4xx_total.fetch_add(1, Ordering::Relaxed);
+                    } else if status.is_server_error() {
+                        t.webhook_5xx_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 let (body_bytes, truncated) =
                     match read_bounded_body_truncating(resp, DEFAULT_WEBHOOK_ACK_MAX_BYTES).await {
                         Ok(res) => res,
@@ -408,6 +483,9 @@ async fn throw_with_retries(
                     && status.as_u16() < 400
                     && String::from_utf8_lossy(&body_bytes).trim() == JASMIN_ACK_BODY
                 {
+                    if let Some(t) = telemetry {
+                        t.webhook_success_total.fetch_add(1, Ordering::Relaxed);
+                    }
                     debug!(url = %raw_url, attempt, "webhook acknowledged with ACK/Jasmin");
                     return true;
                 }

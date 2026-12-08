@@ -16,7 +16,6 @@ governor.workspace = true
 hex.workspace = true
 http.workspace = true
 ipnet.workspace = true
-metrics.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true

@@ -937,10 +937,10 @@ async fn finish_legacy_send(state: &LegacyState, req: MtSubmitRequest) -> Respon
 }
 
 /// `GET /metrics` — Renders all 40 Jasmin Prometheus metrics (`httpapi_*`, `smppc_*`, `smppsapi_*`)
-/// plus `smsg_*` operational gauges/counters in Prometheus text exposition format 0.0.4.
+/// plus `smsg_*` operational gauges, counters, and latency histograms in Prometheus text exposition format 0.0.4.
 async fn handle_metrics(State(state): State<LegacyState>) -> Response {
     let engine = &state.engine;
-    let mut out = String::with_capacity(12288);
+    let mut out = String::with_capacity(24576);
 
     // ── 10 Jasmin httpapi_* counters ─────────────────────────────────────────
     let hs = &engine.http_stats;
@@ -1335,6 +1335,179 @@ async fn handle_metrics(State(state): State<LegacyState>) -> Response {
         "smsg_process_resident_memory_bytes",
         "Resident set size (RSS) of the smsg process in bytes.",
         read_rss_bytes(),
+    );
+
+    // ── smsg_* latency histograms (lock-free Prometheus cumulative buckets) ──
+    let t = &engine.telemetry;
+    t.http_submit_latency.snapshot().render_prometheus(
+        &mut out,
+        "smsg_http_submit_duration_seconds",
+        "End-to-end HTTP MT submission latency in seconds.",
+    );
+    t.grpc_submit_latency.snapshot().render_prometheus(
+        &mut out,
+        "smsg_grpc_submit_duration_seconds",
+        "End-to-end gRPC MT submission latency in seconds.",
+    );
+    t.smpp_submit_latency.snapshot().render_prometheus(
+        &mut out,
+        "smsg_smpp_submit_duration_seconds",
+        "End-to-end SMPP Server MT submission latency in seconds.",
+    );
+    t.wal_fsync_latency.snapshot().render_prometheus(
+        &mut out,
+        "smsg_wal_fsync_duration_seconds",
+        "Durable WAL append and fsync latency in seconds.",
+    );
+    t.dlr_turnaround_latency.snapshot().render_prometheus(
+        &mut out,
+        "smsg_dlr_turnaround_duration_seconds",
+        "End-to-end carrier DLR turnaround latency in seconds.",
+    );
+    t.webhook_rtt_latency.snapshot().render_prometheus(
+        &mut out,
+        "smsg_webhook_rtt_duration_seconds",
+        "Outbound HTTP DLR and MO webhook round-trip latency in seconds.",
+    );
+
+    // ── smsg_* operational telemetry counters & gauges ───────────────────────
+    write_counter(
+        &mut out,
+        "smsg_grpc_requests_total",
+        "Total gRPC API requests handled by the gateway.",
+        t.grpc_requests_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_grpc_errors_total",
+        "Total gRPC API requests that returned a non-OK status.",
+        t.grpc_errors_total.load(Ordering::Relaxed),
+    );
+    write_gauge(
+        &mut out,
+        "smsg_grpc_active_streams",
+        "Current number of active gRPC streaming RPCs.",
+        t.grpc_active_streams.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_dlq_enqueued_total",
+        "Total MT messages moved into the dead-letter queue.",
+        t.dlq_enqueued_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_dlq_replayed_total",
+        "Total dead-letter queue entries replayed back into the active log.",
+        t.dlq_replayed_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_dlq_purged_total",
+        "Total dead-letter queue entries permanently purged.",
+        t.dlq_purged_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_dlr_matched_total",
+        "Total carrier DLRs correlated immediately against registered MT records.",
+        t.dlr_matched_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_dlr_early_total",
+        "Total carrier DLRs buffered early before MT submit_sm_resp registration completed.",
+        t.dlr_early_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_dlr_miss_total",
+        "Total carrier DLRs that could not be matched to any registered MT record.",
+        t.dlr_miss_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_dlr_expired_total",
+        "Total expired hourly DLR keyspaces evicted during housekeeping.",
+        t.dlr_expired_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_webhook_success_total",
+        "Total outbound DLR/MO webhook deliveries acknowledged with HTTP 2xx.",
+        t.webhook_success_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_webhook_retry_total",
+        "Total outbound DLR/MO webhook delivery retry attempts scheduled.",
+        t.webhook_retry_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_webhook_4xx_total",
+        "Total outbound DLR/MO webhook responses returning HTTP 4xx client errors.",
+        t.webhook_4xx_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_webhook_5xx_total",
+        "Total outbound DLR/MO webhook responses returning HTTP 5xx server errors.",
+        t.webhook_5xx_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_webhook_ssrf_blocked_total",
+        "Total outbound webhook targets blocked by SSRF IP/DNS validation.",
+        t.webhook_ssrf_blocked_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_cdr_dropped_total",
+        "Total CDR pipeline events dropped due to bounded channel saturation.",
+        engine.cdr.dropped_count(),
+    );
+    write_counter(
+        &mut out,
+        "smsg_ha_self_fence_total",
+        "Total cluster HA self-fence events triggered upon lease loss.",
+        t.ha_self_fence_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_ha_lease_acquired_total",
+        "Total cluster HA connector lease acquisitions succeeded.",
+        t.ha_lease_acquired_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_ha_lease_released_total",
+        "Total cluster HA connector leases cleanly released.",
+        t.ha_lease_released_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_auth_cache_hits_total",
+        "Total user authentication requests satisfied from the in-memory auth cache.",
+        t.auth_cache_hits_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_auth_cache_misses_total",
+        "Total user authentication requests requiring full hash verification.",
+        t.auth_cache_misses_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_auth_ip_lockouts_total",
+        "Total authentication requests blocked by per-IP failure lockout.",
+        t.auth_ip_lockouts_total.load(Ordering::Relaxed),
+    );
+    write_counter(
+        &mut out,
+        "smsg_idempotency_hits_total",
+        "Total MT submissions served from the idempotency deduplication cache.",
+        t.idempotency_hits_total.load(Ordering::Relaxed),
     );
 
     let mut resp = (StatusCode::OK, out).into_response();

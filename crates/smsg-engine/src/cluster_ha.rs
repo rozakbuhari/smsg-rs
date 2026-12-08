@@ -15,8 +15,13 @@ use sha2::{Digest, Sha256};
 use smsg_core::{Cid, GatewayError, SmppClientConfig};
 use smsg_router::SnapshotStore;
 use smsg_smpp::{DataSm, DeliverSm, SmppServerRegistry, Tlv, find_tlv, tlv_tag};
-use smsg_sms::{MultipartHeader, NationalLanguageShift};
+use smsg_sms::{MultipartHeader, NationalLanguage, NationalLanguageShift};
 use smsg_store::ClusterStoreConfig;
+use smsg_store::wire::{
+    MAGIC_ESME_PDU, MAGIC_MO_REASSEMBLY, SCHEMA_VERSION_HEADER, SCHEMA_VERSION_V1,
+    WIRE_VERSION_ESME_PDU, WIRE_VERSION_MO_REASSEMBLY, check_schema_version_header, decode_framed,
+    encode_framed,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,7 +43,6 @@ const ESME_DELIVER_MAX_AGE: Duration = Duration::from_secs(72 * 3600);
 const ESME_DELIVER_MAX_DELIVER: i64 = 10;
 const ESME_CONCURRENT_WORKERS: usize = 256;
 const MO_REASSEMBLY_KV_TTL: Duration = Duration::from_secs(300);
-const WIRE_ESME_PDU_MAGIC: &[u8; 4] = b"SMDP";
 
 /// Sanitizes an arbitrary identifier into a NATS-safe KV key / subject token.
 pub fn safe_key(raw: &str) -> String {
@@ -69,7 +73,27 @@ async fn ensure_kv_bucket(
 ) -> Result<KvStore, GatewayError> {
     let bucket_name = config.bucket.clone();
     match jetstream.get_key_value(&bucket_name).await {
-        Ok(store) => Ok(store),
+        Ok(store) => {
+            if let Ok(status) = store.status().await {
+                let cur_max_age = status.max_age();
+                let cur_replicas = status.info.config.num_replicas;
+                if cur_max_age != config.max_age || cur_replicas != config.num_replicas {
+                    match jetstream.update_key_value(config).await {
+                        Ok(updated) => return Ok(updated),
+                        Err(err) => {
+                            warn!(
+                                bucket = %bucket_name,
+                                cur_max_age_secs = cur_max_age.as_secs(),
+                                cur_replicas,
+                                error = %err,
+                                "failed to reconcile NATS KV bucket config; continuing with existing bucket"
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(store)
+        }
         Err(_) => jetstream
             .create_or_update_key_value(config)
             .await
@@ -268,6 +292,10 @@ impl ConnectorLeaseController {
                 );
             } else {
                 self.remove_held_key(&lease.key);
+                self.connectors
+                    .telemetry()
+                    .ha_lease_released_total
+                    .fetch_add(1, Ordering::Relaxed);
                 info!(cid = %cid, slot, key = %lease.key, "released connector lease");
             }
         }
@@ -581,6 +609,10 @@ impl ConnectorLeaseController {
             );
             self.connectors.stop_connector_slot(&cid, slot).await;
             self.remove_held_key(&key);
+            self.connectors
+                .telemetry()
+                .ha_self_fence_total
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -690,6 +722,10 @@ impl ConnectorLeaseController {
         self.owned.lock().await.remove(&(cid.clone(), slot));
         self.connectors.stop_connector_slot(cid, slot).await;
         self.remove_held_key(key);
+        self.connectors
+            .telemetry()
+            .ha_self_fence_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     async fn reconcile_once(&self) {
@@ -731,6 +767,10 @@ impl ConnectorLeaseController {
                     self.connectors.stop_connector_slot(&cid, slot).await;
                     let _ = self.leases_kv.delete_expect_revision(&key, Some(rev)).await;
                     self.remove_held_key(&key);
+                    self.connectors
+                        .telemetry()
+                        .ha_lease_released_total
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -779,6 +819,10 @@ impl ConnectorLeaseController {
                     self.connectors.stop_connector_slot(cid, slot).await;
                     let _ = self.leases_kv.delete_expect_revision(&key, Some(rev)).await;
                     self.remove_held_key(&key);
+                    self.connectors
+                        .telemetry()
+                        .ha_lease_released_total
+                        .fetch_add(1, Ordering::Relaxed);
                     owned_for_cid -= 1;
                 }
                 continue;
@@ -793,6 +837,10 @@ impl ConnectorLeaseController {
                 }
                 let key = format!("smsc_{}_{}", safe_key(cid.as_str()), slot);
                 if let Some(rev) = self.try_claim_lease(&key, cid, slot).await {
+                    self.connectors
+                        .telemetry()
+                        .ha_lease_acquired_total
+                        .fetch_add(1, Ordering::Relaxed);
                     info!(
                         node_id = %self.cfg.node_id,
                         cid = %cid,
@@ -866,159 +914,229 @@ impl ConnectorLeaseController {
     }
 }
 
-/// Bincode-serializable representation of `smsg_smpp::DeliverSm` for cross-node ESME routing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Protobuf wire representation of an SMPP optional TLV for cross-node ESME routing.
+#[derive(Clone, PartialEq, prost::Message)]
+struct WireEsmeTlv {
+    #[prost(uint32, tag = "1")]
+    tag: u32,
+    #[prost(bytes = "bytes", tag = "2")]
+    value: Bytes,
+}
+
+/// Protobuf wire representation of `smsg_smpp::DeliverSm` for cross-node ESME routing.
+#[derive(Clone, PartialEq, prost::Message)]
 struct WireDeliverSm {
-    service_type: CompactString,
-    source_addr_ton: u8,
-    source_addr_npi: u8,
-    source_addr: CompactString,
-    dest_addr_ton: u8,
-    dest_addr_npi: u8,
-    destination_addr: CompactString,
-    esm_class: u8,
-    protocol_id: u8,
-    priority_flag: u8,
-    schedule_delivery_time: CompactString,
-    validity_period: CompactString,
-    registered_delivery: u8,
-    replace_if_present_flag: u8,
-    data_coding: u8,
-    sm_default_msg_id: u8,
-    short_message: Vec<u8>,
-    tlvs: Vec<(u16, Vec<u8>)>,
+    #[prost(string, tag = "1")]
+    service_type: String,
+    #[prost(uint32, tag = "2")]
+    source_addr_ton: u32,
+    #[prost(uint32, tag = "3")]
+    source_addr_npi: u32,
+    #[prost(string, tag = "4")]
+    source_addr: String,
+    #[prost(uint32, tag = "5")]
+    dest_addr_ton: u32,
+    #[prost(uint32, tag = "6")]
+    dest_addr_npi: u32,
+    #[prost(string, tag = "7")]
+    destination_addr: String,
+    #[prost(uint32, tag = "8")]
+    esm_class: u32,
+    #[prost(uint32, tag = "9")]
+    protocol_id: u32,
+    #[prost(uint32, tag = "10")]
+    priority_flag: u32,
+    #[prost(string, tag = "11")]
+    schedule_delivery_time: String,
+    #[prost(string, tag = "12")]
+    validity_period: String,
+    #[prost(uint32, tag = "13")]
+    registered_delivery: u32,
+    #[prost(uint32, tag = "14")]
+    replace_if_present_flag: u32,
+    #[prost(uint32, tag = "15")]
+    data_coding: u32,
+    #[prost(uint32, tag = "16")]
+    sm_default_msg_id: u32,
+    #[prost(bytes = "bytes", tag = "17")]
+    short_message: Bytes,
+    #[prost(message, repeated, tag = "18")]
+    tlvs: Vec<WireEsmeTlv>,
 }
 
 impl From<&DeliverSm> for WireDeliverSm {
     fn from(pdu: &DeliverSm) -> Self {
         Self {
-            service_type: pdu.service_type.clone(),
-            source_addr_ton: pdu.source_addr_ton,
-            source_addr_npi: pdu.source_addr_npi,
-            source_addr: pdu.source_addr.clone(),
-            dest_addr_ton: pdu.dest_addr_ton,
-            dest_addr_npi: pdu.dest_addr_npi,
-            destination_addr: pdu.destination_addr.clone(),
-            esm_class: pdu.esm_class,
-            protocol_id: pdu.protocol_id,
-            priority_flag: pdu.priority_flag,
-            schedule_delivery_time: pdu.schedule_delivery_time.clone(),
-            validity_period: pdu.validity_period.clone(),
-            registered_delivery: pdu.registered_delivery,
-            replace_if_present_flag: pdu.replace_if_present_flag,
-            data_coding: pdu.data_coding,
-            sm_default_msg_id: pdu.sm_default_msg_id,
-            short_message: pdu.short_message.to_vec(),
-            tlvs: pdu.tlvs.iter().map(|t| (t.tag, t.value.to_vec())).collect(),
-        }
-    }
-}
-
-impl From<WireDeliverSm> for DeliverSm {
-    fn from(w: WireDeliverSm) -> Self {
-        Self {
-            service_type: w.service_type,
-            source_addr_ton: w.source_addr_ton,
-            source_addr_npi: w.source_addr_npi,
-            source_addr: w.source_addr,
-            dest_addr_ton: w.dest_addr_ton,
-            dest_addr_npi: w.dest_addr_npi,
-            destination_addr: w.destination_addr,
-            esm_class: w.esm_class,
-            protocol_id: w.protocol_id,
-            priority_flag: w.priority_flag,
-            schedule_delivery_time: w.schedule_delivery_time,
-            validity_period: w.validity_period,
-            registered_delivery: w.registered_delivery,
-            replace_if_present_flag: w.replace_if_present_flag,
-            data_coding: w.data_coding,
-            sm_default_msg_id: w.sm_default_msg_id,
-            short_message: Bytes::from(w.short_message),
-            tlvs: w
+            service_type: pdu.service_type.to_string(),
+            source_addr_ton: u32::from(pdu.source_addr_ton),
+            source_addr_npi: u32::from(pdu.source_addr_npi),
+            source_addr: pdu.source_addr.to_string(),
+            dest_addr_ton: u32::from(pdu.dest_addr_ton),
+            dest_addr_npi: u32::from(pdu.dest_addr_npi),
+            destination_addr: pdu.destination_addr.to_string(),
+            esm_class: u32::from(pdu.esm_class),
+            protocol_id: u32::from(pdu.protocol_id),
+            priority_flag: u32::from(pdu.priority_flag),
+            schedule_delivery_time: pdu.schedule_delivery_time.to_string(),
+            validity_period: pdu.validity_period.to_string(),
+            registered_delivery: u32::from(pdu.registered_delivery),
+            replace_if_present_flag: u32::from(pdu.replace_if_present_flag),
+            data_coding: u32::from(pdu.data_coding),
+            sm_default_msg_id: u32::from(pdu.sm_default_msg_id),
+            short_message: pdu.short_message.clone(),
+            tlvs: pdu
                 .tlvs
-                .into_iter()
-                .map(|(tag, value)| Tlv::new(tag, Bytes::from(value)))
+                .iter()
+                .map(|t| WireEsmeTlv {
+                    tag: u32::from(t.tag),
+                    value: t.value.clone(),
+                })
                 .collect(),
         }
     }
 }
 
-/// Bincode-serializable representation of `smsg_smpp::DataSm` for cross-node ESME routing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl TryFrom<WireDeliverSm> for DeliverSm {
+    type Error = String;
+
+    fn try_from(w: WireDeliverSm) -> Result<Self, Self::Error> {
+        let to_u8 = |v: u32, name: &str| {
+            u8::try_from(v).map_err(|_| format!("WireDeliverSm.{name} out of u8 range: {v}"))
+        };
+        let mut tlvs = Vec::with_capacity(w.tlvs.len());
+        for t in w.tlvs {
+            let tag = u16::try_from(t.tag)
+                .map_err(|_| format!("WireDeliverSm TLV tag out of u16 range: {}", t.tag))?;
+            tlvs.push(Tlv::new(tag, t.value));
+        }
+        Ok(Self {
+            service_type: CompactString::from(w.service_type),
+            source_addr_ton: to_u8(w.source_addr_ton, "source_addr_ton")?,
+            source_addr_npi: to_u8(w.source_addr_npi, "source_addr_npi")?,
+            source_addr: CompactString::from(w.source_addr),
+            dest_addr_ton: to_u8(w.dest_addr_ton, "dest_addr_ton")?,
+            dest_addr_npi: to_u8(w.dest_addr_npi, "dest_addr_npi")?,
+            destination_addr: CompactString::from(w.destination_addr),
+            esm_class: to_u8(w.esm_class, "esm_class")?,
+            protocol_id: to_u8(w.protocol_id, "protocol_id")?,
+            priority_flag: to_u8(w.priority_flag, "priority_flag")?,
+            schedule_delivery_time: CompactString::from(w.schedule_delivery_time),
+            validity_period: CompactString::from(w.validity_period),
+            registered_delivery: to_u8(w.registered_delivery, "registered_delivery")?,
+            replace_if_present_flag: to_u8(w.replace_if_present_flag, "replace_if_present_flag")?,
+            data_coding: to_u8(w.data_coding, "data_coding")?,
+            sm_default_msg_id: to_u8(w.sm_default_msg_id, "sm_default_msg_id")?,
+            short_message: w.short_message,
+            tlvs,
+        })
+    }
+}
+
+/// Protobuf wire representation of `smsg_smpp::DataSm` for cross-node ESME routing.
+#[derive(Clone, PartialEq, prost::Message)]
 struct WireDataSm {
-    service_type: CompactString,
-    source_addr_ton: u8,
-    source_addr_npi: u8,
-    source_addr: CompactString,
-    dest_addr_ton: u8,
-    dest_addr_npi: u8,
-    destination_addr: CompactString,
-    esm_class: u8,
-    registered_delivery: u8,
-    data_coding: u8,
-    tlvs: Vec<(u16, Vec<u8>)>,
+    #[prost(string, tag = "1")]
+    service_type: String,
+    #[prost(uint32, tag = "2")]
+    source_addr_ton: u32,
+    #[prost(uint32, tag = "3")]
+    source_addr_npi: u32,
+    #[prost(string, tag = "4")]
+    source_addr: String,
+    #[prost(uint32, tag = "5")]
+    dest_addr_ton: u32,
+    #[prost(uint32, tag = "6")]
+    dest_addr_npi: u32,
+    #[prost(string, tag = "7")]
+    destination_addr: String,
+    #[prost(uint32, tag = "8")]
+    esm_class: u32,
+    #[prost(uint32, tag = "9")]
+    registered_delivery: u32,
+    #[prost(uint32, tag = "10")]
+    data_coding: u32,
+    #[prost(message, repeated, tag = "11")]
+    tlvs: Vec<WireEsmeTlv>,
 }
 
 impl From<&DataSm> for WireDataSm {
     fn from(pdu: &DataSm) -> Self {
         Self {
-            service_type: pdu.service_type.clone(),
-            source_addr_ton: pdu.source_addr_ton,
-            source_addr_npi: pdu.source_addr_npi,
-            source_addr: pdu.source_addr.clone(),
-            dest_addr_ton: pdu.dest_addr_ton,
-            dest_addr_npi: pdu.dest_addr_npi,
-            destination_addr: pdu.destination_addr.clone(),
-            esm_class: pdu.esm_class,
-            registered_delivery: pdu.registered_delivery,
-            data_coding: pdu.data_coding,
-            tlvs: pdu.tlvs.iter().map(|t| (t.tag, t.value.to_vec())).collect(),
-        }
-    }
-}
-
-impl From<WireDataSm> for DataSm {
-    fn from(w: WireDataSm) -> Self {
-        Self {
-            service_type: w.service_type,
-            source_addr_ton: w.source_addr_ton,
-            source_addr_npi: w.source_addr_npi,
-            source_addr: w.source_addr,
-            dest_addr_ton: w.dest_addr_ton,
-            dest_addr_npi: w.dest_addr_npi,
-            destination_addr: w.destination_addr,
-            esm_class: w.esm_class,
-            registered_delivery: w.registered_delivery,
-            data_coding: w.data_coding,
-            tlvs: w
+            service_type: pdu.service_type.to_string(),
+            source_addr_ton: u32::from(pdu.source_addr_ton),
+            source_addr_npi: u32::from(pdu.source_addr_npi),
+            source_addr: pdu.source_addr.to_string(),
+            dest_addr_ton: u32::from(pdu.dest_addr_ton),
+            dest_addr_npi: u32::from(pdu.dest_addr_npi),
+            destination_addr: pdu.destination_addr.to_string(),
+            esm_class: u32::from(pdu.esm_class),
+            registered_delivery: u32::from(pdu.registered_delivery),
+            data_coding: u32::from(pdu.data_coding),
+            tlvs: pdu
                 .tlvs
-                .into_iter()
-                .map(|(tag, value)| Tlv::new(tag, Bytes::from(value)))
+                .iter()
+                .map(|t| WireEsmeTlv {
+                    tag: u32::from(t.tag),
+                    value: t.value.clone(),
+                })
                 .collect(),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-enum WireEsmePdu {
+impl TryFrom<WireDataSm> for DataSm {
+    type Error = String;
+
+    fn try_from(w: WireDataSm) -> Result<Self, Self::Error> {
+        let to_u8 = |v: u32, name: &str| {
+            u8::try_from(v).map_err(|_| format!("WireDataSm.{name} out of u8 range: {v}"))
+        };
+        let mut tlvs = Vec::with_capacity(w.tlvs.len());
+        for t in w.tlvs {
+            let tag = u16::try_from(t.tag)
+                .map_err(|_| format!("WireDataSm TLV tag out of u16 range: {}", t.tag))?;
+            tlvs.push(Tlv::new(tag, t.value));
+        }
+        Ok(Self {
+            service_type: CompactString::from(w.service_type),
+            source_addr_ton: to_u8(w.source_addr_ton, "source_addr_ton")?,
+            source_addr_npi: to_u8(w.source_addr_npi, "source_addr_npi")?,
+            source_addr: CompactString::from(w.source_addr),
+            dest_addr_ton: to_u8(w.dest_addr_ton, "dest_addr_ton")?,
+            dest_addr_npi: to_u8(w.dest_addr_npi, "dest_addr_npi")?,
+            destination_addr: CompactString::from(w.destination_addr),
+            esm_class: to_u8(w.esm_class, "esm_class")?,
+            registered_delivery: to_u8(w.registered_delivery, "registered_delivery")?,
+            data_coding: to_u8(w.data_coding, "data_coding")?,
+            tlvs,
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+enum WireEsmePduKind {
+    #[prost(message, tag = "1")]
     DeliverSm(WireDeliverSm),
+    #[prost(message, tag = "2")]
     DataSm(WireDataSm),
 }
 
-fn encode_wire_esme_pdu(pdu: &WireEsmePdu) -> Result<Bytes, String> {
-    let body = bincode::serialize(pdu).map_err(|e| format!("encode WireEsmePdu: {e}"))?;
-    let mut out = Vec::with_capacity(WIRE_ESME_PDU_MAGIC.len() + body.len());
-    out.extend_from_slice(WIRE_ESME_PDU_MAGIC);
-    out.extend_from_slice(&body);
-    Ok(Bytes::from(out))
+#[derive(Clone, PartialEq, prost::Message)]
+struct WireEsmePduEnvelope {
+    #[prost(oneof = "WireEsmePduKind", tags = "1, 2")]
+    pdu: Option<WireEsmePduKind>,
 }
 
-fn decode_wire_esme_pdu(payload: &[u8]) -> Result<WireEsmePdu, bincode::Error> {
-    if let Some(rest) = payload.strip_prefix(WIRE_ESME_PDU_MAGIC) {
-        bincode::deserialize(rest)
-    } else {
-        bincode::deserialize::<WireDeliverSm>(payload).map(WireEsmePdu::DeliverSm)
-    }
+fn encode_wire_esme_pdu(pdu: WireEsmePduKind) -> Bytes {
+    let env = WireEsmePduEnvelope { pdu: Some(pdu) };
+    Bytes::from(encode_framed(MAGIC_ESME_PDU, WIRE_VERSION_ESME_PDU, &env))
+}
+
+fn decode_wire_esme_pdu(payload: &[u8]) -> Result<WireEsmePduKind, smsg_store::StoreError> {
+    let env: WireEsmePduEnvelope = decode_framed(MAGIC_ESME_PDU, WIRE_VERSION_ESME_PDU, payload)?;
+    env.pdu.ok_or_else(|| {
+        smsg_store::StoreError::Codec("missing WireEsmePduEnvelope pdu variant".to_owned())
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1101,21 +1219,42 @@ impl ClusterEsmeRouter {
     ) -> Result<Arc<Self>, GatewayError> {
         let replicas = stream_replicas.max(1);
         let presence_ttl = Duration::from_secs(lease_ttl_secs.max(10));
-        let stream = jetstream
-            .get_or_create_stream(stream::Config {
-                name: ESME_DELIVER_STREAM_NAME.to_string(),
-                subjects: vec!["smsg.esme.deliver.>".to_string()],
-                retention: RetentionPolicy::WorkQueue,
-                storage: StorageType::File,
-                num_replicas: replicas,
-                duplicate_window: Duration::from_secs(120),
-                max_age: ESME_DELIVER_MAX_AGE,
-                ..Default::default()
-            })
+        let desired = stream::Config {
+            name: ESME_DELIVER_STREAM_NAME.to_string(),
+            subjects: vec!["smsg.esme.deliver.>".to_string()],
+            retention: RetentionPolicy::WorkQueue,
+            storage: StorageType::File,
+            num_replicas: replicas,
+            duplicate_window: Duration::from_secs(120),
+            max_age: ESME_DELIVER_MAX_AGE,
+            ..Default::default()
+        };
+        let mut stream = jetstream
+            .get_or_create_stream(desired.clone())
             .await
             .map_err(|e| {
                 GatewayError::Internal(format!("ensure {ESME_DELIVER_STREAM_NAME} stream: {e}"))
             })?;
+        let cur = &stream.cached_info().config;
+        if cur.max_age != desired.max_age || cur.num_replicas != desired.num_replicas {
+            let mut updated = cur.clone();
+            updated.max_age = desired.max_age;
+            updated.num_replicas = desired.num_replicas;
+            match jetstream.update_stream(updated).await {
+                Ok(_) => {
+                    if let Ok(refreshed) = jetstream.get_stream(ESME_DELIVER_STREAM_NAME).await {
+                        stream = refreshed;
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        stream = ESME_DELIVER_STREAM_NAME,
+                        error = %err,
+                        "failed to reconcile ESME deliver stream config; continuing with existing stream"
+                    );
+                }
+            }
+        }
 
         let binds_kv = ensure_kv_bucket(
             &jetstream,
@@ -1212,17 +1351,18 @@ impl ClusterEsmeRouter {
             || self.cluster_bound_users.read().contains(system_id)
     }
 
-    /// Publishes a `bincode`-serialized `DeliverSm` to `smsg.esme.deliver.<safe_sys_id>`
-    /// with a `Nats-Msg-Id` deduplication header.
+    /// Publishes a prost-framed `DeliverSm` to `smsg.esme.deliver.<safe_sys_id>`
+    /// with a `Nats-Msg-Id` deduplication header and `X-Smsg-Schema-Version` header.
     pub async fn publish_deliver_sm(&self, system_id: &str, pdu: &DeliverSm) -> Result<(), String> {
         let safe_sys_id = safe_key(system_id);
         let subject = format!("smsg.esme.deliver.{safe_sys_id}");
 
-        let encoded = encode_wire_esme_pdu(&WireEsmePdu::DeliverSm(WireDeliverSm::from(pdu)))?;
+        let encoded = encode_wire_esme_pdu(WireEsmePduKind::DeliverSm(WireDeliverSm::from(pdu)));
 
         let dedup_id = build_dedup_msg_id(&safe_sys_id, pdu);
         let mut headers = HeaderMap::new();
         headers.insert(NATS_MSG_ID_HEADER, dedup_id);
+        headers.insert(SCHEMA_VERSION_HEADER, SCHEMA_VERSION_V1);
 
         let ack_fut = self
             .jetstream
@@ -1235,17 +1375,18 @@ impl ClusterEsmeRouter {
         Ok(())
     }
 
-    /// Publishes a `bincode`-serialized `DataSm` to `smsg.esme.deliver.<safe_sys_id>`
-    /// with a `Nats-Msg-Id` deduplication header.
+    /// Publishes a prost-framed `DataSm` to `smsg.esme.deliver.<safe_sys_id>`
+    /// with a `Nats-Msg-Id` deduplication header and `X-Smsg-Schema-Version` header.
     pub async fn publish_data_sm(&self, system_id: &str, pdu: &DataSm) -> Result<(), String> {
         let safe_sys_id = safe_key(system_id);
         let subject = format!("smsg.esme.deliver.{safe_sys_id}");
 
-        let encoded = encode_wire_esme_pdu(&WireEsmePdu::DataSm(WireDataSm::from(pdu)))?;
+        let encoded = encode_wire_esme_pdu(WireEsmePduKind::DataSm(WireDataSm::from(pdu)));
 
         let dedup_id = build_data_sm_dedup_msg_id(&safe_sys_id, pdu);
         let mut headers = HeaderMap::new();
         headers.insert(NATS_MSG_ID_HEADER, dedup_id);
+        headers.insert(SCHEMA_VERSION_HEADER, SCHEMA_VERSION_V1);
 
         let ack_fut = self
             .jetstream
@@ -1528,8 +1669,23 @@ impl ClusterEsmeRouter {
                 }
             };
 
+            if let Err(err) = check_schema_version_header(msg.headers.as_ref(), SCHEMA_VERSION_V1) {
+                warn!(system_id, error = %err, "unsupported ESME schema version in JetStream; NAKing with delay for newer pod");
+                let _ = msg
+                    .ack_with(AckKind::Nak(Some(Duration::from_secs(2))))
+                    .await;
+                continue;
+            }
+
             let wire = match decode_wire_esme_pdu(&msg.payload) {
                 Ok(w) => w,
+                Err(smsg_store::StoreError::UnsupportedSchemaVersion(err)) => {
+                    warn!(system_id, error = %err, "unsupported ESME wire version in JetStream; NAKing with delay for newer pod");
+                    let _ = msg
+                        .ack_with(AckKind::Nak(Some(Duration::from_secs(2))))
+                        .await;
+                    continue;
+                }
                 Err(err) => {
                     warn!(system_id, error = %err, "corrupt ESME payload in JetStream; terminating");
                     let _ = msg.ack_with(AckKind::Term).await;
@@ -1538,16 +1694,30 @@ impl ClusterEsmeRouter {
             };
 
             let deliver_res = match wire {
-                WireEsmePdu::DeliverSm(w) => {
-                    self.smpp_registry
-                        .deliver_to_user(system_id, DeliverSm::from(w), Duration::from_secs(30))
-                        .await
-                }
-                WireEsmePdu::DataSm(w) => {
-                    self.smpp_registry
-                        .deliver_data_sm(system_id, DataSm::from(w), Duration::from_secs(30))
-                        .await
-                }
+                WireEsmePduKind::DeliverSm(w) => match DeliverSm::try_from(w) {
+                    Ok(pdu) => {
+                        self.smpp_registry
+                            .deliver_to_user(system_id, pdu, Duration::from_secs(30))
+                            .await
+                    }
+                    Err(err) => {
+                        warn!(system_id, error = %err, "invalid WireDeliverSm field range; terminating");
+                        let _ = msg.ack_with(AckKind::Term).await;
+                        continue;
+                    }
+                },
+                WireEsmePduKind::DataSm(w) => match DataSm::try_from(w) {
+                    Ok(pdu) => {
+                        self.smpp_registry
+                            .deliver_data_sm(system_id, pdu, Duration::from_secs(30))
+                            .await
+                    }
+                    Err(err) => {
+                        warn!(system_id, error = %err, "invalid WireDataSm field range; terminating");
+                        let _ = msg.ack_with(AckKind::Term).await;
+                        continue;
+                    }
+                },
             };
 
             match deliver_res {
@@ -1594,11 +1764,79 @@ fn build_data_sm_dedup_msg_id(safe_sys_id: &str, pdu: &DataSm) -> String {
     format!("data:{safe_sys_id}:{}", Uuid::now_v7())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 struct ClusterMoSegments {
     total: u8,
     nli: NationalLanguageShift,
     parts: BTreeMap<u8, Vec<u8>>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct WireMoSegmentPart {
+    #[prost(uint32, tag = "1")]
+    seq: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    data: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct WireClusterMoSegments {
+    #[prost(uint32, tag = "1")]
+    total: u32,
+    #[prost(uint32, tag = "2")]
+    nli_locking: u32,
+    #[prost(uint32, tag = "3")]
+    nli_single: u32,
+    #[prost(message, repeated, tag = "4")]
+    parts: Vec<WireMoSegmentPart>,
+}
+
+fn encode_cluster_mo_segments(state: &ClusterMoSegments) -> Vec<u8> {
+    let wire = WireClusterMoSegments {
+        total: u32::from(state.total),
+        nli_locking: u32::from(state.nli.locking.as_u8()),
+        nli_single: u32::from(state.nli.single.as_u8()),
+        parts: state
+            .parts
+            .iter()
+            .map(|(&seq, data)| WireMoSegmentPart {
+                seq: u32::from(seq),
+                data: data.clone(),
+            })
+            .collect(),
+    };
+    encode_framed(MAGIC_MO_REASSEMBLY, WIRE_VERSION_MO_REASSEMBLY, &wire)
+}
+
+fn decode_cluster_mo_segments(bytes: &[u8]) -> Result<ClusterMoSegments, String> {
+    let wire: WireClusterMoSegments =
+        decode_framed(MAGIC_MO_REASSEMBLY, WIRE_VERSION_MO_REASSEMBLY, bytes)
+            .map_err(|e| e.to_string())?;
+    let total = u8::try_from(wire.total).map_err(|_| format!("invalid MO total {}", wire.total))?;
+    if total == 0 {
+        return Err("invalid MO total 0".into());
+    }
+    let locking = u8::try_from(wire.nli_locking)
+        .ok()
+        .and_then(NationalLanguage::from_u8)
+        .unwrap_or(NationalLanguage::Default);
+    let single = u8::try_from(wire.nli_single)
+        .ok()
+        .and_then(NationalLanguage::from_u8)
+        .unwrap_or(NationalLanguage::Default);
+    let mut parts = BTreeMap::new();
+    for p in wire.parts {
+        let seq = u8::try_from(p.seq).map_err(|_| format!("invalid MO part seq {}", p.seq))?;
+        if seq == 0 || seq > total {
+            return Err(format!("MO part seq {seq} out of range 1..={total}"));
+        }
+        parts.insert(seq, p.data);
+    }
+    Ok(ClusterMoSegments {
+        total,
+        nli: NationalLanguageShift { locking, single },
+        parts,
+    })
 }
 
 /// Distributed multipart MO reassembler backed by NATS JetStream KV (`SMSG_MO_REASSEMBLY`,
@@ -1669,13 +1907,20 @@ impl ClusterMoReassembler {
 
             let (mut state, prev_rev) = match existing {
                 Some(entry) if entry.operation == Operation::Put => {
-                    let parsed = bincode::deserialize::<ClusterMoSegments>(&entry.value).unwrap_or(
-                        ClusterMoSegments {
-                            total: hdr.total,
-                            nli: NationalLanguageShift::DEFAULT,
-                            parts: BTreeMap::new(),
-                        },
-                    );
+                    let parsed = match decode_cluster_mo_segments(&entry.value) {
+                        Ok(p) => p,
+                        Err(err) if err.contains("unsupported") => {
+                            return Err(format!("MO KV entry decode failed: {err}"));
+                        }
+                        Err(err) => {
+                            warn!(key, error = %err, "resetting corrupt MO KV reassembly entry");
+                            ClusterMoSegments {
+                                total: hdr.total,
+                                nli: NationalLanguageShift::DEFAULT,
+                                parts: BTreeMap::new(),
+                            }
+                        }
+                    };
                     (parsed, Some(entry.revision))
                 }
                 Some(entry) => (
@@ -1701,7 +1946,7 @@ impl ClusterMoReassembler {
             }
             state.parts.insert(hdr.seq, slice.to_vec());
 
-            if state.parts.len() >= hdr.total as usize {
+            if (1..=hdr.total).all(|i| state.parts.contains_key(&i)) {
                 // Claim completion via CAS delete if an entry already existed in KV so only one
                 // node emits the assembled MO even if final segments arrive concurrently.
                 if let Some(rev) = prev_rev {
@@ -1723,8 +1968,7 @@ impl ClusterMoReassembler {
                 return Ok(Some((out.freeze(), state.nli)));
             }
 
-            let encoded =
-                bincode::serialize(&state).map_err(|e| format!("encode ClusterMoSegments: {e}"))?;
+            let encoded = encode_cluster_mo_segments(&state);
             let write_ok = match prev_rev {
                 None => self.kv.create(&key, Bytes::from(encoded)).await.is_ok(),
                 Some(rev) => self
@@ -1739,5 +1983,137 @@ impl ClusterMoReassembler {
         }
 
         Err("MO KV CAS retry limit exceeded".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    fn append_unknown_proto_field(buf: &mut Vec<u8>, field_number: u32, payload: &[u8]) {
+        let mut key = (field_number << 3) | 2;
+        while key >= 0x80 {
+            buf.push(((key & 0x7F) as u8) | 0x80);
+            key >>= 7;
+        }
+        buf.push(key as u8);
+        let mut len = payload.len();
+        while len >= 0x80 {
+            buf.push(((len & 0x7F) as u8) | 0x80);
+            len >>= 7;
+        }
+        buf.push(len as u8);
+        buf.extend_from_slice(payload);
+    }
+
+    #[test]
+    fn esme_pdu_wire_roundtrip_forward_compat_and_version_check() {
+        let deliver = DeliverSm {
+            service_type: CompactString::new("CMT"),
+            source_addr_ton: 1,
+            source_addr_npi: 1,
+            source_addr: CompactString::new("6281111"),
+            dest_addr_ton: 1,
+            dest_addr_npi: 1,
+            destination_addr: CompactString::new("6282222"),
+            esm_class: 0x04,
+            protocol_id: 0,
+            priority_flag: 1,
+            schedule_delivery_time: CompactString::default(),
+            validity_period: CompactString::default(),
+            registered_delivery: 0,
+            replace_if_present_flag: 0,
+            data_coding: 0,
+            sm_default_msg_id: 0,
+            short_message: Bytes::from_static(b"id:123 stat:DELIVRD"),
+            tlvs: vec![Tlv::new(tlv_tag::MESSAGE_STATE, Bytes::from_static(&[2]))],
+        };
+
+        let encoded =
+            encode_wire_esme_pdu(WireEsmePduKind::DeliverSm(WireDeliverSm::from(&deliver)));
+        assert_eq!(&encoded[..5], b"SMDP\x02");
+
+        let mut extended = encoded.to_vec();
+        append_unknown_proto_field(&mut extended, 99, b"future_esme_field");
+        match decode_wire_esme_pdu(&extended).unwrap() {
+            WireEsmePduKind::DeliverSm(w) => {
+                let decoded = DeliverSm::try_from(w).unwrap();
+                assert_eq!(decoded.source_addr, deliver.source_addr);
+                assert_eq!(decoded.short_message, deliver.short_message);
+                assert_eq!(decoded.tlvs.len(), 1);
+                assert_eq!(decoded.tlvs[0].tag, tlv_tag::MESSAGE_STATE);
+            }
+            other => panic!("expected DeliverSm, got {other:?}"),
+        }
+
+        let data = DataSm {
+            service_type: CompactString::new("WAP"),
+            source_addr_ton: 5,
+            source_addr_npi: 0,
+            source_addr: CompactString::new("ALERTS"),
+            dest_addr_ton: 1,
+            dest_addr_npi: 1,
+            destination_addr: CompactString::new("6283333"),
+            esm_class: 0,
+            registered_delivery: 1,
+            data_coding: 8,
+            tlvs: vec![Tlv::new(
+                tlv_tag::MESSAGE_PAYLOAD,
+                Bytes::from_static(b"hello data_sm"),
+            )],
+        };
+        let encoded_data = encode_wire_esme_pdu(WireEsmePduKind::DataSm(WireDataSm::from(&data)));
+        assert_eq!(&encoded_data[..5], b"SMDP\x02");
+        match decode_wire_esme_pdu(&encoded_data).unwrap() {
+            WireEsmePduKind::DataSm(w) => {
+                let decoded = DataSm::try_from(w).unwrap();
+                assert_eq!(decoded.destination_addr, data.destination_addr);
+                assert_eq!(decoded.tlvs.len(), 1);
+            }
+            other => panic!("expected DataSm, got {other:?}"),
+        }
+
+        let mut future = encoded.to_vec();
+        future[4] = 3;
+        let err = decode_wire_esme_pdu(&future).unwrap_err();
+        assert!(
+            matches!(err, smsg_store::StoreError::UnsupportedSchemaVersion(_))
+                && err
+                    .to_string()
+                    .contains("unsupported SMDP wire schema version 3"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn mo_reassembly_wire_roundtrip_forward_compat_and_version_check() {
+        let mut parts = BTreeMap::new();
+        parts.insert(1, b"hello ".to_vec());
+        parts.insert(2, b"world".to_vec());
+        let state = ClusterMoSegments {
+            total: 2,
+            nli: NationalLanguageShift {
+                locking: NationalLanguage::Turkish,
+                single: NationalLanguage::Spanish,
+            },
+            parts,
+        };
+
+        let mut encoded = encode_cluster_mo_segments(&state);
+        assert_eq!(&encoded[..5], b"SMMO\x01");
+
+        append_unknown_proto_field(&mut encoded, 88, b"future_mo_field");
+        let decoded = decode_cluster_mo_segments(&encoded).unwrap();
+        assert_eq!(decoded.total, 2);
+        assert_eq!(decoded.nli, state.nli);
+        assert_eq!(decoded.parts, state.parts);
+
+        let mut future = encoded.clone();
+        future[4] = 2;
+        let err = decode_cluster_mo_segments(&future).unwrap_err();
+        assert!(
+            err.contains("unsupported SMMO wire schema version 2"),
+            "unexpected error: {err}"
+        );
     }
 }

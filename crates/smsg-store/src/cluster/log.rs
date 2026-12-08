@@ -4,6 +4,10 @@ use crate::traits::{
     ArrivalSignal, ChargeToken, DlqEntry, DlrOrigin, EgressDisposition, EgressOutcome,
     IngressEnvelope, LeasedPart, MessageLog, MtPart, PartitionKey, RecordId,
 };
+use crate::wire::{
+    SCHEMA_VERSION_HEADER, SCHEMA_VERSION_V1, WireChargeToken, WireClusterMultipartEnvelope,
+    WireClusterQueuePayload, WireDlrOrigin, WireMtPart, check_schema_version_header,
+};
 use async_nats::HeaderMap;
 use async_nats::jetstream::consumer::pull::MessagesErrorKind;
 use async_nats::jetstream::consumer::{AckPolicy, PullConsumer, pull};
@@ -45,7 +49,7 @@ const NOT_BEFORE_HEADER: &str = "X-Smsg-Not-Before";
 const STATS_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const DLQ_NEXT_MSG_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Bincode-serialized JetStream message payload for each MT part.
+/// Prost-framed JetStream message payload for each MT part.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterQueuePayload {
     pub part: MtPart,
@@ -53,11 +57,68 @@ pub struct ClusterQueuePayload {
     pub dlr_origin: Option<DlrOrigin>,
 }
 
+impl ClusterQueuePayload {
+    pub fn encode_wire(&self) -> Vec<u8> {
+        WireClusterQueuePayload::from(self).encode_mt()
+    }
+
+    pub fn decode_wire(bytes: &[u8]) -> StoreResult<Self> {
+        WireClusterQueuePayload::decode_mt(bytes)?.try_into()
+    }
+}
+
+impl From<&ClusterQueuePayload> for WireClusterQueuePayload {
+    fn from(p: &ClusterQueuePayload) -> Self {
+        Self {
+            part: Some(WireMtPart::from(&p.part)),
+            charge: p.charge.as_ref().map(WireChargeToken::from),
+            dlr_origin: p.dlr_origin.as_ref().map(WireDlrOrigin::from),
+        }
+    }
+}
+
+impl TryFrom<WireClusterQueuePayload> for ClusterQueuePayload {
+    type Error = StoreError;
+
+    fn try_from(w: WireClusterQueuePayload) -> StoreResult<Self> {
+        Ok(Self {
+            part: w
+                .part
+                .ok_or_else(|| StoreError::Codec("missing cluster_queue_payload.part".into()))?
+                .try_into()?,
+            charge: w.charge.map(ChargeToken::try_from).transpose()?,
+            dlr_origin: w.dlr_origin.map(DlrOrigin::try_from).transpose()?,
+        })
+    }
+}
+
 /// Atomic JetStream envelope grouping all segments of a multipart SMS into a single
 /// JetStream publish so partial unbilled segments can never be committed on publish error.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ClusterMultipartEnvelope {
     parts: Vec<ClusterQueuePayload>,
+}
+
+impl ClusterMultipartEnvelope {
+    fn encode_wire(&self) -> Vec<u8> {
+        WireClusterMultipartEnvelope {
+            parts: self
+                .parts
+                .iter()
+                .map(WireClusterQueuePayload::from)
+                .collect(),
+        }
+        .encode_multipart()
+    }
+
+    fn decode_wire(bytes: &[u8]) -> StoreResult<Self> {
+        let wire = WireClusterMultipartEnvelope::decode_multipart(bytes)?;
+        let mut parts = Vec::with_capacity(wire.parts.len());
+        for item in wire.parts {
+            parts.push(item.try_into()?);
+        }
+        Ok(Self { parts })
+    }
 }
 
 struct MultipartTracker {
@@ -127,6 +188,30 @@ impl CachedStreamStats {
     }
 }
 
+/// Governance safety limits applied to the `SMSG_MT` and `SMSG_DLQ` JetStream streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterStreamLimits {
+    pub mt_max_bytes: i64,
+    pub mt_max_msgs: i64,
+    pub mt_max_age: Duration,
+    pub dlq_max_bytes: i64,
+    pub dlq_max_msgs: i64,
+    pub dlq_max_age: Duration,
+}
+
+impl Default for ClusterStreamLimits {
+    fn default() -> Self {
+        Self {
+            mt_max_bytes: 4 * 1024 * 1024 * 1024,
+            mt_max_msgs: 10_000_000,
+            mt_max_age: Duration::from_secs(7 * 86_400),
+            dlq_max_bytes: 2 * 1024 * 1024 * 1024,
+            dlq_max_msgs: 5_000_000,
+            dlq_max_age: Duration::from_secs(30 * 86_400),
+        }
+    }
+}
+
 /// Distributed `MessageLog` backed by NATS JetStream `WorkQueue` (`SMSG_MT`) and DLQ (`SMSG_DLQ`).
 pub struct ClusterMessageLog {
     jetstream: jetstream::Context,
@@ -144,46 +229,70 @@ pub struct ClusterMessageLog {
 }
 
 impl ClusterMessageLog {
-    /// Ensures the `SMSG_MT` (WorkQueue) and `SMSG_DLQ` JetStream streams exist using a
-    /// single JetStream context for both ingress publishes and egress pull streams.
+    /// Ensures the `SMSG_MT` (WorkQueue) and `SMSG_DLQ` JetStream streams exist using default
+    /// governance limits and a single JetStream context for both ingress and egress.
     pub async fn new(jetstream: jetstream::Context, stream_replicas: usize) -> StoreResult<Self> {
         Self::new_with_egress(jetstream.clone(), jetstream, stream_replicas).await
     }
 
-    /// Ensures the `SMSG_MT` (WorkQueue) and `SMSG_DLQ` JetStream streams exist, using
-    /// `ingress_jetstream` for ingress/DLQ publishes and a dedicated `egress_jetstream`
-    /// connection for pull streams and explicit ACKs to eliminate TCP head-of-line blocking
-    /// under simultaneous high-rate ingress and egress.
+    /// Ensures the `SMSG_MT` (WorkQueue) and `SMSG_DLQ` JetStream streams exist using default
+    /// governance limits, with dedicated ingress and egress JetStream connections.
     pub async fn new_with_egress(
         ingress_jetstream: jetstream::Context,
         egress_jetstream: jetstream::Context,
         stream_replicas: usize,
     ) -> StoreResult<Self> {
+        Self::new_with_egress_and_limits(
+            ingress_jetstream,
+            egress_jetstream,
+            stream_replicas,
+            ClusterStreamLimits::default(),
+        )
+        .await
+    }
+
+    /// Ensures the `SMSG_MT` (WorkQueue) and `SMSG_DLQ` JetStream streams exist with explicit
+    /// governance caps (`max_bytes`, `max_messages`, `max_age`), reconciling existing streams
+    /// via `update_stream` if their limits or replica counts changed.
+    pub async fn new_with_egress_and_limits(
+        ingress_jetstream: jetstream::Context,
+        egress_jetstream: jetstream::Context,
+        stream_replicas: usize,
+        limits: ClusterStreamLimits,
+    ) -> StoreResult<Self> {
         let replicas = stream_replicas.max(1);
 
-        let mt_stream = egress_jetstream
-            .get_or_create_stream(stream::Config {
+        let mt_stream = ensure_and_reconcile_stream(
+            &egress_jetstream,
+            stream::Config {
                 name: MT_STREAM_NAME.to_string(),
                 subjects: vec!["smsg.mt.>".to_string()],
                 retention: RetentionPolicy::WorkQueue,
                 storage: StorageType::File,
                 num_replicas: replicas,
                 duplicate_window: DUPLICATE_WINDOW,
+                max_bytes: limits.mt_max_bytes,
+                max_messages: limits.mt_max_msgs,
+                max_age: limits.mt_max_age,
                 ..Default::default()
-            })
-            .await
-            .map_err(|e| StoreError::Nats(format!("ensure {MT_STREAM_NAME} stream: {e}")))?;
+            },
+        )
+        .await?;
 
-        let dlq_stream = ingress_jetstream
-            .get_or_create_stream(stream::Config {
+        let dlq_stream = ensure_and_reconcile_stream(
+            &ingress_jetstream,
+            stream::Config {
                 name: DLQ_STREAM_NAME.to_string(),
                 subjects: vec!["smsg.dlq.>".to_string()],
                 storage: StorageType::File,
                 num_replicas: replicas,
+                max_bytes: limits.dlq_max_bytes,
+                max_messages: limits.dlq_max_msgs,
+                max_age: limits.dlq_max_age,
                 ..Default::default()
-            })
-            .await
-            .map_err(|e| StoreError::Nats(format!("ensure {DLQ_STREAM_NAME} stream: {e}")))?;
+            },
+        )
+        .await?;
 
         let in_flight = Box::new(std::array::from_fn(|_| InFlightShard::new()));
         let stats = Arc::new(CachedStreamStats::new());
@@ -352,6 +461,84 @@ impl Drop for ClusterMessageLog {
     fn drop(&mut self) {
         self.abort_streams_sync();
     }
+}
+
+async fn ensure_and_reconcile_stream(
+    jetstream: &jetstream::Context,
+    mut desired: stream::Config,
+) -> StoreResult<stream::Stream> {
+    let name = desired.name.clone();
+    let stream = match jetstream.get_or_create_stream(desired.clone()).await {
+        Ok(s) => s,
+        Err(err) if desired.max_bytes > 0 && is_insufficient_storage_err(&err) => {
+            warn!(
+                stream = %name,
+                requested_max_bytes = desired.max_bytes,
+                error = %err,
+                "NATS JetStream storage limit is smaller than requested max_bytes; retrying with server-bounded max_bytes (-1)"
+            );
+            desired.max_bytes = -1;
+            jetstream
+                .get_or_create_stream(desired.clone())
+                .await
+                .map_err(|e| StoreError::Nats(format!("ensure {name} stream: {e}")))?
+        }
+        Err(err) => {
+            return Err(StoreError::Nats(format!("ensure {name} stream: {err}")));
+        }
+    };
+
+    let cur = &stream.cached_info().config;
+    if cur.max_bytes != desired.max_bytes
+        || cur.max_messages != desired.max_messages
+        || cur.max_age != desired.max_age
+        || cur.num_replicas != desired.num_replicas
+    {
+        // Clone the live stream config and mutate only the reconciled fields so operator-managed
+        // stream options (e.g. compression, placement, mirror/sources) are preserved.
+        let mut updated = cur.clone();
+        updated.max_bytes = desired.max_bytes;
+        updated.max_messages = desired.max_messages;
+        updated.max_age = desired.max_age;
+        updated.num_replicas = desired.num_replicas;
+
+        let update_res = match jetstream.update_stream(updated.clone()).await {
+            Ok(info) => Ok(info),
+            Err(err) if updated.max_bytes > 0 && is_insufficient_storage_err(&err) => {
+                warn!(
+                    stream = %name,
+                    requested_max_bytes = updated.max_bytes,
+                    error = %err,
+                    "NATS JetStream storage limit is smaller than requested max_bytes during stream reconciliation; retrying with server-bounded max_bytes (-1)"
+                );
+                updated.max_bytes = -1;
+                jetstream.update_stream(updated).await
+            }
+            Err(err) => Err(err),
+        };
+
+        match update_res {
+            Ok(_) => {
+                if let Ok(refreshed) = jetstream.get_stream(&name).await {
+                    return Ok(refreshed);
+                }
+            }
+            Err(err) => {
+                warn!(
+                    stream = %name,
+                    error = %err,
+                    "failed to reconcile JetStream stream config; continuing with existing stream"
+                );
+            }
+        }
+    }
+
+    Ok(stream)
+}
+
+fn is_insufficient_storage_err(err: &impl std::fmt::Display) -> bool {
+    let msg = err.to_string();
+    msg.contains("10047") || msg.contains("insufficient storage resources")
 }
 
 async fn refresh_stream_stats_once(
@@ -685,6 +872,7 @@ impl MessageLog for ClusterMessageLog {
                 NATS_MSG_ID_HEADER,
                 format!("{}:{}", part.parent_msg_id, part.part_no),
             );
+            headers.insert(SCHEMA_VERSION_HEADER, SCHEMA_VERSION_V1);
             if let Some(ref tp) = part.traceparent {
                 headers.insert(TRACEPARENT_HEADER, tp.as_str());
             }
@@ -694,8 +882,7 @@ impl MessageLog for ClusterMessageLog {
                 charge: env.charge,
                 dlr_origin: env.dlr_origin,
             };
-            let encoded =
-                bincode::serialize(&payload).map_err(|e| StoreError::Codec(e.to_string()))?;
+            let encoded = payload.encode_wire();
 
             let ack_fut = self
                 .jetstream
@@ -727,6 +914,7 @@ impl MessageLog for ClusterMessageLog {
             let mut headers = HeaderMap::new();
             headers.insert(NATS_MSG_ID_HEADER, format!("{}:all", env.parent_msg_id));
             headers.insert(FORMAT_HEADER, FORMAT_MULTIPART_V1);
+            headers.insert(SCHEMA_VERSION_HEADER, SCHEMA_VERSION_V1);
             if let Some(ref tp) = env.parts[0].traceparent {
                 headers.insert(TRACEPARENT_HEADER, tp.as_str());
             }
@@ -741,8 +929,7 @@ impl MessageLog for ClusterMessageLog {
                 })
                 .collect();
             let envelope = ClusterMultipartEnvelope { parts };
-            let encoded =
-                bincode::serialize(&envelope).map_err(|e| StoreError::Codec(e.to_string()))?;
+            let encoded = envelope.encode_wire();
 
             let ack_fut = self
                 .jetstream
@@ -771,6 +958,7 @@ impl MessageLog for ClusterMessageLog {
                 NATS_MSG_ID_HEADER,
                 format!("{}:{}", part.parent_msg_id, part.part_no),
             );
+            headers.insert(SCHEMA_VERSION_HEADER, SCHEMA_VERSION_V1);
             if let Some(ref tp) = part.traceparent {
                 headers.insert(TRACEPARENT_HEADER, tp.as_str());
             }
@@ -780,8 +968,7 @@ impl MessageLog for ClusterMessageLog {
                 charge: env.charge.clone(),
                 dlr_origin: env.dlr_origin.clone(),
             };
-            let encoded =
-                bincode::serialize(&payload).map_err(|e| StoreError::Codec(e.to_string()))?;
+            let encoded = payload.encode_wire();
             prepared.push((subject, headers, Bytes::from(encoded)));
         }
 
@@ -921,6 +1108,14 @@ impl MessageLog for ClusterMessageLog {
             let delivered = msg.info().map(|info| info.delivered).unwrap_or(1);
             let attempts = compute_cluster_attempts(delivered, base_attempts);
 
+            if let Err(e) = check_schema_version_header(msg.headers.as_ref(), SCHEMA_VERSION_V1) {
+                warn!(partition = ?key, error = %e, "unsupported MT schema version in JetStream; NAKing with delay for newer pod");
+                let _ = msg
+                    .ack_with(AckKind::Nak(Some(Duration::from_secs(2))))
+                    .await;
+                continue;
+            }
+
             let is_multipart = msg
                 .headers
                 .as_ref()
@@ -928,10 +1123,15 @@ impl MessageLog for ClusterMessageLog {
                 .is_some_and(|v| v.as_str() == FORMAT_MULTIPART_V1);
 
             if is_multipart {
-                let mut envelope: ClusterMultipartEnvelope = match bincode::deserialize(
-                    &msg.payload,
-                ) {
+                let mut envelope = match ClusterMultipartEnvelope::decode_wire(&msg.payload) {
                     Ok(env) => env,
+                    Err(StoreError::UnsupportedSchemaVersion(e)) => {
+                        warn!(partition = ?key, error = %e, "unsupported multipart MT wire version in JetStream; NAKing with delay for newer pod");
+                        let _ = msg
+                            .ack_with(AckKind::Nak(Some(Duration::from_secs(2))))
+                            .await;
+                        continue;
+                    }
                     Err(e) => {
                         warn!(partition = ?key, error = %e, "corrupt multipart MT envelope in JetStream; terminating");
                         let _ = msg.ack_with(AckKind::Term).await;
@@ -993,8 +1193,15 @@ impl MessageLog for ClusterMessageLog {
                 continue;
             }
 
-            let mut payload: ClusterQueuePayload = match bincode::deserialize(&msg.payload) {
+            let mut payload = match ClusterQueuePayload::decode_wire(&msg.payload) {
                 Ok(p) => p,
+                Err(StoreError::UnsupportedSchemaVersion(e)) => {
+                    warn!(partition = ?key, error = %e, "unsupported MT wire version in JetStream; NAKing with delay for newer pod");
+                    let _ = msg
+                        .ack_with(AckKind::Nak(Some(Duration::from_secs(2))))
+                        .await;
+                    continue;
+                }
                 Err(e) => {
                     warn!(partition = ?key, error = %e, "corrupt MT payload in JetStream; terminating");
                     let _ = msg.ack_with(AckKind::Term).await;
@@ -1079,6 +1286,7 @@ impl MessageLog for ClusterMessageLog {
                     let safe_cid = sanitize_nats_token(cid.as_str());
                     let dlq_subject = format!("smsg.dlq.{safe_cid}");
                     let mut headers = HeaderMap::new();
+                    headers.insert(SCHEMA_VERSION_HEADER, SCHEMA_VERSION_V1);
                     headers.insert("X-Dlq-Reason", reason.as_str());
                     headers.insert("X-Parent-Msg-Id", disp.parent_msg_id.to_string());
                     headers.insert("X-Part-No", disp.part_no.to_string());
@@ -1112,6 +1320,7 @@ impl MessageLog for ClusterMessageLog {
                         let subject = format!("smsg.mt.{safe_cid}.{}", payload.part.priority);
                         let mut headers = HeaderMap::new();
                         headers.insert(NATS_MSG_ID_HEADER, format!("retry:{}", Uuid::now_v7()));
+                        headers.insert(SCHEMA_VERSION_HEADER, SCHEMA_VERSION_V1);
                         headers.insert(
                             ATTEMPTS_OFFSET_HEADER,
                             attempts.saturating_add(1).to_string(),
@@ -1120,8 +1329,7 @@ impl MessageLog for ClusterMessageLog {
                         if let Some(ref tp) = payload.part.traceparent {
                             headers.insert(TRACEPARENT_HEADER, tp.as_str());
                         }
-                        let encoded = bincode::serialize(&*payload)
-                            .map_err(|e| StoreError::Codec(e.to_string()))?;
+                        let encoded = payload.encode_wire();
                         let ack_fut = self
                             .jetstream
                             .publish_with_headers(subject, headers, Bytes::from(encoded))
@@ -1137,12 +1345,12 @@ impl MessageLog for ClusterMessageLog {
                         let safe_cid = sanitize_nats_token(cid.as_str());
                         let dlq_subject = format!("smsg.dlq.{safe_cid}");
                         let mut headers = HeaderMap::new();
+                        headers.insert(SCHEMA_VERSION_HEADER, SCHEMA_VERSION_V1);
                         headers.insert("X-Dlq-Reason", reason.as_str());
                         headers.insert("X-Parent-Msg-Id", disp.parent_msg_id.to_string());
                         headers.insert("X-Part-No", disp.part_no.to_string());
                         headers.insert("X-Dlq-At", Utc::now().to_rfc3339());
-                        let encoded = bincode::serialize(&*payload)
-                            .map_err(|e| StoreError::Codec(e.to_string()))?;
+                        let encoded = payload.encode_wire();
                         let ack_fut = self
                             .jetstream
                             .publish_with_headers(dlq_subject, headers, Bytes::from(encoded))
@@ -1264,7 +1472,15 @@ impl MessageLog for ClusterMessageLog {
             let published = msg_info.published;
             let reached_end = msg_info.pending == 0;
 
-            let payload: ClusterQueuePayload = match bincode::deserialize(&msg.payload) {
+            if let Err(e) = check_schema_version_header(msg.headers.as_ref(), SCHEMA_VERSION_V1) {
+                warn!(seq, error = %e, "skipping DLQ payload with unsupported schema version");
+                if reached_end {
+                    break;
+                }
+                continue;
+            }
+
+            let payload = match ClusterQueuePayload::decode_wire(&msg.payload) {
                 Ok(p) => p,
                 Err(e) => {
                     warn!(seq, error = %e, "skipping corrupt DLQ payload in JetStream");
@@ -1343,19 +1559,19 @@ impl MessageLog for ClusterMessageLog {
             }
         };
 
-        let mut payload: ClusterQueuePayload =
-            bincode::deserialize(&raw.payload).map_err(|e| StoreError::Codec(e.to_string()))?;
+        check_schema_version_header(Some(&raw.headers), SCHEMA_VERSION_V1)?;
+        let mut payload = ClusterQueuePayload::decode_wire(&raw.payload)?;
 
         // Refresh `created_at` and shift `expires_at` so age/validity-expired messages
         // do not immediately re-dead-letter when replayed.
         refresh_replayed_part_timestamps(&mut payload.part);
 
-        let re_encoded =
-            bincode::serialize(&payload).map_err(|e| StoreError::Codec(e.to_string()))?;
+        let re_encoded = payload.encode_wire();
 
         let safe_cid = sanitize_nats_token(payload.part.cid.as_str());
         let subject = format!("smsg.mt.{safe_cid}.{}", payload.part.priority);
         let mut headers = HeaderMap::new();
+        headers.insert(SCHEMA_VERSION_HEADER, SCHEMA_VERSION_V1);
         headers.insert(
             NATS_MSG_ID_HEADER,
             format!(

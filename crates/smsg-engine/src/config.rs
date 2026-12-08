@@ -38,6 +38,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_idempotency_ttl_secs() -> u64 {
+    86_400
+}
+
+fn default_idempotency_max_entries() -> u64 {
+    100_000
+}
+
 impl Default for CdrConfig {
     fn default() -> Self {
         Self {
@@ -103,6 +111,12 @@ pub struct EngineConfig {
     /// Opt-in structured CDR event stream and persistent `submit_log` settings.
     #[serde(default)]
     pub cdr: CdrConfig,
+    /// Time-to-live (in seconds) for cached `idempotency_key` submission outcomes (default `86_400` = 24h).
+    #[serde(default = "default_idempotency_ttl_secs")]
+    pub idempotency_ttl_secs: u64,
+    /// Maximum bounded entry capacity for the in-memory `IdempotencyCache` (default `100_000`).
+    #[serde(default = "default_idempotency_max_entries")]
+    pub idempotency_max_entries: u64,
 }
 
 impl Default for EngineConfig {
@@ -130,6 +144,8 @@ impl Default for EngineConfig {
             webhook_signing_secret: None,
             audit_log_path: None,
             cdr: CdrConfig::default(),
+            idempotency_ttl_secs: default_idempotency_ttl_secs(),
+            idempotency_max_entries: default_idempotency_max_entries(),
         }
     }
 }

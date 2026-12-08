@@ -1,6 +1,7 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 import starlightLinksValidator from 'starlight-links-validator';
+import starlightLlmsTxt from 'starlight-llms-txt';
 import remarkMermaid from './src/plugins/remark-mermaid.mjs';
 
 const siteUrl = process.env.SITE_URL || 'https://smsg-rs.dev';
@@ -73,10 +74,25 @@ export default defineConfig({
         },
       },
       plugins: [
+        starlightLlmsTxt({
+          projectName: 'smsg-rs',
+          description:
+            'Carrier-grade SMS gateway in one static Rust binary — SMPP v3.4/v5.0, HTTP/REST v2 (OpenAPI 3.1), gRPC v2, standalone rotating fjall WAL or active-active NATS JetStream + PostgreSQL HA.',
+        }),
         starlightLinksValidator({
           errorOnFallbackPages: false,
           errorOnInvalidHashes: false,
-          exclude: ['/', '/benchmarks', '/benchmarks/', '/benchmarks/**'],
+          exclude: [
+            '/',
+            '/benchmarks',
+            '/benchmarks/',
+            '/benchmarks/**',
+            '/tools',
+            '/tools/',
+            '/tools/**',
+            '/reference/api-playground',
+            '/reference/api-playground/',
+          ],
         }),
       ],
       sidebar: [
@@ -99,11 +115,36 @@ export default defineConfig({
           ],
         },
         {
+          label: 'Interactive Tools',
+          items: [
+            {
+              label: 'WASM Tools Hub',
+              link: '/tools/',
+            },
+            {
+              label: 'SMS Segment Calculator',
+              link: '/tools/sms-calculator/',
+            },
+            {
+              label: 'SMPP PDU Decoder',
+              link: '/tools/smpp-decoder/',
+            },
+            {
+              label: 'OpenAPI 3.1 Playground',
+              link: '/reference/api-playground/',
+            },
+          ],
+        },
+        {
           label: 'Reference',
           items: [
-            { slug: 'reference/api-http-legacy' },
+            {
+              label: 'OpenAPI 3.1 Playground',
+              link: '/reference/api-playground/',
+            },
             { slug: 'reference/api-rest-v2' },
-            { slug: 'reference/api-grpc-v2' },
+            { slug: 'reference/grpc-v2' },
+            { slug: 'reference/api-http-legacy' },
             { slug: 'reference/api-admin' },
             { slug: 'reference/configuration' },
             { slug: 'reference/cli-smsgctl' },

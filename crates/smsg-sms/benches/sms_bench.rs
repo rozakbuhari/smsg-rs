@@ -5,7 +5,7 @@ use smsg_sms::{
 };
 
 fn bench_gsm7_encode(c: &mut Criterion) {
-    let short_msg = "Hello from smsg-rs! Price: €42.50 [promo] @spektroom";
+    let short_msg = "Hello from smsg-rs! Price: €42.50 [promo] @smsgotp";
     let long_msg = short_msg.repeat(8);
 
     c.bench_function("gsm0338_encode_short", |b| {

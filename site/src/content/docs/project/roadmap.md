@@ -1,9 +1,9 @@
 ---
 title: Public Roadmap
-description: Public roadmap for smsg-rs from v0.5.3 through v1.0.0 LTS, including the v1.x Stability Contract preview, pure-community OSS governance, and explicit non-goals.
+description: Public roadmap for smsg-rs from v0.6.0 through v1.0.0 LTS, including the v1.x Stability Contract preview, pure-community OSS governance, and explicit non-goals.
 ---
 
-`smsg-rs` is a pure-community, dual-licensed (**`MIT OR Apache-2.0`**) carrier-grade SMS gateway written in Rust. This roadmap outlines the path from **`v0.5.3`** to a stable, production-certified **`v1.0.0` LTS** release and beyond.
+`smsg-rs` is a pure-community, dual-licensed (**`MIT OR Apache-2.0`**) carrier-grade SMS gateway written in Rust. This roadmap outlines the path from **`v0.6.0`** to a stable, production-certified **`v1.0.0` LTS** release and beyond.
 
 :::tip[Governance & Licensing Commitment]
 `smsg-rs` is 100% open source under `MIT OR Apache-2.0` with **no open-core or enterprise paywall split**. Production security and operations capabilities—including Admin RBAC, secret references, GDPR MSISDN controls, signed SLSA/Cosign/SBOM releases, and official client SDKs—ship directly to the community.
@@ -26,7 +26,7 @@ description: Public roadmap for smsg-rs from v0.5.3 through v1.0.0 LTS, includin
 flowchart TB
     subgraph P1["Phase 1 — Foundations & Hybrid Reach"]
         direction LR
-        V053["v0.5.3 (Current)<br/>Truth-in-Docs & Polish"] --> V060["v0.6.0<br/>Foundations Freeze & API v2"]
+        V053["v0.5.3<br/>Truth-in-Docs & Polish"] --> V060["v0.6.0 (Current)<br/>Foundations Freeze & API v2"]
         V060 --> V070["v0.7.0<br/>HTTP MT Egress & QBR"]
     end
 
@@ -44,20 +44,15 @@ flowchart TB
 
 ## Release Milestones
 
-### `v0.5.3` — Truth-in-Docs & Community Readiness *(Current)*
+### `v0.5.3` — Truth-in-Docs & Community Readiness *(Completed)*
 
-- Live TLS certificate hot-reload (`POST /admin/tls/reload`, `SIGHUP`, and 30-second symlink-aware file watching) across all native TLS listeners.
-- Upstream SMPP client `interface_version` (`0x34` v3.4 default / `0x50` v5.0) configuration and negotiation.
-- Wired NATS `.creds` NKey/JWT authentication (`async-nats/nkeys`).
-- PostgreSQL `settled_bills` `created_at` index and hourly 7-day pruning (matching standalone SQLite).
-- Prometheus `/metrics` `# HELP` exposition across all 49 families, OS-independent Linux `/proc/self/status` `VmRSS:` sizing (fixing 16K/64K ARM64 kernels), and accurate `smppc_*` metrics.
-- Migrated from unmaintained `rustls-pemfile` (`RUSTSEC-2025-0134`) to `rustls-pki-types`, removed unused `aho-corasick`, and launched this Astro Starlight documentation site with auto-generated [SMPP Status Codes](/reference/smpp-status-codes/) & [TLV Reference](/reference/smpp-tlvs/).
+- Live TLS certificate hot-reload (`POST /admin/tls/reload`, `SIGHUP`, 30 s symlink-aware watcher), upstream SMPP `interface_version` (`3.4`/`5.0`), wired NATS `.creds`, PostgreSQL `settled_bills` retention, Prometheus `# HELP` & `/proc/self/status` `VmRSS:`, `rustls-pki-types`, and the Astro Starlight documentation site with auto-generated [SMPP Status Codes](/reference/smpp-status-codes/) & [TLV Reference](/reference/smpp-tlvs/).
 
-### `v0.6.0` — Foundations Freeze & API v2
+### `v0.6.0` — Foundations Freeze & API v2 *(Current — Completed)*
 
-- **Versioned Storage & Wire Formats:** Replace unmaintained `bincode 1.3` (`RUSTSEC-2025-0141`) with versioned, evolvable framing across `fjall` WAL/DLQ/DLR and NATS JetStream with explicit schema-version headers; introduce checksummed `sqlx::migrate!` SQL migrations (reserving nullable `tenant_id`, `buy_rate_micros`, `margin_micros` hooks for `v1.1+`); add JetStream `max_bytes`/`max_age` safety caps on `SMSG_MT` and `SMSG_DLQ`.
-- **Public API & Config Hardening:** Finalize `gateway.proto` (`int64 *_micros`, proto enums, `idempotency_key`, `GetMessageStatus`, `grpc.health.v1`, `grpc.reflection.v1`, `buf breaking` CI); complete HTTP `/v2` (`GET /v2/messages/{id}`, `/v2/balance`, `/v2/rate`, `Idempotency-Key`, RFC 9457 errors, scoped Bearer API keys, OpenAPI 3.1); add `smsg.toml` `schema_version = 1` + `deny_unknown_fields`; add Prometheus latency histograms and gRPC/DLQ/DLR/CDR/HA counters.
-- **Browser WASM Tools (`crates/smsg-wasm`):** Ship client-side SMS Segment/Cost/Trap Inspector and SMPP v3.4/v5.0 PDU Hex Decoder + Scalar OpenAPI 3.1 Playground.
+- **Versioned Storage & Wire Formats:** Migrated all durable `fjall` WAL/DLQ/DLR records and NATS JetStream/KV envelopes to versioned, evolvable `prost` wire framing (`SMGW\x01`, `SMDL\x01`, `SMDR\x01`, `SMPO\x01`, `SMMT\x01`, `SMMP\x01`, `SMDP\x02`, `SMMO\x01`, `X-Smsg-Schema-Version: 1`); introduced checksummed `sqlx::migrate!` SQL migrations with PostgreSQL startup advisory lock (`7382910451234567`) and `smsg db migrate` CLI (reserving nullable `tenant_id`, `buy_rate_micros`, `margin_micros` hooks for `v1.1+`); added JetStream `max_bytes`/`max_msgs`/`max_age` safety caps on `SMSG_MT` and `SMSG_DLQ` plus configurable `pg_max_connections`.
+- **Public API & Config Hardening:** Frozen `proto/smsg/v2/gateway.proto` (`int64 *_micros`, `DlrMethod`/`TlvValueType` enums, `idempotency_key`, `GetMessageStatus`, `grpc.health.v1`, `grpc.reflection.v1`, `buf.yaml` lint/breaking CI); completed HTTP `/v2` (`GET /v2/messages/{id}`, `GET /v2/balance`, `POST /v2/rate`, `Idempotency-Key`, RFC 9457 `application/problem+json`, revocable scoped `smsg_live_...` Bearer API keys via `/admin/api-keys`, OpenAPI 3.1.0 at `/openapi.json`); frozen `smsg.toml` `schema_version = 1` with `deny_unknown_fields`, canonical `tls_cert_path`/`tls_key_path`, and `[storage]`/`[wal]`/`[dlr]`/`[engine]`/`[http]`/`[grpc]`/`[cluster]` tuning knobs; shipped 6 lock-free Prometheus latency histograms + 23 operational counters/gauges (**78 families total**).
+- **Interactive Browser Tools & Docs:** Added `crates/smsg-wasm` powering client-side SMS Segment/Encoding/Trap Inspector and SMPP v3.4/v5.0 PDU Decoder, self-hosted [Scalar OpenAPI 3.1 Playground](/reference/api-playground/), auto-generated [gRPC v2 Reference](/reference/grpc-v2/), and `starlight-llms-txt` (`/llms.txt` + `/llms-full.txt`).
 
 ### `v0.7.0` — Hybrid Protocol Reach & Resilient Routing
 

@@ -2,13 +2,17 @@ use crate::error::{StoreError, StoreResult};
 use crate::standalone::ledger::UserCheckpointWatermark;
 use crate::traits::{
     BillingEvent, ChargeToken, DlqEntry, DlrOrigin, EgressDisposition, EgressOutcome,
-    IngressEnvelope, LeasedPart, MessageLog, MtPart, PartitionKey, QuotaOp, RecordId,
+    IngressEnvelope, LeasedPart, MessageLog, MtPart, PartitionKey, RecordId,
+};
+use crate::wire::{
+    WireDlqRecord, WireIngressEnvelope, WireLateBill, WireTerminalAck, WireTerminalDeadLetter,
+    WireTerminalOutcomeKind, WireTimestamp, WireWalEntry, WireWalEntryKind, WireWalIngress,
+    WireWalRetry, WireWalTerminal,
 };
 use chrono::{DateTime, Utc};
 use compact_str::CompactString;
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
 use smallvec::smallvec;
 use smsg_core::{Cid, Money, Uid};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -34,12 +38,34 @@ const QUEUE_SHRINK_TARGET: usize = 1_024;
 const MAP_SHRINK_THRESHOLD: usize = 16_384;
 const MAP_SHRINK_MIN_TARGET: usize = 2_048;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 struct StoredDlqRecord {
     entry: DlqEntry,
     part: MtPart,
     charge: Option<ChargeToken>,
     dlr_origin: Option<DlrOrigin>,
+}
+
+impl StoredDlqRecord {
+    fn encode(&self) -> Vec<u8> {
+        WireDlqRecord::from_parts(
+            &self.entry,
+            &self.part,
+            self.charge.as_ref(),
+            self.dlr_origin.as_ref(),
+        )
+        .encode_dlq()
+    }
+
+    fn decode(bytes: &[u8]) -> StoreResult<Self> {
+        let (entry, part, charge, dlr_origin) = WireDlqRecord::decode_dlq(bytes)?.into_parts()?;
+        Ok(Self {
+            entry,
+            part,
+            charge,
+            dlr_origin,
+        })
+    }
 }
 
 /// Configuration for the zero-tombstone rotating `fjall` WAL.
@@ -87,7 +113,7 @@ pub struct RecoveryReport {
     pub uncheckpointed_early_charges: Vec<(u64, ChargeToken)>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 enum TerminalOutcome {
     Ack {
         smsc_msg_id: Option<CompactString>,
@@ -98,7 +124,7 @@ enum TerminalOutcome {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 enum WalEntry {
     Ingress {
         base_record_id: u64,
@@ -117,9 +143,126 @@ enum WalEntry {
         outcome: TerminalOutcome,
         settle_late_bill: Option<(Uid, Money)>,
     },
-    /// Retained solely for backward-compatible bincode decoding of legacy WAL segments.
-    #[allow(dead_code)]
-    QuotaOp { uid: Uid, op: QuotaOp },
+}
+
+impl WalEntry {
+    fn encode(&self) -> Vec<u8> {
+        let kind = match self {
+            Self::Ingress {
+                base_record_id,
+                env,
+            } => WireWalEntryKind::Ingress(WireWalIngress {
+                base_record_id: *base_record_id,
+                env: Some(WireIngressEnvelope::from(env.as_ref())),
+            }),
+            Self::Retry {
+                record_id,
+                due,
+                reason,
+                attempts,
+            } => WireWalEntryKind::Retry(WireWalRetry {
+                record_id: *record_id,
+                due: Some(WireTimestamp::from(*due)),
+                reason: reason.to_string(),
+                attempts: *attempts,
+            }),
+            Self::Terminal {
+                record_id,
+                parent_msg_id,
+                part_no,
+                outcome,
+                settle_late_bill,
+            } => WireWalEntryKind::Terminal(WireWalTerminal {
+                record_id: *record_id,
+                parent_msg_id: parent_msg_id.as_bytes().to_vec(),
+                part_no: u32::from(*part_no),
+                outcome: Some(match outcome {
+                    TerminalOutcome::Ack {
+                        smsc_msg_id,
+                        status,
+                    } => WireTerminalOutcomeKind::Ack(WireTerminalAck {
+                        smsc_msg_id: smsc_msg_id.as_ref().map(|s| s.to_string()),
+                        status: *status,
+                    }),
+                    TerminalOutcome::DeadLetter { reason } => {
+                        WireTerminalOutcomeKind::DeadLetter(WireTerminalDeadLetter {
+                            reason: reason.to_string(),
+                        })
+                    }
+                }),
+                settle_late_bill: settle_late_bill.as_ref().map(|(uid, amount)| WireLateBill {
+                    uid: uid.as_str().to_owned(),
+                    amount_micros: amount.micros(),
+                }),
+            }),
+        };
+        WireWalEntry { kind: Some(kind) }.encode_wal()
+    }
+
+    fn decode(bytes: &[u8]) -> StoreResult<Self> {
+        let wire = WireWalEntry::decode_wal(bytes)?;
+        match wire.kind {
+            Some(WireWalEntryKind::Ingress(ing)) => {
+                let env: IngressEnvelope = ing
+                    .env
+                    .ok_or_else(|| StoreError::Codec("missing wal.ingress.env".into()))?
+                    .try_into()?;
+                Ok(Self::Ingress {
+                    base_record_id: ing.base_record_id,
+                    env: Box::new(env),
+                })
+            }
+            Some(WireWalEntryKind::Retry(r)) => Ok(Self::Retry {
+                record_id: r.record_id,
+                due: r
+                    .due
+                    .ok_or_else(|| StoreError::Codec("missing wal.retry.due".into()))?
+                    .try_into()?,
+                reason: CompactString::from(r.reason),
+                attempts: r.attempts,
+            }),
+            Some(WireWalEntryKind::Terminal(t)) => {
+                let arr: [u8; 16] = t.parent_msg_id.as_slice().try_into().map_err(|_| {
+                    StoreError::Codec(format!(
+                        "invalid wal.terminal.parent_msg_id length: {}",
+                        t.parent_msg_id.len()
+                    ))
+                })?;
+                let part_no = u8::try_from(t.part_no).map_err(|_| {
+                    StoreError::Codec(format!(
+                        "wal.terminal.part_no out of u8 range: {}",
+                        t.part_no
+                    ))
+                })?;
+                let outcome = match t.outcome {
+                    Some(WireTerminalOutcomeKind::Ack(a)) => TerminalOutcome::Ack {
+                        smsc_msg_id: a.smsc_msg_id.map(CompactString::from),
+                        status: a.status,
+                    },
+                    Some(WireTerminalOutcomeKind::DeadLetter(d)) => TerminalOutcome::DeadLetter {
+                        reason: CompactString::from(d.reason),
+                    },
+                    None => {
+                        return Err(StoreError::Codec("missing wal.terminal.outcome".into()));
+                    }
+                };
+                let settle_late_bill = t.settle_late_bill.map(|b| {
+                    (
+                        Uid::new_unchecked(b.uid),
+                        Money::from_micros(b.amount_micros),
+                    )
+                });
+                Ok(Self::Terminal {
+                    record_id: t.record_id,
+                    parent_msg_id: Uuid::from_bytes(arr),
+                    part_no,
+                    outcome,
+                    settle_late_bill,
+                })
+            }
+            None => Err(StoreError::Codec("missing WireWalEntry kind".into())),
+        }
+    }
 }
 
 struct SegmentState {
@@ -443,8 +586,7 @@ impl StandaloneMessageLog {
                 let seq = u64::from_be_bytes(k[..8].try_into().expect("8-byte seq key"));
                 max_wal_seq = max_wal_seq.max(seq);
 
-                let entry: WalEntry =
-                    bincode::deserialize(&v).map_err(|e| StoreError::Codec(e.to_string()))?;
+                let entry = WalEntry::decode(&v)?;
 
                 match entry {
                     WalEntry::Ingress {
@@ -522,9 +664,6 @@ impl StandaloneMessageLog {
                                 });
                             }
                         }
-                    }
-                    WalEntry::QuotaOp { .. } => {
-                        // Legacy variant retained for wire compatibility only.
                     }
                 }
             }
@@ -842,7 +981,7 @@ impl MessageLog for StandaloneMessageLog {
                     break;
                 }
                 let (_k, v) = guard.into_inner()?;
-                match bincode::deserialize::<StoredDlqRecord>(&v) {
+                match StoredDlqRecord::decode(&v) {
                     Ok(rec) => {
                         if filter_cid.as_ref().is_none_or(|c| &rec.entry.cid == c) {
                             out.push(rec.entry);
@@ -867,8 +1006,7 @@ impl MessageLog for StandaloneMessageLog {
             tokio::task::spawn_blocking(move || -> StoreResult<Option<StoredDlqRecord>> {
                 match shared.dlq.get(&key_bytes)? {
                     Some(raw) => {
-                        let rec: StoredDlqRecord = bincode::deserialize(&raw)
-                            .map_err(|e| StoreError::Codec(e.to_string()))?;
+                        let rec = StoredDlqRecord::decode(&raw)?;
                         Ok(Some(rec))
                     }
                     None => Ok(None),
@@ -923,7 +1061,7 @@ impl MessageLog for StandaloneMessageLog {
                 let (k, v) = guard.into_inner()?;
                 let should_delete = match &filter_cid {
                     None => true,
-                    Some(target) => match bincode::deserialize::<StoredDlqRecord>(&v) {
+                    Some(target) => match StoredDlqRecord::decode(&v) {
                         Ok(rec) => &rec.entry.cid == target,
                         Err(_) => false,
                     },
@@ -1080,13 +1218,7 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                     base_record_id: base_rid,
                     env: env.clone(),
                 };
-                let encoded = match bincode::serialize(&wal_entry) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        let _ = reply.send(Err(StoreError::Codec(e.to_string())));
-                        continue;
-                    }
-                };
+                let encoded = wal_entry.encode();
 
                 let key_bytes = seq.to_be_bytes();
                 let entry_bytes = (key_bytes.len() + encoded.len()) as u64;
@@ -1190,15 +1322,8 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                                 charge: leased.charge,
                                 dlr_origin: leased.dlr_origin,
                             };
-                            match bincode::serialize(&stored) {
-                                Ok(dlq_encoded) => {
-                                    write_batch.insert(&shared.dlq, dlq_id.as_bytes(), dlq_encoded);
-                                }
-                                Err(e) => {
-                                    let _ = reply.send(Err(StoreError::Codec(e.to_string())));
-                                    continue;
-                                }
-                            }
+                            let dlq_encoded = stored.encode();
+                            write_batch.insert(&shared.dlq, dlq_id.as_bytes(), dlq_encoded);
                         }
                         WalEntry::Terminal {
                             record_id,
@@ -1222,13 +1347,7 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                     }
                 };
 
-                let encoded = match bincode::serialize(&wal_entry) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        let _ = reply.send(Err(StoreError::Codec(e.to_string())));
-                        continue;
-                    }
-                };
+                let encoded = wal_entry.encode();
 
                 let key_bytes = seq.to_be_bytes();
                 let entry_bytes = (key_bytes.len() + encoded.len()) as u64;

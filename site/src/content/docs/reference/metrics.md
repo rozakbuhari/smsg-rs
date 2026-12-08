@@ -1,9 +1,9 @@
 ---
 title: Prometheus Metrics & OpenTelemetry Tracing
-description: Complete catalog of all 49 Prometheus metric families exposed by smsg-rs v0.5.3 (httpapi_*, smppsapi_*, smppc_*, smsg_*) plus W3C OpenTelemetry distributed tracing configuration.
+description: Complete catalog of all 78 Prometheus metric families exposed by smsg-rs v0.6.0 (httpapi_*, smppsapi_*, smppc_*, smsg_* counters/gauges, and 6 lock-free latency histograms) plus W3C OpenTelemetry distributed tracing configuration.
 ---
 
-`smsg-rs` exposes Prometheus text exposition format `0.0.4` with compliant `# HELP` and `# TYPE` metadata for **all 49 metric families** at `GET :1401/metrics` (or on an isolated internal port when `[http].metrics_bind` is configured).
+`smsg-rs` exposes Prometheus text exposition format `0.0.4` with compliant `# HELP` and `# TYPE` metadata for **all 78 metric families** (10 `httpapi_*`, 14 `smppsapi_*`, 16 `smppc_*`, 9 core `smsg_*`, **6 lock-free latency histograms**, and **23 operational counters/gauges**) at `GET :1401/metrics` (or on an isolated internal port when `[http].metrics_bind` is configured).
 
 :::caution[Block `/metrics` Externally]
 Either configure `[http].metrics_bind = "127.0.0.1:9100"` with `[http].expose_metrics = false`, or block `/metrics` at your reverse proxy (as in `deploy/haproxy/haproxy.cfg`) so only Prometheus scrapes it. Import `deploy/grafana/smsg-overview.json` into Grafana (v10+) for ready-made dashboards.
@@ -76,7 +76,7 @@ Labeled per connector with `{cid="<connector_id>"}` (aggregated across all binds
 
 ---
 
-## 4. Native `smsg-rs` Operational Metrics (`smsg_*` — 9 Families)
+## 4. Core `smsg-rs` Engine Metrics (`smsg_*` — 9 Families)
 
 | Metric | Type | Description |
 |---|---|---|
@@ -88,13 +88,58 @@ Labeled per connector with `{cid="<connector_id>"}` (aggregated across all binds
 | `smsg_wal_last_seq` | counter | Highest WAL sequence number persisted by the message log. |
 | `smsg_dlr_active_hour_keyspaces` | gauge | Current active hourly DLR keyspaces (standalone mode). |
 | `smsg_snapshot_version` | gauge | Monotonically increasing compiled `GatewaySnapshot` version (`cluster_meta.version` in cluster mode). |
-| `smsg_process_resident_memory_bytes` | gauge | Resident set size (RSS) of the `smsg` process in bytes (parsed from Linux `/proc/self/status` `VmRSS:`, accurate on 4K/16K/64K ARM64 & x86_64 kernels since `v0.5.3`). |
+| `smsg_process_resident_memory_bytes` | gauge | Resident set size (RSS) of the `smsg` process in bytes (parsed from Linux `/proc/self/status` `VmRSS:`, accurate on 4K/16K/64K ARM64 & x86_64 kernels). |
+
+---
+
+## 5. Lock-Free Latency Histograms (`smsg_*_duration_seconds` — 6 Families)
+
+Recorded via lock-free `AtomicHistogram` (`O(log B)` with zero allocations) and rendered as standard cumulative Prometheus `_bucket`, `_sum`, and `_count` series for `histogram_quantile()` SLO alerts:
+
+| Metric | Type | Finite `le` Buckets (seconds) | Description |
+|---|---|---|---|
+| `smsg_http_submit_duration_seconds` | histogram | `0.0005` .. `10.0` (14 buckets) | End-to-end HTTP MT submission latency. |
+| `smsg_grpc_submit_duration_seconds` | histogram | `0.0005` .. `10.0` (14 buckets) | End-to-end gRPC MT submission latency. |
+| `smsg_smpp_submit_duration_seconds` | histogram | `0.0005` .. `10.0` (14 buckets) | End-to-end SMPP Server MT submission latency. |
+| `smsg_wal_fsync_duration_seconds` | histogram | `0.0001` .. `1.0` (11 buckets) | Durable WAL append and fsync latency. |
+| `smsg_dlr_turnaround_duration_seconds` | histogram | `0.1` .. `900.0` (10 buckets) | End-to-end carrier DLR turnaround latency. |
+| `smsg_webhook_rtt_duration_seconds` | histogram | `0.0005` .. `10.0` (14 buckets) | Outbound HTTP DLR and MO webhook round-trip latency. |
+
+---
+
+## 6. Operational Telemetry Counters & Gauges (`smsg_*` — 23 Families)
+
+| Subsystem | Metric | Type | Description |
+|---|---|---|---|
+| **gRPC v2** | `smsg_grpc_requests_total` | counter | Total gRPC API requests handled by the gateway. |
+| **gRPC v2** | `smsg_grpc_errors_total` | counter | Total gRPC API requests returning a non-`OK` status. |
+| **gRPC v2** | `smsg_grpc_active_streams` | gauge | Current number of active gRPC streaming RPCs. |
+| **DLQ** | `smsg_dlq_enqueued_total` | counter | Total MT messages moved into the dead-letter queue. |
+| **DLQ** | `smsg_dlq_replayed_total` | counter | Total DLQ entries replayed back into the active log. |
+| **DLQ** | `smsg_dlq_purged_total` | counter | Total DLQ entries permanently purged. |
+| **DLR** | `smsg_dlr_matched_total` | counter | Total carrier DLRs correlated immediately against registered MT records. |
+| **DLR** | `smsg_dlr_early_total` | counter | Total carrier DLRs buffered early before MT `submit_sm_resp` registration completed. |
+| **DLR** | `smsg_dlr_miss_total` | counter | Total carrier DLRs that could not be matched to any registered MT record. |
+| **DLR** | `smsg_dlr_expired_total` | counter | Total expired hourly DLR keyspaces evicted during housekeeping. |
+| **Webhooks** | `smsg_webhook_success_total` | counter | Total outbound DLR/MO webhook deliveries acknowledged with HTTP `2xx`. |
+| **Webhooks** | `smsg_webhook_retry_total` | counter | Total outbound DLR/MO webhook delivery retry attempts scheduled. |
+| **Webhooks** | `smsg_webhook_4xx_total` | counter | Total outbound DLR/MO webhook responses returning HTTP `4xx`. |
+| **Webhooks** | `smsg_webhook_5xx_total` | counter | Total outbound DLR/MO webhook responses returning HTTP `5xx`. |
+| **Webhooks** | `smsg_webhook_ssrf_blocked_total` | counter | Total outbound webhook targets blocked by SSRF IP/DNS validation. |
+| **CDR** | `smsg_cdr_dropped_total` | counter | Total CDR pipeline events dropped due to bounded channel saturation. |
+| **Cluster HA** | `smsg_ha_self_fence_total` | counter | Total cluster HA self-fence events triggered upon lease loss. |
+| **Cluster HA** | `smsg_ha_lease_acquired_total` | counter | Total cluster HA connector lease acquisitions succeeded. |
+| **Cluster HA** | `smsg_ha_lease_released_total` | counter | Total cluster HA connector leases cleanly released. |
+| **Auth** | `smsg_auth_cache_hits_total` | counter | Total user authentication requests satisfied from the in-memory `AuthCache`. |
+| **Auth** | `smsg_auth_cache_misses_total` | counter | Total user authentication requests requiring full hash verification. |
+| **Auth** | `smsg_auth_ip_lockouts_total` | counter | Total authentication requests blocked by per-IP failure lockout. |
+| **Idempotency** | `smsg_idempotency_hits_total` | counter | Total MT submissions served from the idempotency deduplication cache. |
 
 For recommended Prometheus alert rules built on these metrics, see the [Cluster HA Runbook](/guides/cluster-ha-runbook/).
 
 ---
 
-## 5. OpenTelemetry Distributed Tracing (OTLP)
+## 7. OpenTelemetry Distributed Tracing (OTLP)
 
 When `[telemetry].otlp_endpoint` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) is unset, tracing export has **zero hot-path overhead**. When configured, `smsg-rs` exports OTLP HTTP/protobuf spans and propagates W3C `traceparent` headers end-to-end across:
 

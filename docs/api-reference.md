@@ -99,17 +99,22 @@ curl -s -X POST http://127.0.0.1:1402/secure/sendbatch \
 
 ## 3. Modern HTTP v2 API (`:1402`)
 
-Clean JSON API mounted on `:1402` alongside REST. Supports both `Authorization: Basic <base64(user:pass)>` and `Authorization: Bearer <user:pass|base64(user:pass)>`. Returns `202 Accepted` on success.
+Clean JSON API mounted on `:1402` alongside REST. Authenticates with either **revocable scoped Bearer API keys** (`Authorization: Bearer smsg_live_<prefix>_<secret>`, provisioned via `POST /admin/api-keys`) or **HTTP Basic** (`Authorization: Basic <base64(user:pass)>`). Any non-`smsg_live_` Bearer token is strictly rejected with `401 Unauthorized`. Errors conform to **RFC 9457 (`application/problem+json`)**.
 
 | Endpoint | Method | Description |
 |---|---|---|
-| `/v2/messages` | `POST` | Submit single MT message -> `202 Accepted` `{"id": "<uuid>", "parts": 1}` |
-| `/v2/messages:batch` | `POST` | Submit array or `{"messages": [...]}` -> `202 Accepted` `{"accepted": N, "failed": M, "results": [...]}` |
+| `/v2/messages` | `POST` | Submit single MT message (`Idempotency-Key` supported) -> `202 Accepted` `{"id", "parts", "status", "unit_rate_micros", "client_ref", "idempotency_replayed"}` |
+| `/v2/messages:batch` | `POST` | Submit array or `{"messages": [...]}` (`Idempotency-Key` expands as `<key>:<index>`) -> `202 Accepted` `{"accepted": N, "failed": M, "results": [...]}` |
+| `/v2/messages/{id}` | `GET` | Unified message & carrier DLR status lookup (scoped to caller UID) -> `200 OK` |
+| `/v2/balance` | `GET` | Live user balance (`balance`, `balance_micros`, `sms_count`) -> `200 OK` |
+| `/v2/rate` | `POST` | Dry-run MT route rate & segment estimate (`unit_rate`, `unit_rate_micros`, `parts`) -> `200 OK` |
+| `/openapi.json` | `GET` | Self-hosted OpenAPI `3.1.0` specification (alias: `/v2/openapi.json`; interactive playground at `https://smsg-rs.dev/reference/api-playground/`) |
 
 ### Example
 ```bash
 curl -s -X POST http://127.0.0.1:1402/v2/messages \
-  -H "Authorization: Bearer demo:secret" \
+  -H "Authorization: Bearer smsg_live_0123456789ab_..." \
+  -H "Idempotency-Key: otp-req-001" \
   -H "Content-Type: application/json" \
   -d '{
     "to": "628123456789",
@@ -124,36 +129,39 @@ curl -s -X POST http://127.0.0.1:1402/v2/messages \
 
 ## 4. gRPC v2 API (`:50051`)
 
-Defined in `proto/smsg/v2/gateway.proto` (`package smsg.v2`, service `SmsgGateway`):
+Frozen contract defined in `proto/smsg/v2/gateway.proto` (`package smsg.v2`, service `SmsgGateway`, governed by `buf.yaml` lint/breaking CI) with exact fixed-point `int64 *_micros` monetary fields and typed `DlrMethod` / `TlvValueType` enums:
 
-- `Ping(PingRequest) returns (PingResponse)`
+- `Ping(PingRequest) returns (PingResponse)` (`smsg-rs/PONG`)
 - `GetBalance(BalanceRequest) returns (BalanceResponse)`
 - `CheckRate(RateRequest) returns (RateResponse)`
-- `Submit(SubmitRequest) returns (SubmitResponse)`
+- `Submit(SubmitRequest) returns (SubmitResponse)` (supports `idempotency_key` / `idempotency_replayed`)
 - `SubmitBatch(SubmitBatchRequest) returns (SubmitBatchResponse)`
-- `StreamSubmit(stream SubmitRequest) returns (stream SubmitAck)` — high-throughput bidirectional streaming (up to 256 concurrent in-flight per stream).
+- `StreamSubmit(stream SubmitRequest) returns (stream SubmitAck)` — high-throughput bidirectional streaming (up to `[grpc].stream_max_in_flight`, default `256` concurrent in-flight per stream).
+- `GetMessageStatus(MessageStatusRequest) returns (MessageStatusResponse)` — unified live DLR + CDR status lookup scoped to caller UID.
 
-Authentication uses gRPC metadata: either `authorization: Basic <base64(user:pass)>` or `x-username` + `x-password`. `SubmitRequest.client_ref` is echoed back on `SubmitAck` and propagated end-to-end into CDR events (`submit_log`, JSONL, and NATS `smsg.cdr.*`) for log and analytics filtering.
+Standard infrastructure services mounted on `:50051`: `grpc.health.v1.Health` (transitions to `NOT_SERVING` on shutdown drain) and `grpc.reflection.v1` (enabling schema-free `grpcurl` discovery).
 
-### `grpcurl` Examples
+Authentication uses gRPC metadata: `authorization: Bearer smsg_live_...` (recommended), `authorization: Basic <base64(user:pass)>`, `x-username` + `x-password`, or `x-smsg-username` + `x-smsg-password`.
+
+### `grpcurl` Examples (Using Server Reflection)
 ```bash
-# Health check
-grpcurl -plaintext -import-path proto -proto smsg/v2/gateway.proto \
-  127.0.0.1:50051 smsg.v2.SmsgGateway/Ping
+# Discover services and check gRPC health (no -proto flag required)
+grpcurl -plaintext 127.0.0.1:50051 list
+grpcurl -plaintext -d '{"service":"smsg.v2.SmsgGateway"}' \
+  127.0.0.1:50051 grpc.health.v1.Health/Check
 
-# Unary Submit with x-username / x-password metadata
-grpcurl -plaintext -import-path proto -proto smsg/v2/gateway.proto \
-  -H "x-username: demo" \
-  -H "x-password: secret" \
-  -d '{"client_ref":"req-1","to":"628123456789","from":"SMSG","content":"Hello gRPC"}' \
+# Unary Submit with revocable Bearer API key & idempotency key
+grpcurl -plaintext \
+  -H "authorization: Bearer smsg_live_0123456789ab_..." \
+  -d '{"client_ref":"req-1","to":"628123456789","from":"SMSG","content":"Hello gRPC","idempotency_key":"req-1"}' \
   127.0.0.1:50051 smsg.v2.SmsgGateway/Submit
 
-# Check Balance
-grpcurl -plaintext -import-path proto -proto smsg/v2/gateway.proto \
-  -H "x-username: demo" \
-  -H "x-password: secret" \
-  -d '{}' \
-  127.0.0.1:50051 smsg.v2.SmsgGateway/GetBalance
+# Check Balance & Message Status
+grpcurl -plaintext -H "authorization: Bearer smsg_live_0123456789ab_..." \
+  -d '{}' 127.0.0.1:50051 smsg.v2.SmsgGateway/GetBalance
+grpcurl -plaintext -H "authorization: Bearer smsg_live_0123456789ab_..." \
+  -d '{"message_id":"01960f3e-8b2a-7c4d-91a0-4e2b8f7c1234"}' \
+  127.0.0.1:50051 smsg.v2.SmsgGateway/GetMessageStatus
 ```
 
 ---
@@ -178,6 +186,7 @@ When configured, the Admin router handles `OPTIONS` preflight requests (`204 No 
 |---|---|
 | **Groups** | `GET /admin/groups`, `POST /admin/groups`, `POST /admin/groups/{gid}/enable`, `POST /admin/groups/{gid}/disable`, `DELETE /admin/groups/{gid}` |
 | **Users** | `GET /admin/users` (optional `?gid=<gid>`), `POST /admin/users`, `GET /admin/users/{uid}`, `PATCH /admin/users/{uid}`, `DELETE /admin/users/{uid}`, `POST /admin/users/{uid}/enable`, `POST /admin/users/{uid}/disable`, `POST /admin/users/{uid}/unbind`, `POST /admin/users/{uid}/ban`, `POST /admin/users/{uid}/quotas` |
+| **API Keys** | `GET /admin/api-keys` (optional `?uid=<uid>`, redacted), `POST /admin/api-keys` (mints one-time `smsg_live_...` Bearer token), `DELETE /admin/api-keys/{id}` (immediate revocation) |
 | **SMPP Connectors** | `GET /admin/connectors/smpp`, `POST /admin/connectors/smpp`, `GET /admin/connectors/smpp/{cid}`, `PATCH /admin/connectors/smpp/{cid}`, `POST /admin/connectors/smpp/{cid}/start`, `POST /admin/connectors/smpp/{cid}/stop`, `DELETE /admin/connectors/smpp/{cid}` |
 | **HTTP Connectors** | `GET /admin/connectors/http`, `POST /admin/connectors/http`, `GET /admin/connectors/http/{cid}`, `DELETE /admin/connectors/http/{cid}` |
 | **Filters** | `GET /admin/filters`, `POST /admin/filters`, `GET /admin/filters/{fid}`, `DELETE /admin/filters/{fid}` |
@@ -370,8 +379,8 @@ curl -s http://127.0.0.1:8991/admin/stats/smpps \
 - **Versions**: SMPP v3.4 (`0x34`) and v5.0 (`0x50`), excluding cell broadcast (`broadcast_sm*`). Upstream SMPP client connectors default to `interface_version = 0x34` (`52`) and can be configured to `0x50` (`80`) per connector via `POST`/`PATCH /admin/connectors/smpp` (or `[bootstrap.smpp_connectors]`).
 - **Binds**: `bind_transceiver`, `bind_transmitter`, `bind_receiver`; enforced against `user.smpps.bind`, `user.smpps.ip_allowlist` (IPv4-mapped IPv6 normalized), and `user.smpps.max_bindings`.
 - **Operations**: Full pipelined `submit_sm`, `data_sm`, `enquire_link`, `unbind`; outbound `deliver_sm` / `data_sm` for DLRs and MO messages. (`QuerySm` and `SubmitMulti` on the SMPP server are planned for `v0.7.0`.)
-- **TLS**: Enable optional SMPP-over-TLS by setting `smpp_server.tls_bind`, `cert_path`, and `key_path` in `smsg.toml` (supports live hot-reload via `POST /admin/tls/reload`, `SIGHUP`, and automatic file-mtime watching).
-- **Proxy Client IPs**: SMPP PROXY protocol v2 is planned for `v0.7.0` (not yet implemented in `v0.5.x`).
+- **TLS**: Enable optional SMPP-over-TLS by setting `smpp_server.tls_bind`, `tls_cert_path`, and `tls_key_path` in `smsg.toml` (supports live hot-reload via `POST /admin/tls/reload`, `SIGHUP`, and automatic file-mtime watching; legacy `cert_path`/`key_path` aliases remain accepted with a deprecation warning).
+- **Proxy Client IPs**: SMPP PROXY protocol v2 is planned for `v0.7.0` (not yet implemented in `v0.6.0`).
 - **Quick smoke test** using the built-in ESME load generator:
   ```bash
   smsg sim esme \

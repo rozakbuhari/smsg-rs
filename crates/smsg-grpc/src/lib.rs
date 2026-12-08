@@ -2,12 +2,17 @@
 
 pub mod proto {
     tonic::include_proto!("smsg.v2");
+
+    /// Compiled binary `FileDescriptorSet` for `smsg.v2`, served via `grpc.reflection.v1`.
+    pub const FILE_DESCRIPTOR_SET: &[u8] =
+        tonic::include_file_descriptor_set!("smsg_v2_descriptor");
 }
 
 pub mod service;
 
+pub use proto::FILE_DESCRIPTOR_SET;
 pub use service::{
-    DEFAULT_BATCH_CONCURRENCY, DEFAULT_STREAM_MAX_IN_FLIGHT, MAX_GRPC_BATCH_SIZE,
+    ActiveAckStream, DEFAULT_BATCH_CONCURRENCY, DEFAULT_STREAM_MAX_IN_FLIGHT, MAX_GRPC_BATCH_SIZE,
     SmsgGatewayService, SmsgGatewayServiceConfig, extract_client_ip, gateway_error_to_status,
 };
 
@@ -397,22 +402,50 @@ pub async fn serve_grpc_listener_with_config(
     let grpc_service =
         SmsgGatewayServer::new(service).max_decoding_message_size(cfg.max_decoding_message_size);
 
+    let (health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter
+        .set_service_status("", tonic_health::ServingStatus::Serving)
+        .await;
+    health_reporter
+        .set_serving::<SmsgGatewayServer<SmsgGatewayService>>()
+        .await;
+
+    let reflection_service = tonic_reflection::server::Builder::configure()
+        .register_encoded_file_descriptor_set(proto::FILE_DESCRIPTOR_SET)
+        .register_encoded_file_descriptor_set(tonic_health::pb::FILE_DESCRIPTOR_SET)
+        .build_v1()?;
+
+    let router = builder
+        .add_service(health_service)
+        .add_service(reflection_service)
+        .add_service(grpc_service);
+
+    let shutdown_cancel = cancel.clone();
+    let shutdown_health = health_reporter.clone();
+    let shutdown_signal = async move {
+        shutdown_cancel.cancelled().await;
+        shutdown_health
+            .set_service_status("", tonic_health::ServingStatus::NotServing)
+            .await;
+        shutdown_health
+            .set_not_serving::<SmsgGatewayServer<SmsgGatewayService>>()
+            .await;
+    };
+
     if let Some(tls) = reloadable_tls {
         let accept_cancel = cancel.child_token();
         let (incoming, accept_task) =
             spawn_grpc_tls_incoming(listener, tls, cfg.tcp_keepalive, accept_cancel.clone());
-        let serve_res = builder
-            .add_service(grpc_service)
-            .serve_with_incoming_shutdown(incoming, cancel.cancelled())
+        let serve_res = router
+            .serve_with_incoming_shutdown(incoming, shutdown_signal)
             .await;
         accept_cancel.cancel();
         let _ = accept_task.await;
         serve_res?;
     } else {
         let incoming = TcpListenerStream::new(listener);
-        builder
-            .add_service(grpc_service)
-            .serve_with_incoming_shutdown(incoming, cancel.cancelled())
+        router
+            .serve_with_incoming_shutdown(incoming, shutdown_signal)
             .await?;
     }
     Ok(())

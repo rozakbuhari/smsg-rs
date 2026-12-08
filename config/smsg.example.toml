@@ -1,6 +1,42 @@
 # smsg — High-Performance Rust SMS Gateway Example Configuration
+# Frozen smsg.toml schema version (currently 1; unknown keys are rejected on load).
+schema_version = 1
 mode = "standalone"
 data_dir = "/var/lib/smsg"
+
+# Standalone SQLite connection pool tuning (used when mode = "standalone").
+# [storage]
+# sqlite_max_connections = 8
+
+# Standalone rotating fjall WAL tuning (used when mode = "standalone").
+# [wal]
+# cache_size_bytes = 268435456       # 256 MiB fjall block cache
+# segment_max_bytes = 67108864       # 64 MiB per rotating WAL segment
+# segment_max_entries = 50000        # Rotate after 50,000 entries
+# group_commit_max_msgs = 4096       # Max commands per group-commit batch
+# channel_capacity = 16384           # Bounded flusher MPSC channel capacity
+# max_queue_depth = 1000000          # Max queued MT parts before QueueFull (0 = unlimited)
+# sync_mode = "sync_data"            # "sync_data" | "sync_all" | "buffered"
+
+# Standalone hourly Bloom-filtered fjall + moka DLR store tuning (mode = "standalone").
+# [dlr]
+# cache_size_bytes = 134217728       # 128 MiB fjall block cache
+# moka_max_capacity = 1500000        # Hot DLR correlation cache entries
+# pending_msg_capacity = 500000      # Pending-message origin cache entries
+# retention_hours = 72               # Hourly DLR keyspace retention window
+
+# Engine webhook, retry, and idempotency tuning.
+# [engine]
+# dlr_http_timeout_secs = 30
+# dlr_retry_delay_secs = 30
+# dlr_max_retries = 3
+# mo_http_timeout_secs = 30
+# mo_retry_delay_secs = 30
+# mo_max_retries = 3
+# submit_not_ready_retry_secs = 30
+# submit_not_ready_max_age_secs = 1200
+# idempotency_ttl_secs = 86400       # 24h TTL for idempotency_key cache (0 = disabled)
+# idempotency_max_entries = 100000   # Max cached idempotency_key outcomes (0 = disabled)
 
 [http]
 legacy_bind = "0.0.0.0:1401"
@@ -8,14 +44,27 @@ rest_bind = "0.0.0.0:1402"
 # Optional native TLS for Legacy HTTP and REST/v2 listeners (PEM certificate & private key).
 # All native TLS listeners support live hot-reload via POST /admin/tls/reload, SIGHUP,
 # or automatic 30s file-change watching:
-# cert_path = "/etc/smsg/tls/http.crt"
-# key_path = "/etc/smsg/tls/http.key"
+# tls_cert_path = "/etc/smsg/tls/http.crt"
+# tls_key_path = "/etc/smsg/tls/http.key"
+# Per-listener overrides are also supported (legacy_tls_cert_path / legacy_tls_key_path,
+# rest_tls_cert_path / rest_tls_key_path).
+# expose_metrics = true
+# metrics_bind = "127.0.0.1:9100"
+# HTTP request limits & batch guardrails:
+# request_timeout_secs = 30          # Per-request timeout (0 = disabled)
+# max_body_bytes = 2097152           # 2 MiB max request body
+# max_batch_recipients = 10000       # Max recipients per /secure/sendbatch
+# max_v2_batch_items = 10000         # Max items per /v2/messages:batch
+# max_concurrent_batches = 64        # Max concurrent background /secure/sendbatch jobs
+# max_schedule_horizon_secs = 604800 # 7 days max schedule_at horizon
+# admin_auth_max_failures_per_min = 10
 
 [smpp_server]
 bind = "0.0.0.0:2775"
 # tls_bind = "0.0.0.0:2776"
-# cert_path = "/etc/smsg/tls/server.crt"
-# key_path = "/etc/smsg/tls/server.key"
+# Canonical TLS keys (legacy cert_path / key_path aliases are still accepted with a deprecation warning):
+# tls_cert_path = "/etc/smsg/tls/server.crt"
+# tls_key_path = "/etc/smsg/tls/server.key"
 system_id = "smsg"
 bind_timeout_secs = 30
 enquire_link_interval_secs = 30
@@ -27,14 +76,20 @@ max_unauthenticated_conns = 256
 [grpc]
 bind = "127.0.0.1:50051"
 # Optional native TLS for gRPC v2 listener (PEM certificate & private key):
-# cert_path = "/etc/smsg/tls/grpc.crt"
-# key_path = "/etc/smsg/tls/grpc.key"
+# tls_cert_path = "/etc/smsg/tls/grpc.crt"
+# tls_key_path = "/etc/smsg/tls/grpc.key"
+# gRPC v2 concurrency, timeout, and payload limits:
+# max_batch_size = 10000
+# concurrency_limit_per_connection = 256
+# request_timeout_secs = 30          # Per-RPC timeout (0 = disabled)
+# max_decoding_message_size = 16777216 # 16 MiB max decoded message size
+# stream_max_in_flight = 256
 
 [admin]
 bind = "127.0.0.1:8991"
 # Optional native TLS for Admin API & Web UI (PEM certificate & private key):
-# cert_path = "/etc/smsg/tls/admin.crt"
-# key_path = "/etc/smsg/tls/admin.key"
+# tls_cert_path = "/etc/smsg/tls/admin.crt"
+# tls_key_path = "/etc/smsg/tls/admin.key"
 # Set token here or via SMSG_ADMIN_TOKEN environment variable.
 token = "change-me-to-a-strong-random-token"
 insecure_dev_admin = false
@@ -62,6 +117,16 @@ cors_allowed_origins = []
 # self_fence_secs = 10.0
 # credit_lease_chunk = 100.0
 # credit_lease_ttl_secs = 60
+# # JetStream stream & KV governance limits and PostgreSQL pool sizing:
+# # mt_stream_max_bytes = 4294967296      # 4 GiB cap for SMSG_MT stream
+# # mt_stream_max_msgs = 10000000         # 10M msgs cap for SMSG_MT stream
+# # mt_stream_max_age_secs = 604800       # 7 days retention for SMSG_MT stream
+# # dlq_stream_max_bytes = 2147483648     # 2 GiB cap for SMSG_DLQ stream
+# # dlq_stream_max_msgs = 5000000         # 5M msgs cap for SMSG_DLQ stream
+# # dlq_stream_max_age_secs = 2592000     # 30 days retention for SMSG_DLQ stream
+# # dlr_ttl_hours = 72                    # TTL for SMSG_DLR KV bucket
+# # dlr_pending_ttl_hours = 24            # TTL for SMSG_DLR_PENDING KV bucket
+# # pg_max_connections = 32               # Max PostgreSQL pool connections
 
 [security]
 allow_private_webhooks = false

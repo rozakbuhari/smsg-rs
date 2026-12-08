@@ -4,8 +4,13 @@ on:
   push:
     branches: [main]
     paths:
+      - 'Cargo.toml'
       - 'site/**'
       - 'docs/**'
+      - 'proto/smsg/v2/gateway.proto'
+      - 'buf.yaml'
+      - 'crates/smsg-http/openapi/v2.json'
+      - 'crates/smsg-wasm/**'
       - 'crates/smsg-smpp/src/status.rs'
       - 'crates/smsg-smpp/src/tlv.rs'
       - 'crates/smsg-engine/src/egress.rs'
@@ -13,8 +18,13 @@ on:
       - '.github/workflows/docs.yml'
   pull_request:
     paths:
+      - 'Cargo.toml'
       - 'site/**'
       - 'docs/**'
+      - 'proto/smsg/v2/gateway.proto'
+      - 'buf.yaml'
+      - 'crates/smsg-http/openapi/v2.json'
+      - 'crates/smsg-wasm/**'
       - 'crates/smsg-smpp/src/status.rs'
       - 'crates/smsg-smpp/src/tlv.rs'
       - 'crates/smsg-engine/src/egress.rs'
@@ -43,10 +53,11 @@ jobs:
           cache: npm
           cache-dependency-path: site/package-lock.json
 
-      - name: Verify generated SMPP reference is up to date
+      - name: Verify generated SMPP & API reference docs are up to date
         run: |
           node site/scripts/generate-smpp-reference.mjs
-          git diff --exit-code -- site/src/content/docs/reference/smpp-status-codes.md site/src/content/docs/reference/smpp-tlvs.md
+          node site/scripts/sync-api-specs.mjs
+          git diff --exit-code -- site/src/content/docs/reference/smpp-status-codes.md site/src/content/docs/reference/smpp-tlvs.md site/public/openapi/v2.json site/src/content/docs/reference/grpc-v2.md
 
       - name: Install dependencies
         working-directory: site

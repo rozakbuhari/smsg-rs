@@ -18,9 +18,9 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use smsg_core::{
-    BindMode, Cid, DlrMsgIdBase, Fid, Gid, Group, HttpConnector, MoConnectorRef, Money,
-    MtCredential, MtQuotas, PasswordHash, RedactedSmppClientConfig, RedactedUser, SmppClientConfig,
-    SmppsCredential, TlvRule, Uid, User, deserialize_opt_smpp_interface_version,
+    BindMode, Cid, DlrMsgIdBase, Fid, GatewayError, Gid, Group, HttpConnector, MoConnectorRef,
+    Money, MtCredential, MtQuotas, PasswordHash, RedactedSmppClientConfig, RedactedUser,
+    SmppClientConfig, SmppsCredential, TlvRule, Uid, User, deserialize_opt_smpp_interface_version,
     validate_smpp_interface_version, validate_username,
 };
 use smsg_engine::{AuditEvent, GatewayEngine};
@@ -30,7 +30,7 @@ use smsg_router::{
 };
 use smsg_smpp::UserSmppStatsSnapshot;
 use smsg_store::{
-    ConfigStore, FilterRecord, InterceptorDirection, InterceptorRecord, Ledger, MessageLog,
+    ApiKeyRecord, ConfigStore, FilterRecord, InterceptorDirection, InterceptorRecord, Ledger,
     MoRouteRecord, MtRouteRecord, QuotaOp,
 };
 use std::collections::HashMap;
@@ -255,6 +255,9 @@ pub fn router_with_options(
         .route("/admin/users/{uid}/unbind", post(unbind_user))
         .route("/admin/users/{uid}/ban", post(ban_user))
         .route("/admin/users/{uid}/quotas", post(update_user_quotas))
+        // API Keys
+        .route("/admin/api-keys", get(list_api_keys).post(create_api_key))
+        .route("/admin/api-keys/{id}", delete(revoke_api_key))
         // SMPP Connectors
         .route(
             "/admin/connectors/smpp",
@@ -3336,7 +3339,7 @@ async fn list_dlq(State(state): State<AdminState>, Query(query): Query<DlqListQu
         None => None,
     };
     let limit = query.limit.unwrap_or(100).clamp(1, 1000);
-    match state.engine.message_log.list_dlq(cid.as_ref(), limit).await {
+    match state.engine.list_dlq(cid.as_ref(), limit).await {
         Ok(entries) => ok_json(entries),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -3347,7 +3350,7 @@ async fn replay_dlq(
     audit_ctx: Option<Extension<AuditContext>>,
     Path(id): Path<String>,
 ) -> Response {
-    match state.engine.message_log.replay_dlq(&id).await {
+    match state.engine.replay_dlq(&id).await {
         Ok(true) => {
             record_audit(
                 &state,
@@ -3397,7 +3400,7 @@ async fn purge_dlq(
         .as_ref()
         .map(ToString::to_string)
         .unwrap_or_else(|| "*".to_owned());
-    match state.engine.message_log.purge_dlq(cid.as_ref()).await {
+    match state.engine.purge_dlq(cid.as_ref()).await {
         Ok(count) => {
             record_audit(
                 &state,
@@ -3787,6 +3790,182 @@ async fn test_route(
         rate: 0.0,
         filters: Vec::new(),
     })
+}
+
+// ── API Keys ─────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct CreateApiKeyInput {
+    uid: String,
+    name: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+    expires_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct ApiKeyListQuery {
+    uid: Option<String>,
+}
+
+/// Redacted view of [`ApiKeyRecord`] that deliberately omits `key_hash`.
+#[derive(Debug, Clone, Serialize)]
+struct RedactedApiKeyRecord {
+    key_id: String,
+    key_prefix: String,
+    uid: Uid,
+    name: String,
+    scopes: Vec<String>,
+    created_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_used_at: Option<i64>,
+}
+
+impl From<ApiKeyRecord> for RedactedApiKeyRecord {
+    fn from(rec: ApiKeyRecord) -> Self {
+        Self {
+            key_id: rec.key_id,
+            key_prefix: rec.key_prefix,
+            uid: rec.uid,
+            name: rec.name,
+            scopes: rec.scopes,
+            created_at: rec.created_at,
+            expires_at: rec.expires_at,
+            revoked_at: rec.revoked_at,
+            last_used_at: rec.last_used_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CreateApiKeyResponse {
+    key: RedactedApiKeyRecord,
+    token: String,
+}
+
+async fn create_api_key(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Json(input): Json<CreateApiKeyInput>,
+) -> Response {
+    let uid = match Uid::new(input.uid) {
+        Ok(u) => u,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+
+    match state
+        .engine
+        .create_api_key(&uid, input.name, input.scopes, input.expires_at)
+        .await
+    {
+        Ok((record, token)) => {
+            let key_id = record.key_id.clone();
+            let detail = format!("uid={} prefix={}", record.uid, record.key_prefix);
+            record_audit(
+                &state,
+                audit_ctx.as_deref(),
+                "api_key.create",
+                "api_key",
+                key_id,
+                "ok",
+                Some(detail),
+            );
+            (
+                StatusCode::CREATED,
+                Json(CreateApiKeyResponse {
+                    key: RedactedApiKeyRecord::from(record),
+                    token,
+                }),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            let status = match &err {
+                GatewayError::Validation(_) => StatusCode::BAD_REQUEST,
+                other => other.http_status(),
+            };
+            record_audit(
+                &state,
+                audit_ctx.as_deref(),
+                "api_key.create",
+                "api_key",
+                uid.as_str(),
+                "error",
+                Some(err.to_string()),
+            );
+            err_resp(status, err.to_string())
+        }
+    }
+}
+
+async fn list_api_keys(
+    State(state): State<AdminState>,
+    Query(query): Query<ApiKeyListQuery>,
+) -> Response {
+    let uid = match query
+        .uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match Uid::new(raw) {
+            Ok(u) => Some(u),
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => None,
+    };
+
+    match state.engine.list_api_keys(uid.as_ref()).await {
+        Ok(records) => {
+            let redacted: Vec<RedactedApiKeyRecord> = records
+                .into_iter()
+                .map(RedactedApiKeyRecord::from)
+                .collect();
+            ok_json(redacted)
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn revoke_api_key(
+    State(state): State<AdminState>,
+    audit_ctx: Option<Extension<AuditContext>>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.engine.revoke_api_key(&id).await {
+        Ok(true) => {
+            record_audit(
+                &state,
+                audit_ctx.as_deref(),
+                "api_key.revoke",
+                "api_key",
+                id.as_str(),
+                "ok",
+                None,
+            );
+            ok_json(serde_json::json!({ "revoked": true, "key_id": id }))
+        }
+        Ok(false) => err_resp(
+            StatusCode::NOT_FOUND,
+            format!("API key '{id}' not found or already revoked"),
+        ),
+        Err(e) => {
+            record_audit(
+                &state,
+                audit_ctx.as_deref(),
+                "api_key.revoke",
+                "api_key",
+                id.as_str(),
+                "error",
+                Some(e.to_string()),
+            );
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
+    }
 }
 
 #[cfg(test)]

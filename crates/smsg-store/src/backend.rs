@@ -7,9 +7,9 @@ use crate::standalone::{
     StandaloneMessageLog,
 };
 use crate::traits::{
-    ArrivalSignal, BillingEvent, CdrAnalyticsFilter, CdrAnalyticsSummary, CdrBatchOp, CdrStore,
-    ChargeReservation, ChargeSpec, ChargeToken, ConfigStore, DailyCdrStats, DlqEntry, DlrKey,
-    DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition, FastCharge,
+    ApiKeyRecord, ArrivalSignal, BillingEvent, CdrAnalyticsFilter, CdrAnalyticsSummary, CdrBatchOp,
+    CdrStore, ChargeReservation, ChargeSpec, ChargeToken, ConfigStore, DailyCdrStats, DlqEntry,
+    DlrKey, DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition, FastCharge,
     FilterRecord, IngressEnvelope, InterceptorDirection, InterceptorRecord, LeasedPart, Ledger,
     MessageLog, MoRouteRecord, MtRouteRecord, PartitionKey, QuotaOp, RecordId, RefundEvent,
     SubmitLogEntry, SubmitLogPage, SubmitLogQuery, SubmitLogStatusUpdate, SubmitLogUpsert,
@@ -206,14 +206,14 @@ impl DlrStore for AnyDlrStore {
         }
     }
 
-    async fn on_receipt(
+    async fn on_receipt_outcome(
         &self,
         key: DlrKey,
         receipt: DlrReceiptRecord,
-    ) -> StoreResult<Option<DlrRegistration>> {
+    ) -> StoreResult<crate::traits::DlrReceiptOutcome> {
         match self {
-            Self::Standalone(s) => s.on_receipt(key, receipt).await,
-            Self::Cluster(c) => c.on_receipt(key, receipt).await,
+            Self::Standalone(s) => s.on_receipt_outcome(key, receipt).await,
+            Self::Cluster(c) => c.on_receipt_outcome(key, receipt).await,
         }
     }
 
@@ -625,6 +625,41 @@ impl ConfigStore for AnyConfigStore {
         match self {
             Self::Standalone(s) => s.delete_interceptor(direction, order).await,
             Self::Cluster(c) => c.delete_interceptor(direction, order).await,
+        }
+    }
+
+    async fn create_api_key(&self, record: &ApiKeyRecord) -> StoreResult<()> {
+        match self {
+            Self::Standalone(s) => s.create_api_key(record).await,
+            Self::Cluster(c) => c.create_api_key(record).await,
+        }
+    }
+
+    async fn get_api_key_by_prefix(&self, key_prefix: &str) -> StoreResult<Option<ApiKeyRecord>> {
+        match self {
+            Self::Standalone(s) => s.get_api_key_by_prefix(key_prefix).await,
+            Self::Cluster(c) => c.get_api_key_by_prefix(key_prefix).await,
+        }
+    }
+
+    async fn list_api_keys(&self, uid: Option<&Uid>) -> StoreResult<Vec<ApiKeyRecord>> {
+        match self {
+            Self::Standalone(s) => s.list_api_keys(uid).await,
+            Self::Cluster(c) => c.list_api_keys(uid).await,
+        }
+    }
+
+    async fn revoke_api_key(&self, key_id: &str, revoked_at: i64) -> StoreResult<bool> {
+        match self {
+            Self::Standalone(s) => s.revoke_api_key(key_id, revoked_at).await,
+            Self::Cluster(c) => c.revoke_api_key(key_id, revoked_at).await,
+        }
+    }
+
+    async fn touch_api_key_last_used(&self, key_id: &str, used_at: i64) -> StoreResult<bool> {
+        match self {
+            Self::Standalone(s) => s.touch_api_key_last_used(key_id, used_at).await,
+            Self::Cluster(c) => c.touch_api_key_last_used(key_id, used_at).await,
         }
     }
 }

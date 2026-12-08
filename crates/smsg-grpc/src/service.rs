@@ -1,16 +1,21 @@
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::task::{Context, Poll};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use compact_str::CompactString;
+use futures_util::Stream;
 use futures_util::stream::{self, StreamExt};
 use ipnet::IpNet;
 use smsg_core::{
-    CustomTlv, GatewayError, HttpMethod, Money, TRACEPARENT_HEADER, TlvValueType, smpp_status,
+    CustomTlv, GatewayError, HttpMethod, Money, TRACEPARENT_HEADER,
+    TlvValueType as CoreTlvValueType, Uid, smpp_status,
 };
-use smsg_engine::{GatewayEngine, MtSource, MtSubmitRequest};
+use smsg_engine::{GatewayEngine, GatewayTelemetry, MtSource, MtSubmitRequest, is_api_key_token};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::{MetadataMap, MetadataValue};
@@ -18,9 +23,10 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::proto::smsg_gateway_server::SmsgGateway;
 use crate::proto::{
-    BalanceRequest, BalanceResponse, CustomTlvProto, PingRequest, PingResponse, RateRequest,
-    RateResponse, SubmitAck, SubmitBatchRequest, SubmitBatchResponse, SubmitRequest,
-    SubmitResponse,
+    BalanceRequest, BalanceResponse, CustomTlvProto, DlrMethod, MessageStatusRequest,
+    MessageStatusResponse, PingRequest, PingResponse, RateRequest, RateResponse, SubmitAck,
+    SubmitBatchRequest, SubmitBatchResponse, SubmitRequest, SubmitResponse,
+    TlvValueType as ProtoTlvValueType,
 };
 
 /// Default maximum number of messages accepted in a single `SubmitBatch` request.
@@ -53,6 +59,50 @@ impl Default for SmsgGatewayServiceConfig {
     }
 }
 
+/// RAII guard that increments `grpc_active_streams` on creation and decrements it on drop.
+struct ActiveStreamGuard {
+    telemetry: Arc<GatewayTelemetry>,
+}
+
+impl ActiveStreamGuard {
+    fn new(telemetry: Arc<GatewayTelemetry>) -> Self {
+        telemetry
+            .grpc_active_streams
+            .fetch_add(1, Ordering::Relaxed);
+        Self { telemetry }
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.telemetry
+            .grpc_active_streams
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Outbound `StreamSubmit` acknowledgement stream holding an RAII [`ActiveStreamGuard`] so
+/// `engine.telemetry.grpc_active_streams` always returns to 0 once the stream finishes or drops.
+pub struct ActiveAckStream {
+    inner: ReceiverStream<Result<SubmitAck, Status>>,
+    _guard: ActiveStreamGuard,
+}
+
+impl Stream for ActiveAckStream {
+    type Item = Result<SubmitAck, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+/// Extracted gRPC caller credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GrpcAuth {
+    Basic { username: String, password: String },
+    ApiKey(String),
+}
+
 /// gRPC v2 service implementation backed by [`GatewayEngine`].
 #[derive(Clone)]
 pub struct SmsgGatewayService {
@@ -73,6 +123,107 @@ impl SmsgGatewayService {
             trusted_proxies: Arc::from(cfg.trusted_proxies),
             max_batch_size: cfg.max_batch_size,
             stream_max_in_flight: cfg.stream_max_in_flight.max(1),
+        }
+    }
+
+    #[inline]
+    fn record_rpc<T>(&self, res: Result<Response<T>, Status>) -> Result<Response<T>, Status> {
+        self.engine
+            .telemetry
+            .grpc_requests_total
+            .fetch_add(1, Ordering::Relaxed);
+        if res.is_err() {
+            self.engine
+                .telemetry
+                .grpc_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        res
+    }
+
+    async fn authenticate_caller(
+        &self,
+        auth: &GrpcAuth,
+        required_api_key_scope: Option<&str>,
+        peer_ip: Option<IpAddr>,
+    ) -> Result<Uid, GatewayError> {
+        match auth {
+            GrpcAuth::ApiKey(token) => self
+                .engine
+                .authenticate_api_key(token, required_api_key_scope, peer_ip)
+                .await
+                .map(|user| user.uid),
+            GrpcAuth::Basic { username, password } => {
+                if let Some(ip) = peer_ip
+                    && self.engine.auth_cache.is_ip_blocked(ip)
+                {
+                    self.engine
+                        .telemetry
+                        .auth_ip_lockouts_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(GatewayError::Authentication(username.clone()));
+                }
+
+                let snapshot = self.engine.snapshots.load_full();
+                let Some(user) = snapshot.user_by_username(username.as_str()) else {
+                    if let Some(ip) = peer_ip
+                        && self.engine.auth_cache.record_auth_failure(ip)
+                    {
+                        self.engine
+                            .telemetry
+                            .auth_ip_lockouts_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Err(GatewayError::Authentication(username.clone()));
+                };
+                let group_enabled = snapshot.is_group_enabled(&user.gid);
+
+                let success = if let Some(hit) =
+                    self.engine
+                        .auth_cache
+                        .try_verify_cached(user, group_enabled, password)
+                {
+                    self.engine
+                        .telemetry
+                        .auth_cache_hits_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    hit
+                } else {
+                    self.engine
+                        .telemetry
+                        .auth_cache_misses_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    match self
+                        .engine
+                        .auth_cache
+                        .verify(user, group_enabled, password, peer_ip)
+                        .await
+                    {
+                        Some(ok) => ok,
+                        None => {
+                            if let Some(ip) = peer_ip
+                                && self.engine.auth_cache.is_ip_blocked(ip)
+                            {
+                                self.engine
+                                    .telemetry
+                                    .auth_ip_lockouts_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            return Err(GatewayError::Authentication(username.clone()));
+                        }
+                    }
+                };
+
+                if let Some(ip) = peer_ip
+                    && !user.smpps.is_ip_allowed(ip)
+                {
+                    return Err(GatewayError::Authorization(
+                        "client IP not in user ip_allowlist".into(),
+                    ));
+                }
+
+                Ok(success.uid)
+            }
         }
     }
 }
@@ -155,50 +306,87 @@ pub fn extract_client_ip(
     Some(canonical_peer)
 }
 
-/// Extracts `(username, password)` from either:
+/// Extracts caller credentials from:
+/// - `authorization: Bearer smsg_live_...` (revocable API key)
 /// - `authorization: Basic <base64(username:password)>`
 /// - `x-username` + `x-password` gRPC metadata headers
-fn extract_credentials(metadata: &MetadataMap) -> Result<(String, String), Status> {
+/// - `x-smsg-username` + `x-smsg-password` gRPC metadata headers
+fn extract_credentials(metadata: &MetadataMap) -> Result<GrpcAuth, Status> {
     if let Some(auth_val) = metadata.get("authorization") {
         let raw = auth_val
             .to_str()
             .map_err(|_| Status::unauthenticated("malformed authorization metadata"))?;
-        let b64 = raw
+        if let Some(rest) = raw
+            .strip_prefix("Bearer ")
+            .or_else(|| raw.strip_prefix("bearer "))
+        {
+            let token = rest.trim();
+            if !is_api_key_token(token) {
+                return Err(Status::unauthenticated(
+                    "invalid bearer token (expected smsg_live_ API key)",
+                ));
+            }
+            return Ok(GrpcAuth::ApiKey(token.to_owned()));
+        }
+        if let Some(rest) = raw
             .strip_prefix("Basic ")
             .or_else(|| raw.strip_prefix("basic "))
-            .ok_or_else(|| Status::unauthenticated("unsupported authorization scheme"))?
-            .trim();
-        let decoded = BASE64_STANDARD
-            .decode(b64)
-            .map_err(|_| Status::unauthenticated("invalid base64 in authorization header"))?;
-        let text = String::from_utf8(decoded)
-            .map_err(|_| Status::unauthenticated("invalid utf-8 in authorization header"))?;
-        let (user, pass) = text
-            .split_once(':')
-            .ok_or_else(|| Status::unauthenticated("malformed basic auth credentials"))?;
-        if user.is_empty() {
-            return Err(Status::unauthenticated("empty username in authorization"));
+        {
+            let b64 = rest.trim();
+            let decoded = BASE64_STANDARD
+                .decode(b64)
+                .map_err(|_| Status::unauthenticated("invalid base64 in authorization header"))?;
+            let text = String::from_utf8(decoded)
+                .map_err(|_| Status::unauthenticated("invalid utf-8 in authorization header"))?;
+            let (user, pass) = text
+                .split_once(':')
+                .ok_or_else(|| Status::unauthenticated("malformed basic auth credentials"))?;
+            if user.is_empty() {
+                return Err(Status::unauthenticated("empty username in authorization"));
+            }
+            return Ok(GrpcAuth::Basic {
+                username: user.to_owned(),
+                password: pass.to_owned(),
+            });
         }
-        return Ok((user.to_owned(), pass.to_owned()));
+        return Err(Status::unauthenticated("unsupported authorization scheme"));
     }
 
-    let username = metadata
+    if let Some(username) = metadata
         .get("x-username")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            Status::unauthenticated(
-                "missing credentials (use authorization or x-username/x-password)",
-            )
-        })?;
+    {
+        let password = metadata
+            .get("x-password")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| Status::unauthenticated("missing x-password metadata"))?;
+        return Ok(GrpcAuth::Basic {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        });
+    }
 
-    let password = metadata
-        .get("x-password")
+    if let Some(username) = metadata
+        .get("x-smsg-username")
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| Status::unauthenticated("missing x-password metadata"))?;
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let password = metadata
+            .get("x-smsg-password")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| Status::unauthenticated("missing x-smsg-password metadata"))?;
+        return Ok(GrpcAuth::Basic {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        });
+    }
 
-    Ok((username.to_owned(), password.to_owned()))
+    Err(Status::unauthenticated(
+        "missing credentials (use authorization, x-username/x-password, or x-smsg-username/x-smsg-password)",
+    ))
 }
 
 /// Maps a [`GatewayError`] to the corresponding [`tonic::Status`].
@@ -222,33 +410,38 @@ pub fn gateway_error_to_status(err: GatewayError) -> Status {
         | GatewayError::InvalidContent(_)
         | GatewayError::InterceptorFailed(_)
         | GatewayError::InterceptorRejected { .. } => Status::invalid_argument(msg),
+        GatewayError::Conflict(_) => Status::already_exists(msg),
         GatewayError::InterceptorUnavailable(_) => Status::unavailable(msg),
-        GatewayError::Internal(_) => Status::internal(msg),
+        GatewayError::Internal(inner) => {
+            tracing::error!(error = %inner, "internal gateway error on gRPC v2 API");
+            Status::internal("Internal server error")
+        }
     }
 }
 
-fn parse_dlr_method(val: &str) -> Result<HttpMethod, GatewayError> {
-    if val.eq_ignore_ascii_case("GET") {
-        Ok(HttpMethod::Get)
-    } else if val.eq_ignore_ascii_case("POST") {
-        Ok(HttpMethod::Post)
-    } else {
-        Err(GatewayError::Validation(format!(
-            "invalid dlr_method '{val}': expected 'GET' or 'POST'"
-        )))
+fn parse_dlr_method(raw: i32) -> Result<Option<HttpMethod>, GatewayError> {
+    match DlrMethod::try_from(raw) {
+        Ok(DlrMethod::Unspecified) => Ok(None),
+        Ok(DlrMethod::Get) => Ok(Some(HttpMethod::Get)),
+        Ok(DlrMethod::Post) => Ok(Some(HttpMethod::Post)),
+        Err(_) => Err(GatewayError::Validation(format!(
+            "invalid dlr_method enum value {raw}"
+        ))),
     }
 }
 
-fn parse_tlv_value_type(raw: &str) -> Result<TlvValueType, GatewayError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "int1" | "uint1" | "u8" => Ok(TlvValueType::Int1),
-        "int2" | "uint2" | "u16" => Ok(TlvValueType::Int2),
-        "int4" | "uint4" | "u32" => Ok(TlvValueType::Int4),
-        "int8" | "uint8" | "u64" => Ok(TlvValueType::Int8),
-        "octetstring" | "octet_string" | "bytes" => Ok(TlvValueType::OctetString),
-        "coctetstring" | "c_octet_string" | "string" => Ok(TlvValueType::COctetString),
-        other => Err(GatewayError::Validation(format!(
-            "invalid custom_tlv value_type '{other}'"
+fn parse_tlv_value_type(raw: i32) -> Result<CoreTlvValueType, GatewayError> {
+    match ProtoTlvValueType::try_from(raw) {
+        Ok(ProtoTlvValueType::OctetString) => Ok(CoreTlvValueType::OctetString),
+        Ok(ProtoTlvValueType::COctetString) => Ok(CoreTlvValueType::COctetString),
+        Ok(ProtoTlvValueType::Uint8) => Ok(CoreTlvValueType::Int1),
+        Ok(ProtoTlvValueType::Uint16) => Ok(CoreTlvValueType::Int2),
+        Ok(ProtoTlvValueType::Uint32) => Ok(CoreTlvValueType::Int4),
+        Ok(ProtoTlvValueType::Unspecified) => Err(GatewayError::Validation(
+            "custom_tlv value_type must not be TLV_VALUE_TYPE_UNSPECIFIED".into(),
+        )),
+        Err(_) => Err(GatewayError::Validation(format!(
+            "invalid custom_tlv value_type enum value {raw}"
         ))),
     }
 }
@@ -257,7 +450,7 @@ fn map_custom_tlv(tlv: CustomTlvProto) -> Result<CustomTlv, GatewayError> {
     let tag = u16::try_from(tlv.tag).map_err(|_| {
         GatewayError::Validation(format!("custom_tlv tag {} out of u16 range", tlv.tag))
     })?;
-    let value_type = parse_tlv_value_type(&tlv.value_type)?;
+    let value_type = parse_tlv_value_type(tlv.value_type)?;
     Ok(CustomTlv {
         tag,
         value_type,
@@ -274,10 +467,21 @@ fn extract_traceparent(metadata: &MetadataMap) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn apply_auth(req: &mut MtSubmitRequest, auth: &GrpcAuth) {
+    match auth {
+        GrpcAuth::Basic { username, password } => {
+            req.username = CompactString::from(username.as_str());
+            req.password = Some(CompactString::from(password.as_str()));
+        }
+        GrpcAuth::ApiKey(token) => {
+            req.api_key = Some(CompactString::from(token.as_str()));
+        }
+    }
+}
+
 fn map_submit_request(
     req: SubmitRequest,
-    username: &str,
-    password: &str,
+    auth: &GrpcAuth,
     peer_ip: Option<IpAddr>,
     traceparent: Option<String>,
 ) -> Result<MtSubmitRequest, GatewayError> {
@@ -305,12 +509,7 @@ fn map_submit_request(
         })
         .transpose()?;
 
-    let dlr_method = req
-        .dlr_method
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(parse_dlr_method)
-        .transpose()?;
+    let dlr_method = parse_dlr_method(req.dlr_method)?;
 
     let mut custom_tlvs = smallvec::SmallVec::with_capacity(req.custom_tlvs.len());
     for tlv in req.custom_tlvs {
@@ -324,11 +523,16 @@ fn map_submit_request(
         .map(CompactString::from)
         .collect();
 
-    let client_ref = (!req.client_ref.is_empty()).then(|| CompactString::from(req.client_ref));
+    if req.content.is_some() && req.raw_content.is_some() {
+        return Err(GatewayError::Validation(
+            "cannot specify both content and raw_content simultaneously".into(),
+        ));
+    }
 
-    Ok(MtSubmitRequest {
-        username: CompactString::from(username),
-        password: Some(CompactString::from(password)),
+    let client_ref = (!req.client_ref.is_empty()).then(|| CompactString::from(req.client_ref));
+    let idempotency_key = req.idempotency_key.map(|k| CompactString::from(k.trim()));
+
+    let mut mt_req = MtSubmitRequest {
         peer_ip,
         source_addr: req.from.filter(|s| !s.is_empty()).map(CompactString::from),
         destination_addr: CompactString::from(req.to),
@@ -349,16 +553,25 @@ fn map_submit_request(
         traceparent,
         client_ref,
         source_connector: Some(CompactString::const_new("grpc")),
+        idempotency_key,
         ..Default::default()
-    })
+    };
+    apply_auth(&mut mt_req, auth);
+    Ok(mt_req)
 }
 
 fn map_rate_request(
     req: RateRequest,
-    username: &str,
-    password: &str,
+    auth: &GrpcAuth,
     peer_ip: Option<IpAddr>,
+    traceparent: Option<String>,
 ) -> Result<MtSubmitRequest, GatewayError> {
+    if req.content.is_some() && req.raw_content.is_some() {
+        return Err(GatewayError::Validation(
+            "cannot specify both content and raw_content simultaneously".into(),
+        ));
+    }
+
     let coding = req
         .coding
         .map(|c| {
@@ -382,9 +595,7 @@ fn map_rate_request(
         .map(CompactString::from)
         .collect();
 
-    Ok(MtSubmitRequest {
-        username: CompactString::from(username),
-        password: Some(CompactString::from(password)),
+    let mut mt_req = MtSubmitRequest {
         peer_ip,
         source_addr: req.from.filter(|s| !s.is_empty()).map(CompactString::from),
         destination_addr: CompactString::from(req.to),
@@ -396,20 +607,23 @@ fn map_rate_request(
             .validity_period_mins
             .map(|m| CompactString::from(m.to_string())),
         tags,
+        traceparent,
         ..Default::default()
-    })
+    };
+    apply_auth(&mut mt_req, auth);
+    Ok(mt_req)
 }
 
 async fn submit_to_ack(
     engine: &GatewayEngine,
     req: SubmitRequest,
-    username: &str,
-    password: &str,
+    auth: &GrpcAuth,
+    authenticated_uid: Option<Uid>,
     peer_ip: Option<IpAddr>,
     traceparent: Option<String>,
 ) -> SubmitAck {
     let client_ref = req.client_ref.clone();
-    let mt_req = match map_submit_request(req, username, password, peer_ip, traceparent) {
+    let mut mt_req = match map_submit_request(req, auth, peer_ip, traceparent) {
         Ok(r) => r,
         Err(err) => {
             return SubmitAck {
@@ -419,9 +633,16 @@ async fn submit_to_ack(
                 parts: 0,
                 error: err.to_string(),
                 smpp_status: err.smpp_status(),
+                unit_rate_micros: 0,
+                idempotency_replayed: false,
             };
         }
     };
+    if let Some(uid) = authenticated_uid {
+        mt_req.authenticated_uid = Some(uid);
+        mt_req.api_key = None;
+        mt_req.password = None;
+    }
 
     match engine.submit_mt(MtSource::Http, mt_req).await {
         Ok(res) => {
@@ -436,6 +657,8 @@ async fn submit_to_ack(
                 parts: res.parts as u32,
                 error: String::new(),
                 smpp_status: smpp_status::ESME_ROK,
+                unit_rate_micros: res.unit_rate_micros,
+                idempotency_replayed: res.idempotency_replayed,
             }
         }
         Err(err) => SubmitAck {
@@ -445,236 +668,339 @@ async fn submit_to_ack(
             parts: 0,
             error: err.to_string(),
             smpp_status: err.smpp_status(),
+            unit_rate_micros: 0,
+            idempotency_replayed: false,
         },
     }
 }
 
 #[tonic::async_trait]
 impl SmsgGateway for SmsgGatewayService {
-    type StreamSubmitStream = ReceiverStream<Result<SubmitAck, Status>>;
+    type StreamSubmitStream = ActiveAckStream;
 
     async fn ping(&self, _request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
-        Ok(Response::new(PingResponse {
+        self.record_rpc(Ok(Response::new(PingResponse {
             message: "smsg-rs/PONG".to_owned(),
-        }))
+        })))
     }
 
     async fn get_balance(
         &self,
         request: Request<BalanceRequest>,
     ) -> Result<Response<BalanceResponse>, Status> {
-        let peer_ip = extract_client_ip(
-            request.remote_addr(),
-            request.metadata(),
-            &self.trusted_proxies,
-        );
-        let (username, password) = extract_credentials(request.metadata())?;
-        let res = self
-            .engine
-            .get_balance(&username, &password, peer_ip)
-            .await
-            .map_err(gateway_error_to_status)?;
+        let res = async {
+            let peer_ip = extract_client_ip(
+                request.remote_addr(),
+                request.metadata(),
+                &self.trusted_proxies,
+            );
+            let auth = extract_credentials(request.metadata())?;
+            let bal = match &auth {
+                GrpcAuth::Basic { username, password } => self
+                    .engine
+                    .get_balance(username, password, peer_ip)
+                    .await
+                    .map_err(gateway_error_to_status)?,
+                GrpcAuth::ApiKey(token) => self
+                    .engine
+                    .get_balance_with_api_key(token, peer_ip)
+                    .await
+                    .map_err(gateway_error_to_status)?,
+            };
 
-        Ok(Response::new(BalanceResponse {
-            balance: res.balance.map(Money::to_f64),
-            sms_count: res.sms_count,
-        }))
+            Ok(Response::new(BalanceResponse {
+                balance_micros: bal.balance.map(Money::micros),
+                sms_count: bal.sms_count,
+            }))
+        }
+        .await;
+        self.record_rpc(res)
     }
 
     async fn check_rate(
         &self,
         request: Request<RateRequest>,
     ) -> Result<Response<RateResponse>, Status> {
-        let peer_ip = extract_client_ip(
-            request.remote_addr(),
-            request.metadata(),
-            &self.trusted_proxies,
-        );
-        let (username, password) = extract_credentials(request.metadata())?;
-        let mt_req = map_rate_request(request.into_inner(), &username, &password, peer_ip)
-            .map_err(gateway_error_to_status)?;
-        let res = self
-            .engine
-            .check_rate(mt_req)
-            .await
-            .map_err(gateway_error_to_status)?;
+        let res = async {
+            let peer_ip = extract_client_ip(
+                request.remote_addr(),
+                request.metadata(),
+                &self.trusted_proxies,
+            );
+            let auth = extract_credentials(request.metadata())?;
+            let traceparent = extract_traceparent(request.metadata());
+            let mt_req = map_rate_request(request.into_inner(), &auth, peer_ip, traceparent)
+                .map_err(gateway_error_to_status)?;
+            let rate = self
+                .engine
+                .check_rate(mt_req)
+                .await
+                .map_err(gateway_error_to_status)?;
 
-        Ok(Response::new(RateResponse {
-            unit_rate: res.unit_rate.to_f64(),
-            submit_sm_count: res.submit_sm_count as u32,
-        }))
+            Ok(Response::new(RateResponse {
+                unit_rate_micros: rate.unit_rate.micros(),
+                submit_sm_count: rate.submit_sm_count as u32,
+            }))
+        }
+        .await;
+        self.record_rpc(res)
     }
 
     async fn submit(
         &self,
         request: Request<SubmitRequest>,
     ) -> Result<Response<SubmitResponse>, Status> {
-        let peer_ip = extract_client_ip(
-            request.remote_addr(),
-            request.metadata(),
-            &self.trusted_proxies,
-        );
-        let (username, password) = extract_credentials(request.metadata())?;
-        let traceparent = extract_traceparent(request.metadata());
-        let mt_req = map_submit_request(
-            request.into_inner(),
-            &username,
-            &password,
-            peer_ip,
-            traceparent,
-        )
-        .map_err(gateway_error_to_status)?;
-        let res = self
-            .engine
-            .submit_mt(MtSource::Http, mt_req)
-            .await
-            .map_err(gateway_error_to_status)?;
+        let res = async {
+            let peer_ip = extract_client_ip(
+                request.remote_addr(),
+                request.metadata(),
+                &self.trusted_proxies,
+            );
+            let auth = extract_credentials(request.metadata())?;
+            let traceparent = extract_traceparent(request.metadata());
+            let mt_req = map_submit_request(request.into_inner(), &auth, peer_ip, traceparent)
+                .map_err(gateway_error_to_status)?;
+            let sub = self
+                .engine
+                .submit_mt(MtSource::Http, mt_req)
+                .await
+                .map_err(gateway_error_to_status)?;
 
-        let message_id = res
-            .custom_message_id
-            .map(|s| s.into_string())
-            .unwrap_or_else(|| res.msg_id.to_string());
+            let message_id = sub
+                .custom_message_id
+                .map(|s| s.into_string())
+                .unwrap_or_else(|| sub.msg_id.to_string());
 
-        let mut resp = Response::new(SubmitResponse {
-            message_id,
-            parts: res.parts as u32,
-            unit_rate: res.unit_rate.to_f64(),
-        });
-        if let Some(tp) = res.traceparent.as_deref()
-            && let Ok(val) = MetadataValue::try_from(tp)
-        {
-            resp.metadata_mut().insert(TRACEPARENT_HEADER, val);
+            let mut resp = Response::new(SubmitResponse {
+                message_id,
+                parts: sub.parts as u32,
+                unit_rate_micros: sub.unit_rate_micros,
+                idempotency_replayed: sub.idempotency_replayed,
+            });
+            if let Some(tp) = sub.traceparent.as_deref()
+                && let Ok(val) = MetadataValue::try_from(tp)
+            {
+                resp.metadata_mut().insert(TRACEPARENT_HEADER, val);
+            }
+            Ok(resp)
         }
-        Ok(resp)
+        .await;
+        self.record_rpc(res)
     }
 
     async fn submit_batch(
         &self,
         request: Request<SubmitBatchRequest>,
     ) -> Result<Response<SubmitBatchResponse>, Status> {
-        let peer_ip = extract_client_ip(
-            request.remote_addr(),
-            request.metadata(),
-            &self.trusted_proxies,
-        );
-        let (username, password) = extract_credentials(request.metadata())?;
-        let traceparent = extract_traceparent(request.metadata());
+        let res = async {
+            let peer_ip = extract_client_ip(
+                request.remote_addr(),
+                request.metadata(),
+                &self.trusted_proxies,
+            );
+            let auth = extract_credentials(request.metadata())?;
+            let traceparent = extract_traceparent(request.metadata());
 
-        // Enforce authentication and `http_bulk` authorization ONCE upfront before
-        // iterating items or spawning any work.
-        self.engine
-            .authorize_http_bulk(&username, &password, peer_ip)
-            .await
-            .map_err(gateway_error_to_status)?;
+            // Enforce authentication and `http_bulk` authorization ONCE upfront before
+            // iterating items or spawning any work.
+            let authed_uid = match &auth {
+                GrpcAuth::Basic { username, password } => self
+                    .engine
+                    .authorize_http_bulk(username, password, peer_ip)
+                    .await
+                    .map_err(gateway_error_to_status)?,
+                GrpcAuth::ApiKey(token) => self
+                    .engine
+                    .authorize_http_bulk_with_api_key(token, peer_ip)
+                    .await
+                    .map_err(gateway_error_to_status)?,
+            };
 
-        let messages = request.into_inner().messages;
-        if messages.len() > self.max_batch_size {
-            return Err(Status::invalid_argument(format!(
-                "batch size {} exceeds maximum allowed ({})",
-                messages.len(),
-                self.max_batch_size
-            )));
-        }
-
-        let engine = Arc::clone(&self.engine);
-        let user_arc: Arc<str> = Arc::from(username);
-        let pass_arc: Arc<str> = Arc::from(password);
-
-        let results: Vec<SubmitAck> = stream::iter(messages)
-            .map(|msg| {
-                let engine = Arc::clone(&engine);
-                let user = Arc::clone(&user_arc);
-                let pass = Arc::clone(&pass_arc);
-                let tp = traceparent.clone();
-                async move { submit_to_ack(&engine, msg, &user, &pass, peer_ip, tp).await }
-            })
-            .buffer_unordered(DEFAULT_BATCH_CONCURRENCY)
-            .collect()
-            .await;
-
-        let mut accepted = 0u64;
-        let mut failed = 0u64;
-        for ack in &results {
-            if ack.ok {
-                accepted += 1;
-            } else {
-                failed += 1;
+            let messages = request.into_inner().messages;
+            if messages.len() > self.max_batch_size {
+                return Err(Status::invalid_argument(format!(
+                    "batch size {} exceeds maximum allowed ({})",
+                    messages.len(),
+                    self.max_batch_size
+                )));
             }
-        }
 
-        Ok(Response::new(SubmitBatchResponse {
-            accepted,
-            failed,
-            results,
-        }))
+            let engine = Arc::clone(&self.engine);
+            let auth_arc = Arc::new(auth);
+
+            let results: Vec<SubmitAck> = stream::iter(messages)
+                .map(|msg| {
+                    let engine = Arc::clone(&engine);
+                    let auth = Arc::clone(&auth_arc);
+                    let uid = authed_uid.clone();
+                    let tp = traceparent.clone();
+                    async move { submit_to_ack(&engine, msg, &auth, Some(uid), peer_ip, tp).await }
+                })
+                .buffered(DEFAULT_BATCH_CONCURRENCY)
+                .collect()
+                .await;
+
+            let mut accepted = 0u64;
+            let mut failed = 0u64;
+            for ack in &results {
+                if ack.ok {
+                    accepted += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+
+            Ok(Response::new(SubmitBatchResponse {
+                accepted,
+                failed,
+                results,
+            }))
+        }
+        .await;
+        self.record_rpc(res)
     }
 
     async fn stream_submit(
         &self,
         request: Request<Streaming<SubmitRequest>>,
     ) -> Result<Response<Self::StreamSubmitStream>, Status> {
-        let peer_ip = extract_client_ip(
-            request.remote_addr(),
-            request.metadata(),
-            &self.trusted_proxies,
-        );
-        let (username, password) = extract_credentials(request.metadata())?;
-        let traceparent = extract_traceparent(request.metadata());
+        let res = async {
+            let peer_ip = extract_client_ip(
+                request.remote_addr(),
+                request.metadata(),
+                &self.trusted_proxies,
+            );
+            let auth = extract_credentials(request.metadata())?;
+            let traceparent = extract_traceparent(request.metadata());
 
-        // Enforce authentication and `http_bulk` authorization ONCE upfront before
-        // reading stream items or spawning any per-item tasks.
-        self.engine
-            .authorize_http_bulk(&username, &password, peer_ip)
-            .await
-            .map_err(gateway_error_to_status)?;
-
-        let mut inbound = request.into_inner();
-        let (ack_tx, ack_rx) = mpsc::channel::<Result<SubmitAck, Status>>(STREAM_ACK_CHANNEL_CAP);
-        let engine = Arc::clone(&self.engine);
-        let user_arc: Arc<str> = Arc::from(username);
-        let pass_arc: Arc<str> = Arc::from(password);
-        let sem = Arc::new(Semaphore::new(self.stream_max_in_flight));
-
-        tokio::spawn(async move {
-            loop {
-                let item = tokio::select! {
-                    biased;
-                    _ = ack_tx.closed() => break,
-                    item = inbound.next() => item,
-                };
-                let Some(item) = item else {
-                    break;
-                };
-                match item {
-                    Ok(msg) => {
-                        let permit = tokio::select! {
-                            biased;
-                            _ = ack_tx.closed() => break,
-                            res = Arc::clone(&sem).acquire_owned() => match res {
-                                Ok(p) => p,
-                                Err(_) => break,
-                            },
-                        };
-                        let engine = Arc::clone(&engine);
-                        let user = Arc::clone(&user_arc);
-                        let pass = Arc::clone(&pass_arc);
-                        let tp = traceparent.clone();
-                        let tx = ack_tx.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            let ack = submit_to_ack(&engine, msg, &user, &pass, peer_ip, tp).await;
-                            let _ = tx.send(Ok(ack)).await;
-                        });
-                    }
-                    Err(status) => {
-                        let _ = ack_tx.send(Err(status)).await;
-                        break;
-                    }
+            // Enforce authentication and `http_bulk` authorization ONCE upfront before
+            // reading stream items or spawning any per-item tasks.
+            match &auth {
+                GrpcAuth::Basic { username, password } => {
+                    self.engine
+                        .authorize_http_bulk(username, password, peer_ip)
+                        .await
+                        .map_err(gateway_error_to_status)?;
+                }
+                GrpcAuth::ApiKey(token) => {
+                    self.engine
+                        .authorize_http_bulk_with_api_key(token, peer_ip)
+                        .await
+                        .map_err(gateway_error_to_status)?;
                 }
             }
-        });
 
-        Ok(Response::new(ReceiverStream::new(ack_rx)))
+            let mut inbound = request.into_inner();
+            let (ack_tx, ack_rx) =
+                mpsc::channel::<Result<SubmitAck, Status>>(STREAM_ACK_CHANNEL_CAP);
+            let engine = Arc::clone(&self.engine);
+            let auth_arc = Arc::new(auth);
+            let sem = Arc::new(Semaphore::new(self.stream_max_in_flight));
+            let guard = ActiveStreamGuard::new(Arc::clone(&self.engine.telemetry));
+
+            tokio::spawn(async move {
+                loop {
+                    let item = tokio::select! {
+                        biased;
+                        _ = ack_tx.closed() => break,
+                        item = inbound.next() => item,
+                    };
+                    let Some(item) = item else {
+                        break;
+                    };
+                    match item {
+                        Ok(msg) => {
+                            let permit = tokio::select! {
+                                biased;
+                                _ = ack_tx.closed() => break,
+                                res = Arc::clone(&sem).acquire_owned() => match res {
+                                    Ok(p) => p,
+                                    Err(_) => break,
+                                },
+                            };
+                            let engine = Arc::clone(&engine);
+                            let auth = Arc::clone(&auth_arc);
+                            let tp = traceparent.clone();
+                            let tx = ack_tx.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let ack =
+                                    submit_to_ack(&engine, msg, &auth, None, peer_ip, tp).await;
+                                let _ = tx.send(Ok(ack)).await;
+                            });
+                        }
+                        Err(status) => {
+                            engine
+                                .telemetry
+                                .grpc_errors_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            let _ = ack_tx.send(Err(status)).await;
+                            break;
+                        }
+                    }
+                }
+            });
+
+            Ok(Response::new(ActiveAckStream {
+                inner: ReceiverStream::new(ack_rx),
+                _guard: guard,
+            }))
+        }
+        .await;
+        self.record_rpc(res)
+    }
+
+    async fn get_message_status(
+        &self,
+        request: Request<MessageStatusRequest>,
+    ) -> Result<Response<MessageStatusResponse>, Status> {
+        let res = async {
+            let peer_ip = extract_client_ip(
+                request.remote_addr(),
+                request.metadata(),
+                &self.trusted_proxies,
+            );
+            let auth = extract_credentials(request.metadata())?;
+            let uid = self
+                .authenticate_caller(&auth, Some("messages:read"), peer_ip)
+                .await
+                .map_err(gateway_error_to_status)?;
+
+            let raw_id = request.into_inner().message_id;
+            let msg_id = raw_id.trim();
+            if msg_id.is_empty() {
+                return Err(Status::invalid_argument("message_id must not be empty"));
+            }
+
+            let Some(info) = self
+                .engine
+                .get_message_status(Some(&uid), msg_id)
+                .await
+                .map_err(gateway_error_to_status)?
+            else {
+                return Err(Status::not_found(format!("message '{msg_id}' not found")));
+            };
+
+            Ok(Response::new(MessageStatusResponse {
+                message_id: info.msg_id.to_string(),
+                client_ref: info.client_ref.map(|s| s.into_string()),
+                source_addr: info.source_addr.into_string(),
+                dest_addr: info.dest_addr.into_string(),
+                parts: u32::from(info.parts),
+                status: info.status.into_string(),
+                smpp_status: info.smpp_status.map(|s| s.into_string()),
+                connector_id: info.connector_id.map(|s| s.into_string()),
+                smsc_msg_id: info.smsc_msg_id.map(|s| s.into_string()),
+                unit_rate_micros: info.unit_rate_micros,
+                total_charge_micros: info.total_charge_micros,
+                created_at_unix: info.created_at.timestamp(),
+                dlr_status: info.dlr_status.map(|s| s.into_string()),
+                dlr_err: info.dlr_err.map(|s| s.into_string()),
+                dlr_received_at_unix: info.dlr_received_at.map(|dt| dt.timestamp()),
+            }))
+        }
+        .await;
+        self.record_rpc(res)
     }
 }
 
@@ -782,25 +1108,54 @@ mod tests {
     }
 
     #[test]
-    fn extract_credentials_supports_basic_and_headers_and_rejects_invalid() {
+    fn extract_credentials_supports_basic_bearer_and_headers_and_rejects_invalid() {
         let b64 = BASE64_STANDARD.encode("alice:s3cr3t:with:colons");
         let meta = meta_with(&[("authorization", &format!("Basic {b64}"))]);
         assert_eq!(
             extract_credentials(&meta).unwrap(),
-            ("alice".to_owned(), "s3cr3t:with:colons".to_owned())
+            GrpcAuth::Basic {
+                username: "alice".to_owned(),
+                password: "s3cr3t:with:colons".to_owned(),
+            }
+        );
+
+        let api_key = "smsg_live_0123456789ab_0123456789abcdef0123456789abcdef0123456789abcdef";
+        let meta_bearer = meta_with(&[("authorization", &format!("Bearer {api_key}"))]);
+        assert_eq!(
+            extract_credentials(&meta_bearer).unwrap(),
+            GrpcAuth::ApiKey(api_key.to_owned())
         );
 
         let meta_hdr = meta_with(&[("x-username", "bob"), ("x-password", "pw")]);
         assert_eq!(
             extract_credentials(&meta_hdr).unwrap(),
-            ("bob".to_owned(), "pw".to_owned())
+            GrpcAuth::Basic {
+                username: "bob".to_owned(),
+                password: "pw".to_owned(),
+            }
+        );
+
+        let meta_smsg_hdr = meta_with(&[("x-smsg-username", "carol"), ("x-smsg-password", "pw2")]);
+        assert_eq!(
+            extract_credentials(&meta_smsg_hdr).unwrap(),
+            GrpcAuth::Basic {
+                username: "carol".to_owned(),
+                password: "pw2".to_owned(),
+            }
         );
 
         assert_eq!(
             extract_credentials(&MetadataMap::new()).unwrap_err().code(),
             Code::Unauthenticated
         );
-        let bad_scheme = meta_with(&[("authorization", "Bearer tok")]);
+
+        let bad_bearer = meta_with(&[("authorization", "Bearer tok")]);
+        assert_eq!(
+            extract_credentials(&bad_bearer).unwrap_err().code(),
+            Code::Unauthenticated
+        );
+
+        let bad_scheme = meta_with(&[("authorization", "Digest abc")]);
         assert_eq!(
             extract_credentials(&bad_scheme).unwrap_err().code(),
             Code::Unauthenticated
@@ -808,7 +1163,7 @@ mod tests {
     }
 
     #[test]
-    fn map_submit_request_maps_raw_content_and_validity_period_mins() {
+    fn map_submit_request_maps_enums_idempotency_and_raw_content() {
         let req = SubmitRequest {
             client_ref: "ref-42".to_owned(),
             to: "628123456".to_owned(),
@@ -818,9 +1173,27 @@ mod tests {
             coding: Some(4),
             priority: Some(2),
             validity_period_mins: Some(90),
+            dlr_method: DlrMethod::Post as i32,
+            custom_tlvs: vec![
+                CustomTlvProto {
+                    tag: 0x1400,
+                    value_type: ProtoTlvValueType::OctetString as i32,
+                    value: vec![1, 2, 3],
+                },
+                CustomTlvProto {
+                    tag: 0x1401,
+                    value_type: ProtoTlvValueType::Uint16 as i32,
+                    value: vec![0, 42],
+                },
+            ],
+            idempotency_key: Some("idem-key-123".to_owned()),
             ..Default::default()
         };
-        let mapped = map_submit_request(req, "alice", "secret", None, None).unwrap();
+        let auth = GrpcAuth::Basic {
+            username: "alice".to_owned(),
+            password: "secret".to_owned(),
+        };
+        let mapped = map_submit_request(req, &auth, None, None).unwrap();
         assert_eq!(
             mapped.raw_short_message,
             Some(Bytes::from_static(&[0xDE, 0xAD, 0xBE, 0xEF]))
@@ -828,8 +1201,56 @@ mod tests {
         assert_eq!(mapped.validity_period.as_deref(), Some("90"));
         assert_eq!(mapped.coding, Some(4));
         assert_eq!(mapped.priority, Some(2));
+        assert_eq!(mapped.dlr_method, Some(HttpMethod::Post));
+        assert_eq!(mapped.custom_tlvs.len(), 2);
+        assert_eq!(
+            mapped.custom_tlvs[0].value_type,
+            CoreTlvValueType::OctetString
+        );
+        assert_eq!(mapped.custom_tlvs[1].value_type, CoreTlvValueType::Int2);
+        assert_eq!(mapped.idempotency_key.as_deref(), Some("idem-key-123"));
         assert_eq!(mapped.client_ref.as_deref(), Some("ref-42"));
         assert_eq!(mapped.source_connector.as_deref(), Some("grpc"));
+    }
+
+    #[test]
+    fn parse_proto_enums_rejects_unspecified_tlv_and_unknown_values() {
+        assert_eq!(
+            parse_dlr_method(DlrMethod::Unspecified as i32).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_dlr_method(DlrMethod::Get as i32).unwrap(),
+            Some(HttpMethod::Get)
+        );
+        assert_eq!(
+            parse_dlr_method(DlrMethod::Post as i32).unwrap(),
+            Some(HttpMethod::Post)
+        );
+        assert!(parse_dlr_method(99).is_err());
+
+        assert!(parse_tlv_value_type(ProtoTlvValueType::Unspecified as i32).is_err());
+        assert!(parse_tlv_value_type(99).is_err());
+        assert_eq!(
+            parse_tlv_value_type(ProtoTlvValueType::OctetString as i32).unwrap(),
+            CoreTlvValueType::OctetString
+        );
+        assert_eq!(
+            parse_tlv_value_type(ProtoTlvValueType::COctetString as i32).unwrap(),
+            CoreTlvValueType::COctetString
+        );
+        assert_eq!(
+            parse_tlv_value_type(ProtoTlvValueType::Uint8 as i32).unwrap(),
+            CoreTlvValueType::Int1
+        );
+        assert_eq!(
+            parse_tlv_value_type(ProtoTlvValueType::Uint16 as i32).unwrap(),
+            CoreTlvValueType::Int2
+        );
+        assert_eq!(
+            parse_tlv_value_type(ProtoTlvValueType::Uint32 as i32).unwrap(),
+            CoreTlvValueType::Int4
+        );
     }
 
     #[test]

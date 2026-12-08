@@ -1,0 +1,730 @@
+---
+import '../../styles/custom.css';
+import SiteNav from '../../components/SiteNav.astro';
+import SiteFooter from '../../components/SiteFooter.astro';
+
+const siteUrl = (import.meta.env.SITE || 'https://smsg-rs.dev').replace(/\/$/, '');
+const pageTitle = 'OpenAPI 3.1 API Playground — smsg-rs';
+const pageDesc =
+  'Interactive Scalar OpenAPI 3.1.0 playground for smsg-rs HTTP REST /v2 (:1402) and Admin Management API (:8991) with live server switcher, CORS quick-setup, and revocable smsg_live_ Bearer API key instructions.';
+
+const corsSnippet = `[admin]
+bind = "127.0.0.1:8991"
+cors_allowed_origins = [
+  "https://smsg-rs.dev",
+  "http://localhost:4321",
+]`;
+
+const mintKeySnippet = `curl -s -X POST http://127.0.0.1:8991/admin/api-keys \\
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "uid": "u1",
+    "name": "local-playground",
+    "scopes": ["messages:write", "messages:read", "balance:read", "rate:read"]
+  }'`;
+---
+
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{pageTitle}</title>
+    <meta name="description" content={pageDesc} />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="canonical" href={`${siteUrl}/reference/api-playground/`} />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={pageTitle} />
+    <meta property="og:description" content={pageDesc} />
+    <meta property="og:image" content={`${siteUrl}/og-card.svg`} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#090C10" />
+    <script is:inline>
+      (function () {
+        const saved = localStorage.getItem('starlight-theme');
+        const theme = saved === 'light' ? 'light' : 'dark';
+        document.documentElement.dataset.theme = theme;
+      })();
+    </script>
+  </head>
+  <body class="noc-page pg-page">
+    <SiteNav active="playground" />
+
+    <section class="pg-toolbar" aria-label="API Playground Controls">
+      <div class="noc-container pg-toolbar-inner">
+        <div class="pg-head">
+          <div class="pg-title-group">
+            <span class="noc-kicker">OpenAPI 3.1.0 · Self-Hosted Scalar</span>
+            <h1 class="pg-title">Interactive REST v2 &amp; Admin API Playground</h1>
+          </div>
+          <div class="pg-quick-links noc-mono">
+            <a href="/openapi/v2.json" target="_blank" rel="noopener noreferrer">v2.json ↗</a>
+            <a href="/reference/api-rest-v2/">REST v2 Docs</a>
+            <a href="/reference/grpc-v2/">gRPC v2 Ref</a>
+            <a href="/reference/api-admin/">Admin Docs</a>
+          </div>
+        </div>
+
+        <div class="pg-controls">
+          <div class="pg-server-bar">
+            <span class="pg-label noc-mono">Target Server</span>
+            <div class="pg-presets" role="group" aria-label="Environment presets">
+              <button
+                type="button"
+                class="pg-preset-btn is-active"
+                data-server-url="http://127.0.0.1:1402"
+                data-server-desc="Local Gateway — Modern REST /v2 listener"
+              >
+                <span class="pg-dot pg-dot-emerald" aria-hidden="true"></span>
+                <span>Local Gateway</span>
+                <code class="noc-mono">:1402</code>
+              </button>
+              <button
+                type="button"
+                class="pg-preset-btn"
+                data-server-url="http://127.0.0.1:8991"
+                data-server-desc="Local Admin Management API listener"
+              >
+                <span class="pg-dot pg-dot-amber" aria-hidden="true"></span>
+                <span>Local Admin</span>
+                <code class="noc-mono">:8991</code>
+              </button>
+            </div>
+
+            <form class="pg-custom-form" id="pg-custom-server-form" novalidate>
+              <label for="pg-custom-url" class="sr-only">Custom server URL</label>
+              <input
+                id="pg-custom-url"
+                type="url"
+                class="pg-input noc-mono"
+                placeholder="https://gateway.example.com"
+                value="http://127.0.0.1:1402"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button type="submit" class="pg-apply-btn">Connect</button>
+            </form>
+          </div>
+
+          <div class="pg-drawer-actions">
+            <span class="pg-active-pill noc-mono" id="pg-active-status" aria-live="polite">
+              Active: http://127.0.0.1:1402
+            </span>
+            <button
+              type="button"
+              class="pg-drawer-toggle"
+              id="pg-cors-toggle"
+              aria-expanded="false"
+              aria-controls="pg-cors-drawer"
+            >
+              <span>CORS &amp; API Key Setup</span>
+              <svg
+                class="pg-chevron"
+                viewBox="0 0 24 24"
+                width="15"
+                height="15"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="m6 9 6 6 6-6"></path>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="pg-drawer" id="pg-cors-drawer" hidden>
+          <div class="pg-drawer-grid">
+            <div class="pg-snippet-card">
+              <div class="pg-snippet-head">
+                <div>
+                  <h2 class="pg-snippet-title">1. Enable Admin CORS in <code>smsg.toml</code></h2>
+                  <p class="pg-snippet-desc">
+                    Allows browser requests from this site to your local Admin API (<code>:8991</code>).
+                    For <code>/v2/*</code> on <code>:1402</code>, copy Scalar&apos;s generated
+                    <code>curl</code>/SDK snippet or add CORS headers at your local reverse proxy.
+                  </p>
+                </div>
+                <button type="button" class="pg-copy-btn noc-mono" data-copy-target="pg-code-cors">
+                  Copy
+                </button>
+              </div>
+              <pre class="pg-code noc-mono" id="pg-code-cors"><code>{corsSnippet}</code></pre>
+            </div>
+
+            <div class="pg-snippet-card">
+              <div class="pg-snippet-head">
+                <div>
+                  <h2 class="pg-snippet-title">
+                    2. Mint a Revocable <code>smsg_live_...</code> Bearer API Key
+                  </h2>
+                  <p class="pg-snippet-desc">
+                    Creates a scoped API key bound to user <code>u1</code>. The plaintext token is
+                    returned once (only its BLAKE3 hash is stored). Paste it into Scalar&apos;s
+                    <strong>BearerAuth</strong> field.
+                  </p>
+                </div>
+                <button type="button" class="pg-copy-btn noc-mono" data-copy-target="pg-code-key">
+                  Copy
+                </button>
+              </div>
+              <pre class="pg-code noc-mono" id="pg-code-key"><code>{mintKeySnippet}</code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <main class="pg-scalar-shell" aria-label="Scalar OpenAPI 3.1 Reference">
+      <div id="scalar-app" class="pg-scalar-mount">
+        <div class="pg-loading noc-mono">Loading OpenAPI 3.1.0 specification (/openapi/v2.json)…</div>
+      </div>
+    </main>
+
+    <SiteFooter />
+
+    <script>
+      import { createApiReference } from '@scalar/api-reference';
+      import '@scalar/api-reference/style.css';
+
+      const mountEl = document.getElementById('scalar-app');
+      const statusEl = document.getElementById('pg-active-status');
+      const customInput = document.getElementById('pg-custom-url') as HTMLInputElement | null;
+      const customForm = document.getElementById('pg-custom-server-form') as HTMLFormElement | null;
+      const presetBtns = Array.from(
+        document.querySelectorAll<HTMLButtonElement>('.pg-preset-btn'),
+      );
+      const drawerToggle = document.getElementById('pg-cors-toggle');
+      const drawerEl = document.getElementById('pg-cors-drawer');
+
+      const DEFAULT_SERVERS = [
+        {
+          url: 'http://127.0.0.1:1402',
+          description: 'Local Gateway — Modern REST /v2 listener',
+        },
+        {
+          url: 'http://127.0.0.1:8991',
+          description: 'Local Admin Management API listener',
+        },
+      ];
+
+      let activeServerUrl = DEFAULT_SERVERS[0].url;
+      let activeServerDesc = DEFAULT_SERVERS[0].description;
+
+      const currentTheme = (): 'dark' | 'light' =>
+        document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+
+      const syncScalarBodyTheme = (theme: 'dark' | 'light') => {
+        document.body.classList.toggle('dark-mode', theme === 'dark');
+        document.body.classList.toggle('light-mode', theme === 'light');
+      };
+
+      const buildServerList = (url: string, description: string) => {
+        const rest = DEFAULT_SERVERS.filter((s) => s.url !== url);
+        return [{ url, description }, ...rest];
+      };
+
+      const scalarCustomCss = `
+        :root, .light-mode, .dark-mode {
+          --scalar-font: 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif;
+          --scalar-font-code: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+        }
+        .dark-mode {
+          --scalar-background-1: #090c10;
+          --scalar-background-2: #0e131b;
+          --scalar-background-3: #11161f;
+          --scalar-border-color: #1e293b;
+          --scalar-color-accent: #f97316;
+          --scalar-button-1: #f97316;
+          --scalar-button-1-hover: #ea580c;
+          --scalar-button-1-color: #090c10;
+        }
+        .light-mode {
+          --scalar-background-1: #f8fafc;
+          --scalar-background-2: #ffffff;
+          --scalar-background-3: #f1f5f9;
+          --scalar-border-color: #e2e8f0;
+          --scalar-color-accent: #ea580c;
+          --scalar-button-1: #ea580c;
+          --scalar-button-1-hover: #c2410c;
+          --scalar-button-1-color: #ffffff;
+        }
+        .scalar-app, .references-layout {
+          max-width: 100%;
+          overflow-x: clip;
+        }
+      `;
+
+      const buildScalarConfig = () => {
+        const theme = currentTheme();
+        syncScalarBodyTheme(theme);
+        return {
+          url: '/openapi/v2.json',
+          servers: buildServerList(activeServerUrl, activeServerDesc),
+          darkMode: theme === 'dark',
+          forceDarkModeState: theme,
+          hideDarkModeToggle: true,
+          showDeveloperTools: 'never' as const,
+          hideClientButton: true,
+          telemetry: false,
+          agent: { disabled: true },
+          withDefaultFonts: false,
+          layout: 'modern' as const,
+          defaultHttpClient: {
+            targetKey: 'shell',
+            clientKey: 'curl',
+          },
+          customCss: scalarCustomCss,
+        };
+      };
+
+      let scalarInstance: ReturnType<typeof createApiReference> | null = null;
+
+      syncScalarBodyTheme(currentTheme());
+      if (mountEl) {
+        mountEl.innerHTML = '';
+        scalarInstance = createApiReference(mountEl, buildScalarConfig());
+      }
+
+      const applyServer = (url: string, desc: string) => {
+        activeServerUrl = url;
+        activeServerDesc = desc;
+        if (customInput) customInput.value = url;
+        if (statusEl) {
+          statusEl.textContent = `Active: ${url}`;
+          statusEl.classList.remove('is-error');
+        }
+        for (const btn of presetBtns) {
+          btn.classList.toggle('is-active', btn.dataset.serverUrl === url);
+        }
+        if (scalarInstance) {
+          scalarInstance.updateConfiguration(buildScalarConfig());
+        }
+      };
+
+      for (const btn of presetBtns) {
+        btn.addEventListener('click', () => {
+          const url = btn.dataset.serverUrl || DEFAULT_SERVERS[0].url;
+          const desc = btn.dataset.serverDesc || 'Selected smsg-rs server';
+          applyServer(url, desc);
+        });
+      }
+
+      customForm?.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const raw = (customInput?.value || '').trim().replace(/\/+$/, '');
+        try {
+          const parsed = new URL(raw);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            throw new Error('Only http:// or https:// URLs are supported');
+          }
+          applyServer(raw, 'Custom smsg-rs server');
+        } catch {
+          if (statusEl) {
+            statusEl.textContent = 'Invalid URL (use http:// or https://)';
+            statusEl.classList.add('is-error');
+          }
+        }
+      });
+
+      drawerToggle?.addEventListener('click', () => {
+        if (!drawerEl) return;
+        const expanded = drawerToggle.getAttribute('aria-expanded') === 'true';
+        drawerToggle.setAttribute('aria-expanded', String(!expanded));
+        drawerEl.hidden = expanded;
+      });
+
+      document.querySelectorAll<HTMLButtonElement>('.pg-copy-btn').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const targetId = btn.dataset.copyTarget;
+          const codeEl = targetId ? document.getElementById(targetId) : null;
+          const text = codeEl?.textContent || '';
+          if (!text) return;
+          try {
+            await navigator.clipboard.writeText(text);
+            const prev = btn.textContent;
+            btn.textContent = 'Copied';
+            setTimeout(() => {
+              btn.textContent = prev;
+            }, 1500);
+          } catch {
+            btn.textContent = 'Select & copy';
+          }
+        });
+      });
+
+      const themeObserver = new MutationObserver(() => {
+        const theme = currentTheme();
+        syncScalarBodyTheme(theme);
+        if (scalarInstance) {
+          scalarInstance.updateConfiguration(buildScalarConfig());
+        }
+      });
+      themeObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-theme'],
+      });
+    </script>
+  </body>
+</html>
+
+<style>
+  .pg-page {
+    overflow-x: clip;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .pg-toolbar {
+    background: var(--noc-bg-elevated);
+    border-bottom: 1px solid var(--noc-border);
+    padding-block: 1.15rem;
+  }
+
+  .pg-toolbar-inner {
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+    min-width: 0;
+  }
+
+  .pg-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 0.75rem 1.25rem;
+    min-width: 0;
+  }
+
+  .pg-title-group {
+    min-width: 0;
+  }
+
+  .pg-title {
+    margin: 0.2rem 0 0;
+    font-size: clamp(1.25rem, 2.2vw, 1.65rem);
+    line-height: 1.2;
+    letter-spacing: -0.02em;
+    color: var(--noc-text);
+  }
+
+  .pg-quick-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    font-size: 0.76rem;
+  }
+
+  .pg-quick-links a {
+    padding: 0.3rem 0.62rem;
+    border-radius: 0.45rem;
+    background: var(--noc-surface);
+    border: 1px solid var(--noc-border);
+    color: var(--noc-text-muted);
+    text-decoration: none;
+    transition: border-color 0.15s ease, color 0.15s ease;
+  }
+
+  .pg-quick-links a:hover {
+    border-color: var(--noc-amber);
+    color: var(--noc-text);
+  }
+
+  .pg-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem 1rem;
+    min-width: 0;
+  }
+
+  .pg-server-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.55rem;
+    min-width: 0;
+    flex: 1 1 520px;
+  }
+
+  .pg-label {
+    font-size: 0.72rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--noc-text-dim);
+  }
+
+  .pg-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    min-width: 0;
+  }
+
+  .pg-preset-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.4rem 0.7rem;
+    border-radius: 0.5rem;
+    background: var(--noc-surface);
+    border: 1px solid var(--noc-border-strong);
+    color: var(--noc-text-muted);
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+  }
+
+  .pg-preset-btn code {
+    font-size: 0.74rem;
+    opacity: 0.85;
+  }
+
+  .pg-preset-btn:hover {
+    border-color: var(--noc-amber);
+    color: var(--noc-text);
+  }
+
+  .pg-preset-btn.is-active {
+    background: var(--noc-amber-soft);
+    border-color: var(--noc-amber);
+    color: var(--noc-text);
+  }
+
+  .pg-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+
+  .pg-dot-emerald {
+    background: var(--noc-emerald);
+  }
+
+  .pg-dot-amber {
+    background: var(--noc-amber);
+  }
+
+  .pg-custom-form {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    min-width: 0;
+    flex: 1 1 240px;
+    max-width: 380px;
+  }
+
+  .pg-input {
+    min-width: 0;
+    flex: 1 1 auto;
+    width: 100%;
+    padding: 0.42rem 0.65rem;
+    border-radius: 0.5rem;
+    background: var(--noc-bg);
+    border: 1px solid var(--noc-border-strong);
+    color: var(--noc-text);
+    font-size: 0.8rem;
+  }
+
+  .pg-input:focus {
+    outline: 2px solid var(--noc-amber);
+    outline-offset: 1px;
+    border-color: var(--noc-amber);
+  }
+
+  .pg-apply-btn {
+    padding: 0.42rem 0.78rem;
+    border-radius: 0.5rem;
+    background: var(--noc-amber);
+    border: 1px solid var(--noc-amber);
+    color: #090c10;
+    font-size: 0.8rem;
+    font-weight: 700;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: opacity 0.15s ease;
+  }
+
+  .pg-apply-btn:hover {
+    opacity: 0.9;
+  }
+
+  .pg-drawer-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.55rem;
+    min-width: 0;
+  }
+
+  .pg-active-pill {
+    font-size: 0.74rem;
+    padding: 0.3rem 0.6rem;
+    border-radius: 999px;
+    background: var(--noc-emerald-soft);
+    border: 1px solid var(--noc-emerald-border);
+    color: var(--noc-emerald);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pg-active-pill.is-error {
+    background: var(--noc-red-soft);
+    border-color: var(--noc-red-border);
+    color: var(--noc-red);
+  }
+
+  .pg-drawer-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.4rem 0.75rem;
+    border-radius: 0.5rem;
+    background: var(--noc-surface);
+    border: 1px solid var(--noc-border-strong);
+    color: var(--noc-text);
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color 0.15s ease;
+  }
+
+  .pg-drawer-toggle:hover {
+    border-color: var(--noc-amber);
+  }
+
+  .pg-chevron {
+    transition: transform 0.18s ease;
+  }
+
+  .pg-drawer-toggle[aria-expanded='true'] .pg-chevron {
+    transform: rotate(180deg);
+  }
+
+  .pg-drawer {
+    padding-top: 0.4rem;
+  }
+
+  .pg-drawer-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1rem;
+    min-width: 0;
+  }
+
+  .pg-snippet-card {
+    min-width: 0;
+    padding: 1rem;
+    border-radius: 0.75rem;
+    background: var(--noc-surface);
+    border: 1px solid var(--noc-border);
+    display: flex;
+    flex-direction: column;
+    gap: 0.7rem;
+  }
+
+  .pg-snippet-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.75rem;
+    min-width: 0;
+  }
+
+  .pg-snippet-title {
+    margin: 0;
+    font-size: 0.92rem;
+    font-weight: 700;
+    color: var(--noc-text);
+  }
+
+  .pg-snippet-desc {
+    margin: 0.3rem 0 0;
+    font-size: 0.8rem;
+    line-height: 1.5;
+    color: var(--noc-text-muted);
+  }
+
+  .pg-copy-btn {
+    padding: 0.28rem 0.62rem;
+    border-radius: 0.42rem;
+    background: var(--noc-bg-elevated);
+    border: 1px solid var(--noc-border-strong);
+    color: var(--noc-text-muted);
+    font-size: 0.74rem;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .pg-copy-btn:hover {
+    border-color: var(--noc-amber);
+    color: var(--noc-text);
+  }
+
+  .pg-code {
+    margin: 0;
+    padding: 0.8rem 0.9rem;
+    border-radius: 0.55rem;
+    background: var(--noc-code-bg);
+    border: 1px solid var(--noc-border);
+    color: #e2e8f0;
+    font-size: 0.76rem;
+    line-height: 1.55;
+    overflow-x: auto;
+    max-width: 100%;
+  }
+
+  .pg-scalar-shell {
+    min-height: 75vh;
+    width: 100%;
+    max-width: 100%;
+    overflow-x: clip;
+    background: var(--noc-bg);
+  }
+
+  .pg-scalar-mount {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .pg-loading {
+    padding: 3rem 1.5rem;
+    text-align: center;
+    color: var(--noc-text-muted);
+    font-size: 0.88rem;
+  }
+
+  @media (max-width: 860px) {
+    .pg-drawer-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .pg-custom-form {
+      max-width: none;
+      flex: 1 1 100%;
+    }
+  }
+</style>

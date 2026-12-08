@@ -5,17 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["reassembly"]
+reassembly = ["dep:scc"]
+
 [dependencies]
 bytes.workspace = true
-chrono.workspace = true
 compact_str.workspace = true
 encoding_rs.workspace = true
-parking_lot.workspace = true
-regex.workspace = true
-scc.workspace = true
+scc = { workspace = true, optional = true }
 serde.workspace = true
-smallvec.workspace = true
-smsg-core.workspace = true
+smsg-core = { workspace = true, default-features = false }
 thiserror.workspace = true
 
 [dev-dependencies]

@@ -27,11 +27,21 @@
       </div>
 
       <div class="noc-footer-col">
+        <h3>Tools</h3>
+        <ul>
+          <li><a href="/tools/">WASM Tools Hub</a></li>
+          <li><a href="/tools/sms-calculator/">SMS Segment Calculator</a></li>
+          <li><a href="/tools/smpp-decoder/">SMPP PDU Decoder</a></li>
+          <li><a href="/reference/api-playground/">OpenAPI 3.1 Playground</a></li>
+        </ul>
+      </div>
+
+      <div class="noc-footer-col">
         <h3>Reference</h3>
         <ul>
-          <li><a href="/reference/api-http-legacy/">Legacy HTTP API</a></li>
           <li><a href="/reference/api-rest-v2/">REST &amp; HTTP v2</a></li>
-          <li><a href="/reference/api-grpc-v2/">gRPC v2 API</a></li>
+          <li><a href="/reference/grpc-v2/">gRPC v2 Reference</a></li>
+          <li><a href="/reference/api-http-legacy/">Legacy HTTP API</a></li>
           <li><a href="/reference/smpp-status-codes/">SMPP Status Codes</a></li>
           <li><a href="/reference/smpp-tlvs/">SMPP TLV Catalog</a></li>
         </ul>
@@ -84,8 +94,8 @@
 
   .noc-footer-grid {
     display: grid;
-    grid-template-columns: minmax(0, 1.5fr) repeat(3, minmax(0, 1fr));
-    gap: 2.25rem;
+    grid-template-columns: minmax(0, 1.4fr) repeat(4, minmax(0, 1fr));
+    gap: 2rem;
     padding-bottom: 2.5rem;
     border-bottom: 1px solid var(--noc-border);
   }
@@ -160,7 +170,7 @@
     color: var(--noc-amber);
   }
 
-  @media (max-width: 860px) {
+  @media (max-width: 960px) {
     .noc-footer-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }

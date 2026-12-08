@@ -10,7 +10,7 @@ pub use config::{
 };
 pub use dlr::ClusterDlrStore;
 pub use ledger::{ClusterLedger, init_pg_ledger_schema};
-pub use log::{ClusterMessageLog, ClusterQueuePayload};
+pub use log::{ClusterMessageLog, ClusterQueuePayload, ClusterStreamLimits};
 
 use crate::error::{StoreError, StoreResult};
 use compact_str::CompactString;
@@ -59,8 +59,58 @@ impl fmt::Debug for NatsClientConfig {
     }
 }
 
+fn default_mt_stream_max_bytes() -> i64 {
+    4 * 1024 * 1024 * 1024
+}
+
+fn default_mt_stream_max_msgs() -> i64 {
+    10_000_000
+}
+
+fn default_mt_stream_max_age_secs() -> u64 {
+    7 * 86_400
+}
+
+fn default_dlq_stream_max_bytes() -> i64 {
+    2 * 1024 * 1024 * 1024
+}
+
+fn default_dlq_stream_max_msgs() -> i64 {
+    5_000_000
+}
+
+fn default_dlq_stream_max_age_secs() -> u64 {
+    30 * 86_400
+}
+
+fn default_dlr_ttl_hours() -> u64 {
+    72
+}
+
+fn default_dlr_pending_ttl_hours() -> u64 {
+    24
+}
+
+fn default_pg_max_connections() -> u32 {
+    32
+}
+
+fn redact_url_userinfo(raw: &str) -> String {
+    let Some(scheme_end) = raw.find("://") else {
+        return raw.to_owned();
+    };
+    let rest = &raw[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if let Some(at) = authority.rfind('@') {
+        format!("{}://[REDACTED]@{}", &raw[..scheme_end], &rest[at + 1..])
+    } else {
+        raw.to_owned()
+    }
+}
+
 /// Configuration for the distributed NATS JetStream + PostgreSQL cluster backend.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClusterStoreConfig {
     pub node_id: CompactString,
     pub nats_urls: Vec<String>,
@@ -71,6 +121,63 @@ pub struct ClusterStoreConfig {
     pub self_fence_secs: f64,
     pub credit_lease_chunk: Money,
     pub credit_lease_ttl_secs: u64,
+    /// Hard byte cap for the `SMSG_MT` JetStream WorkQueue stream (default: 4 GiB).
+    #[serde(default = "default_mt_stream_max_bytes")]
+    pub mt_stream_max_bytes: i64,
+    /// Hard message count cap for the `SMSG_MT` JetStream WorkQueue stream (default: 10,000,000).
+    #[serde(default = "default_mt_stream_max_msgs")]
+    pub mt_stream_max_msgs: i64,
+    /// Maximum retention age in seconds for the `SMSG_MT` stream (default: 7 days).
+    #[serde(default = "default_mt_stream_max_age_secs")]
+    pub mt_stream_max_age_secs: u64,
+    /// Hard byte cap for the `SMSG_DLQ` JetStream stream (default: 2 GiB).
+    #[serde(default = "default_dlq_stream_max_bytes")]
+    pub dlq_stream_max_bytes: i64,
+    /// Hard message count cap for the `SMSG_DLQ` JetStream stream (default: 5,000,000).
+    #[serde(default = "default_dlq_stream_max_msgs")]
+    pub dlq_stream_max_msgs: i64,
+    /// Maximum retention age in seconds for the `SMSG_DLQ` stream (default: 30 days).
+    #[serde(default = "default_dlq_stream_max_age_secs")]
+    pub dlq_stream_max_age_secs: u64,
+    /// TTL in hours for the `SMSG_DLR` KV bucket (default: 72 hours).
+    #[serde(default = "default_dlr_ttl_hours")]
+    pub dlr_ttl_hours: u64,
+    /// TTL in hours for the `SMSG_DLR_PENDING` KV bucket (default: 24 hours).
+    #[serde(default = "default_dlr_pending_ttl_hours")]
+    pub dlr_pending_ttl_hours: u64,
+    /// Maximum concurrent PostgreSQL connections in the cluster pool (default: 32).
+    #[serde(default = "default_pg_max_connections")]
+    pub pg_max_connections: u32,
+}
+
+impl fmt::Debug for ClusterStoreConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_nats: Vec<String> = self
+            .nats_urls
+            .iter()
+            .map(|u| redact_url_userinfo(u))
+            .collect();
+        f.debug_struct("ClusterStoreConfig")
+            .field("node_id", &self.node_id)
+            .field("nats_urls", &redacted_nats)
+            .field("postgres_url", &redact_url_userinfo(&self.postgres_url))
+            .field("stream_replicas", &self.stream_replicas)
+            .field("lease_ttl_secs", &self.lease_ttl_secs)
+            .field("lease_renew_secs", &self.lease_renew_secs)
+            .field("self_fence_secs", &self.self_fence_secs)
+            .field("credit_lease_chunk", &self.credit_lease_chunk)
+            .field("credit_lease_ttl_secs", &self.credit_lease_ttl_secs)
+            .field("mt_stream_max_bytes", &self.mt_stream_max_bytes)
+            .field("mt_stream_max_msgs", &self.mt_stream_max_msgs)
+            .field("mt_stream_max_age_secs", &self.mt_stream_max_age_secs)
+            .field("dlq_stream_max_bytes", &self.dlq_stream_max_bytes)
+            .field("dlq_stream_max_msgs", &self.dlq_stream_max_msgs)
+            .field("dlq_stream_max_age_secs", &self.dlq_stream_max_age_secs)
+            .field("dlr_ttl_hours", &self.dlr_ttl_hours)
+            .field("dlr_pending_ttl_hours", &self.dlr_pending_ttl_hours)
+            .field("pg_max_connections", &self.pg_max_connections)
+            .finish()
+    }
 }
 
 impl Default for ClusterStoreConfig {
@@ -85,6 +192,15 @@ impl Default for ClusterStoreConfig {
             self_fence_secs: 10.0,
             credit_lease_chunk: Money::from_micros(10_000_000),
             credit_lease_ttl_secs: 60,
+            mt_stream_max_bytes: default_mt_stream_max_bytes(),
+            mt_stream_max_msgs: default_mt_stream_max_msgs(),
+            mt_stream_max_age_secs: default_mt_stream_max_age_secs(),
+            dlq_stream_max_bytes: default_dlq_stream_max_bytes(),
+            dlq_stream_max_msgs: default_dlq_stream_max_msgs(),
+            dlq_stream_max_age_secs: default_dlq_stream_max_age_secs(),
+            dlr_ttl_hours: default_dlr_ttl_hours(),
+            dlr_pending_ttl_hours: default_dlr_pending_ttl_hours(),
+            pg_max_connections: default_pg_max_connections(),
         }
     }
 }
@@ -229,22 +345,40 @@ pub async fn connect_cluster_stores_with_nats(
     let egress_jetstream = async_nats::jetstream::new(egress_nats);
 
     let pg_pool = PgPoolOptions::new()
-        .max_connections(32)
+        .max_connections(cfg.pg_max_connections.max(1))
         .connect(&cfg.postgres_url)
         .await?;
+
+    let stream_limits = ClusterStreamLimits {
+        mt_max_bytes: cfg.mt_stream_max_bytes,
+        mt_max_msgs: cfg.mt_stream_max_msgs,
+        mt_max_age: Duration::from_secs(cfg.mt_stream_max_age_secs),
+        dlq_max_bytes: cfg.dlq_stream_max_bytes,
+        dlq_max_msgs: cfg.dlq_stream_max_msgs,
+        dlq_max_age: Duration::from_secs(cfg.dlq_stream_max_age_secs),
+    };
 
     let config_store = Arc::new(
         ClusterConfigStore::new(pg_pool.clone(), nats.clone(), cfg.node_id.clone()).await?,
     );
     let message_log = Arc::new(
-        ClusterMessageLog::new_with_egress(
+        ClusterMessageLog::new_with_egress_and_limits(
             jetstream.clone(),
             egress_jetstream,
             cfg.stream_replicas,
+            stream_limits,
         )
         .await?,
     );
-    let dlr_store = Arc::new(ClusterDlrStore::new(jetstream.clone(), cfg.stream_replicas).await?);
+    let dlr_store = Arc::new(
+        ClusterDlrStore::new_with_ttls(
+            jetstream.clone(),
+            cfg.stream_replicas,
+            cfg.dlr_ttl_hours,
+            cfg.dlr_pending_ttl_hours,
+        )
+        .await?,
+    );
     let ledger = Arc::new(
         ClusterLedger::new(
             pg_pool.clone(),

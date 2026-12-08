@@ -6,7 +6,9 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust](https://img.shields.io/badge/rust-1.100%2B%20(edition%202024)-orange.svg)](rust-toolchain.toml)
 
-**High-throughput, carrier-grade SMS gateway in Rust** — built as a client-level drop-in replacement for [Jasmin SMS Gateway](https://github.com/jookies/jasmin) with modern multi-core performance, horizontal active-active scaling, fenced High Availability, and a streaming gRPC v2 API.
+**High-throughput, carrier-grade SMS gateway in Rust** — built as a client-level drop-in replacement for [Jasmin SMS Gateway](https://github.com/jookies/jasmin) with modern multi-core performance, horizontal active-active scaling, fenced High Availability, an OpenAPI 3.1 REST `/v2` API, and a frozen gRPC v2 streaming API.
+
+**Docs & Interactive Tools:** [smsg-rs.dev](https://smsg-rs.dev) · [WASM SMS & SMPP Tools](https://smsg-rs.dev/tools/) · [OpenAPI 3.1 Playground](https://smsg-rs.dev/reference/api-playground/) · [gRPC v2 Reference](https://smsg-rs.dev/reference/grpc-v2/) · [Benchmarks](https://smsg-rs.dev/benchmarks/)
 
 > **Non-Affiliation Notice:** `smsg-rs` is an independent clean-room Rust implementation inspired by Jasmin SMS Gateway (Apache-2.0). It is not affiliated with or endorsed by Jookies LTD. See [NOTICE](NOTICE).
 
@@ -41,7 +43,7 @@
 |---|---|---|
 | **Runtime & Topology** | 7 processes (`jasmind`, `dlrlookupd`, `dlrd`, `deliversmd`, `interceptord`, `restapi`, `celery`) + RabbitMQ + Redis | **One static binary** (Tokio work-stealing + lock-free per-bind actors) |
 | **Deployment Modes** | Always requires RabbitMQ + Redis | **Standalone**: zero external deps (`fjall` WAL + SQLite). **Cluster**: NATS JetStream + PostgreSQL |
-| **Serialization & Safety** | `pickle` across queues, Redis, and config stores (RCE risk) | Strictly typed Rust binary envelopes (zero code-executing deserialization) |
+| **Serialization & Safety** | `pickle` across queues, Redis, and config stores (RCE risk) | Versioned, evolvable `prost` wire framing (`SMGW\x01`, `SMMT\x01`, `X-Smsg-Schema-Version: 1`) + `sqlx::migrate!` (zero code-executing deserialization) |
 | **Routing Engine** | Sequential `O(N)` Python `re` scanning | Lock-free compiled snapshot (`ArcSwap`): E.164 digit trie + `RegexSet` + `RoaringBitmap` (< 0.5 µs) |
 | **Throughput** | ~1.5k–5k msg/s per node | **120k msg/s** sustained 0-backlog parity (up to **254k msg/s** durable WAL ingest burst) per 8-vCPU node |
 | **High Availability** | Single-node state; SMPP client connector is a SPOF | Stateless active-active ingress, fenced KV leases, dynamic bind rebalancing, zero-`ESME_RALYBND` rolling deploys |
@@ -95,11 +97,12 @@ flowchart LR
 ## Features
 
 ### Drop-In Jasmin Compatibility & Modern APIs
-- **Legacy HTTP API (`:1401`):** `/send`, `/rate`, `/balance`, `/ping` (`smsg-rs/PONG`), and `/metrics` emitting Jasmin-compatible Prometheus metric names (`httpapi_*`, `smppsapi_*`, `smppc_*`).
-- **REST API (`:1402`):** `/ping`, `/secure/{balance,rate,send,sendbatch}` (with configurable `compat.jasmin_rest_quirks`) plus modern HTTP/2 `/v2/messages` and `/v2/messages:batch`.
-- **gRPC v2 API (`:50051`):** `tonic` service defined in [proto/smsg/v2/gateway.proto](proto/smsg/v2/gateway.proto) supporting `Ping`, `GetBalance`, `CheckRate`, `Submit`, `SubmitBatch`, and pipelined bidirectional `StreamSubmit`.
+- **Legacy HTTP API (`:1401`):** `/send`, `/rate`, `/balance`, `/ping` (`smsg-rs/PONG`), `/readyz`, and `/metrics` emitting **78 Prometheus metric families** (Jasmin-compatible `httpapi_*`, `smppsapi_*`, `smppc_*`, plus 6 lock-free latency histograms and 23 operational counters/gauges).
+- **REST & Modern HTTP v2 API (`:1402`):** Jasmin `/ping` + `/secure/{balance,rate,send,sendbatch}` alongside complete `/v2/*` (`POST /v2/messages`, `POST /v2/messages:batch`, `GET /v2/messages/{id}`, `GET /v2/balance`, `POST /v2/rate`), `Idempotency-Key` deduplication, RFC 9457 `application/problem+json` errors, revocable scoped `smsg_live_...` Bearer API keys, and self-hosted OpenAPI 3.1.0 at `/openapi.json` ([Interactive Playground](https://smsg-rs.dev/reference/api-playground/)).
+- **Frozen gRPC v2 API (`:50051`):** `tonic` service defined in [proto/smsg/v2/gateway.proto](proto/smsg/v2/gateway.proto) (guarded by [buf.yaml](buf.yaml) `buf lint` / `buf breaking` in CI) with fixed-point `int64 *_micros` billing, `Ping`, `GetBalance`, `CheckRate`, `Submit`, `SubmitBatch`, `StreamSubmit`, `GetMessageStatus`, revocable Bearer API keys, `grpc.health.v1.Health`, and `grpc.reflection.v1`.
 - **SMPP v3.4 / v5.0 Server (`:2775`, TLS `:2776`) & Client Connectors *(excl. cell `broadcast_sm`)*:** Lenient zero-copy `Bytes`-backed codec tolerating real-world carrier quirks (v3.4 `0x34` default and configurable upstream/server v5.0 `0x50` bind negotiation & `0x0600..0x0613` TLVs, USSD `ussd_service_op` / `its_session_info`, Flash Class 0, WAP Push SI, TLV-only & `message_payload` DLRs, hex↔dec ID base conversion, opt-in per-connector `auto_detect_ton_npi`), TX/RX/TRX multi-bind routing, live TLS certificate hot-reload (`POST /admin/tls/reload`, `SIGHUP`, and file-mtime watching across SMPP/HTTP/Admin/gRPC, with Helm `smppTls` & `cert-manager` support), strict state/timer enforcement, and nightly `cargo-fuzz` CI.
-- **Admin REST API (`:8991`), `smsgctl` CLI & Embedded Web UI (`/ui`):** Constant-time Bearer-authenticated CRUD + partial `PATCH` for groups, users, quotas, SMPP/HTTP connectors, filters, MT/MO routes (including route flush), webhook interceptors, live session unbind/ban, per-user/connector/SMPP server stats, opt-in CORS (`admin.cors_allowed_origins`), cluster slot visibility, dry-run route testing (`POST /admin/routes/test`), opt-in CDR `submit_log` & delivery analytics (`/admin/logs`, `/admin/analytics/{summary,daily}`), and persistent DLQ inspection/replay/purge — operable via `smsgctl` (including interactive `smsgctl shell`) or the zero-dependency full-CRUD embedded dashboard at `http://127.0.0.1:8991/ui`.
+- **Admin REST API (`:8991`), `smsgctl` CLI & Embedded Web UI (`/ui`):** Constant-time Bearer-authenticated CRUD + partial `PATCH` for groups, users, quotas, revocable `/admin/api-keys`, SMPP/HTTP connectors, filters, MT/MO routes (including route flush), webhook interceptors, live session unbind/ban, per-user/connector/SMPP server stats, opt-in CORS (`admin.cors_allowed_origins`), cluster slot visibility, dry-run route testing (`POST /admin/routes/test`), opt-in CDR `submit_log` & delivery analytics (`/admin/logs`, `/admin/analytics/{summary,daily}`), and persistent DLQ inspection/replay/purge — operable via `smsgctl` (including interactive `smsgctl shell`) or the zero-dependency full-CRUD embedded dashboard at `http://127.0.0.1:8991/ui`.
+- **Frozen `smsg.toml` Schema v1 & `smsg db migrate`:** `schema_version = 1` with `deny_unknown_fields`, canonical `tls_cert_path`/`tls_key_path`, full `[storage]`/`[wal]`/`[dlr]`/`[engine]`/`[http]`/`[grpc]`/`[cluster]` tuning knobs, checksummed `sqlx::migrate!` SQL migrations with PostgreSQL startup advisory lock, and standalone `smsg db migrate` CLI.
 
 ### Carrier-Grade Core
 - **Clean-Room 3GPP TS 23.038 Codecs:** GSM-7, UCS-2, and Latin-1 encoding with escape-pair (`0x1B`) and UTF-16 surrogate-safe segmentation (`SAR` / 8-bit `UDH` / `message_payload`) and any-order multipart MO reassembly.
@@ -238,9 +241,17 @@ curl "http://127.0.0.1:1401/send?username=demo&password=change-me&to=62812345678
 curl "http://127.0.0.1:1401/balance?username=demo&password=change-me"
 ```
 
-### REST API (`:1402`)
+### REST & Modern HTTP v2 API (`:1402`)
 
 ```bash
+# Modern HTTP v2 with revocable Bearer API key + Idempotency-Key
+curl -s -X POST http://127.0.0.1:1402/v2/messages \
+  -H "Authorization: Bearer smsg_live_0123456789ab_..." \
+  -H "Idempotency-Key: otp-req-001" \
+  -H "Content-Type: application/json" \
+  -d '{"to":"628123456789","from":"ACME","content":"Hello v2"}'
+
+# Jasmin drop-in REST API
 curl -u demo:change-me \
   -H "Content-Type: application/json" \
   -d '{"to":"628123456789","from":"ACME","content":"Hello REST"}' \
@@ -299,18 +310,20 @@ See [docs/api-reference.md](docs/api-reference.md) for complete Legacy HTTP, RES
 | [`smsg-sms`](crates/smsg-sms) | Clean-room 3GPP TS 23.038 GSM-7 / UCS-2 / Latin-1 codecs, escape/surrogate-safe splitting, DLR parsing, MO reassembly |
 | [`smsg-smpp`](crates/smsg-smpp) | Zero-copy lenient SMPP v3.4/v5.0 codec (excl. cell `broadcast_sm`), SMPP server & multi-bind client session engines, hot-reloadable TLS |
 | [`smsg-router`](crates/smsg-router) | Lock-free compiled routing table (`ArcSwap` + E.164 digit trie + `RegexSet` + `RoaringBitmap`) and 17 filter types |
-| [`smsg-store`](crates/smsg-store) | Pluggable storage backends: standalone (`fjall` rotating WAL + SQLite) and cluster (NATS JetStream + PostgreSQL) |
-| [`smsg-engine`](crates/smsg-engine) | Core 9-step MT pipeline, egress manager, DLR/MO dispatchers, SSRF-safe webhooks, fenced cluster HA coordinator |
-| [`smsg-http`](crates/smsg-http) | Legacy HTTP (`:1401`), Jasmin REST & `/v2` (`:1402`), Bearer Admin API (`:8991`), Prometheus `/metrics` |
-| [`smsg-grpc`](crates/smsg-grpc) | `tonic` gRPC v2 service (`:50051`) built from `proto/smsg/v2/gateway.proto` with `protox` |
+| [`smsg-store`](crates/smsg-store) | Pluggable storage backends: standalone (`fjall` rotating WAL + SQLite) and cluster (NATS JetStream + PostgreSQL) with versioned `prost` wire framing & `sqlx::migrate!` |
+| [`smsg-engine`](crates/smsg-engine) | Core 9-step MT pipeline, idempotency cache, revocable API keys, lock-free Prometheus histograms/telemetry, egress manager, DLR/MO dispatchers, SSRF-safe webhooks, fenced cluster HA |
+| [`smsg-http`](crates/smsg-http) | Legacy HTTP (`:1401`), Jasmin REST & complete `/v2` (`:1402`, RFC 9457, OpenAPI 3.1.0), Bearer Admin API (`:8991`), Prometheus `/metrics` (78 families) |
+| [`smsg-grpc`](crates/smsg-grpc) | Frozen `tonic` gRPC v2 service (`:50051`) built from `proto/smsg/v2/gateway.proto` with `protox`, `grpc.health.v1`, and `grpc.reflection.v1` |
 | [`smsg-sim`](crates/smsg-sim) | High-speed in-tree SMPP SMSC simulator, ESME/HTTP/gRPC load generators, and webhook sink |
-| [`smsg`](crates/smsg) | Unified binary CLI (`run`, `sim`, `migrate`, `config`, `user`) |
+| [`smsg-wasm`](crates/smsg-wasm) | WebAssembly (`wasm32`) codec bindings powering the client-side SMS Segment Inspector & SMPP PDU Decoder at [smsg-rs.dev/tools](https://smsg-rs.dev/tools/) |
+| [`smsg`](crates/smsg) | Unified binary CLI (`run`, `sim`, `config`, `db`, `migrate`, `user`, `ctl`) + standalone `smsgctl` binary |
 
 ---
 
 ## Documentation
 
-- [Public Roadmap](ROADMAP.md) — Milestone plan from `v0.5.3` through `v1.0.0` LTS, Stability Contract preview, and explicit non-goals
+- [Documentation Site (`smsg-rs.dev`)](https://smsg-rs.dev) — Full guides, [OpenAPI 3.1 Playground](https://smsg-rs.dev/reference/api-playground/), [Browser WASM Tools](https://smsg-rs.dev/tools/), [gRPC v2 Reference](https://smsg-rs.dev/reference/grpc-v2/), and [`/llms.txt`](https://smsg-rs.dev/llms.txt)
+- [Public Roadmap](ROADMAP.md) — Milestone plan from `v0.6.0` through `v1.0.0` LTS, Stability Contract preview, and explicit non-goals
 - [Changelog](CHANGELOG.md) — Release history and unreleased changes
 - [Architecture & Design](docs/architecture.md) — MT pipeline, storage engines, DLR rendezvous, and Jasmin bugs fixed by design
 - [API Reference](docs/api-reference.md) — Legacy HTTP, REST, HTTP `/v2`, gRPC v2, SMPP, and Admin APIs

@@ -1,0 +1,1815 @@
+---
+import '../../styles/custom.css';
+import SiteNav from '../../components/SiteNav.astro';
+import SiteFooter from '../../components/SiteFooter.astro';
+
+const siteUrl = (import.meta.env.SITE || 'https://smsg-rs.dev').replace(/\/$/, '');
+const pageTitle = 'SMS Segment, Cost & Trap Inspector (Rust/WASM) — smsg-rs';
+const pageDesc =
+  '100% client-side Rust/WASM SMS segment calculator, Unicode cost-bomb detector, 3GPP TS 23.038 NLI shift optimizer, UDH/SAR/payload hex inspector, bulk cost calculator, and TON/NPI address validator.';
+
+const defaultSms =
+  'Your verification code is 482910 — don’t share it with anyone. Valid for 5 minutes.';
+---
+
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{pageTitle}</title>
+    <meta name="description" content={pageDesc} />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="canonical" href={`${siteUrl}/tools/sms-calculator/`} />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={pageTitle} />
+    <meta property="og:description" content={pageDesc} />
+    <meta property="og:image" content={`${siteUrl}/og-card.svg`} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#090C10" />
+    <script is:inline>
+      (function () {
+        const saved = localStorage.getItem('starlight-theme');
+        document.documentElement.dataset.theme = saved === 'light' ? 'light' : 'dark';
+      })();
+    </script>
+  </head>
+  <body class="noc-page">
+    <SiteNav active="tools" />
+
+    <main>
+      <section class="calc-hero noc-grid-bg">
+        <div class="noc-container">
+          <div class="calc-breadcrumb noc-mono">
+            <a href="/tools/">Tools</a>
+            <span aria-hidden="true">/</span>
+            <span>SMS Calculator</span>
+            <span class="calc-sep" aria-hidden="true">·</span>
+            <a href="/tools/smpp-decoder/" class="calc-switch-link">Switch to SMPP Decoder →</a>
+          </div>
+
+          <div class="calc-hero-row">
+            <div class="calc-hero-copy">
+              <span class="noc-kicker">3GPP TS 23.038 · smsg-sms + smsg-core</span>
+              <h1 class="calc-title">SMS Segment, Cost &amp; Trap Inspector</h1>
+              <p class="calc-lead">
+                Spot invisible UCS-2 cost bombs, test 3GPP National Language Shift tables, inspect
+                exact UDH/SAR/<code>message_payload</code> wire hex, model carrier spend, and
+                validate SMPP TON/NPI addresses — 100% locally in WebAssembly.
+              </p>
+            </div>
+
+            <div class="calc-engine-pill noc-mono" id="wasm-status-pill" data-state="loading">
+              <span class="calc-status-dot"></span>
+              <span id="wasm-status-text">Loading Rust/WASM…</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="calc-workspace">
+        <div class="noc-container calc-stack">
+          <!-- Primary Stats Bar -->
+          <div class="calc-stats-grid" aria-live="polite">
+            <div class="calc-stat noc-card">
+              <span class="calc-stat-label">Encoding</span>
+              <span class="calc-stat-val noc-mono" id="stat-encoding">—</span>
+              <span class="calc-stat-sub noc-mono" id="stat-nli-sub">NLI: Default</span>
+            </div>
+            <div class="calc-stat noc-card">
+              <span class="calc-stat-label">Data Coding</span>
+              <span class="calc-stat-val noc-mono" id="stat-dcs">0x00</span>
+              <span class="calc-stat-sub noc-mono" id="stat-dcs-sub">SMPP DCS</span>
+            </div>
+            <div class="calc-stat noc-card">
+              <span class="calc-stat-label">Characters</span>
+              <span class="calc-stat-val noc-mono" id="stat-chars">0</span>
+              <span class="calc-stat-sub noc-mono" id="stat-chars-sub">Unicode scalars</span>
+            </div>
+            <div class="calc-stat noc-card">
+              <span class="calc-stat-label" id="stat-units-label">Septets</span>
+              <span class="calc-stat-val noc-mono" id="stat-units">0</span>
+              <span class="calc-stat-sub noc-mono" id="stat-limits-sub">160 / 153 limit</span>
+            </div>
+            <div class="calc-stat noc-card">
+              <span class="calc-stat-label">Segments</span>
+              <span class="calc-stat-val noc-mono" id="stat-segments">0 parts</span>
+              <span class="calc-stat-sub noc-mono" id="stat-pdus-sub">0 PDUs</span>
+            </div>
+            <div class="calc-stat noc-card">
+              <span class="calc-stat-label">Remaining</span>
+              <span class="calc-stat-val noc-mono" id="stat-remaining">160</span>
+              <span class="calc-stat-sub noc-mono" id="stat-remaining-sub">in current segment</span>
+            </div>
+          </div>
+
+          <!-- Composer + Controls Grid -->
+          <div class="calc-main-grid">
+            <!-- Left column: Composer + Visual Character Map + Cost Bombs -->
+            <div class="calc-col">
+              <div class="calc-panel noc-card">
+                <div class="calc-panel-head">
+                  <label for="sms-composer" class="calc-panel-title">SMS Payload Composer</label>
+                  <button type="button" id="btn-clear-sms" class="calc-ghost-btn noc-mono">
+                    Clear
+                  </button>
+                </div>
+
+                <div class="calc-presets" role="group" aria-label="1-click message presets">
+                  <button type="button" class="calc-preset-btn is-active" data-sms-preset="otp_trap">
+                    OTP Cost Trap
+                  </button>
+                  <button type="button" class="calc-preset-btn" data-sms-preset="turkish_nli">
+                    Turkish NLI Savings
+                  </button>
+                  <button type="button" class="calc-preset-btn" data-sms-preset="multipart_gsm7">
+                    Multipart GSM-7 (3 parts)
+                  </button>
+                  <button type="button" class="calc-preset-btn" data-sms-preset="extended_gsm7">
+                    Extended GSM-7 (€ [ ] &#123; &#125; ~ ^)
+                  </button>
+                  <button type="button" class="calc-preset-btn" data-sms-preset="emoji_ucs2">
+                    Emoji UCS-2
+                  </button>
+                </div>
+
+                <textarea
+                  id="sms-composer"
+                  class="calc-textarea noc-mono"
+                  rows="5"
+                  spellcheck="false"
+                  placeholder="Type or paste an SMS message to inspect encoding, segments, cost bombs, and exact SMPP wire hex…"
+                >{defaultSms}</textarea>
+
+                <!-- Encoding, NLI & Split Method Controls -->
+                <div class="calc-controls-grid">
+                  <div class="calc-control">
+                    <label for="opt-encoding" class="calc-control-label">Encoding Mode</label>
+                    <select id="opt-encoding" class="calc-select noc-mono">
+                      <option value="auto" selected>Auto (GSM-7 → UCS-2)</option>
+                      <option value="gsm7">Force GSM-7 (Lossy)</option>
+                      <option value="ucs2">Force UCS-2 (0x08)</option>
+                    </select>
+                  </div>
+
+                  <div class="calc-control">
+                    <label for="opt-nli" class="calc-control-label">3GPP NLI Shift Table</label>
+                    <select id="opt-nli" class="calc-select noc-mono">
+                      <option value="none" selected>None (Default 0x00)</option>
+                      <option value="auto">Auto (Optimal NLI)</option>
+                      <option value="turkish">Turkish (0x01)</option>
+                      <option value="spanish">Spanish (0x02 Single)</option>
+                      <option value="portuguese">Portuguese (0x03)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="calc-split-row">
+                  <span class="calc-control-label">Multipart Split Method</span>
+                  <div class="calc-segmented" role="radiogroup" aria-label="Multipart split method">
+                    <button type="button" class="calc-seg-btn is-active" data-split-method="udh8" aria-pressed="true">
+                      UDH 8-bit
+                    </button>
+                    <button type="button" class="calc-seg-btn" data-split-method="udh16" aria-pressed="false">
+                      UDH 16-bit
+                    </button>
+                    <button type="button" class="calc-seg-btn" data-split-method="sar" aria-pressed="false">
+                      SAR TLVs
+                    </button>
+                    <button type="button" class="calc-seg-btn" data-split-method="payload" aria-pressed="false">
+                      message_payload 0x0424
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Auto NLI Savings Banner (conditionally visible) -->
+              <div id="nli-banner" class="calc-banner calc-banner-sky noc-card" hidden>
+                <div class="calc-banner-body">
+                  <div class="calc-banner-title">
+                    <span class="noc-pill noc-pill-emerald">3GPP NLI Opportunity</span>
+                    <strong id="nli-banner-headline">Turkish NLI saves segments</strong>
+                  </div>
+                  <p id="nli-banner-desc" class="calc-banner-desc"></p>
+                  <div class="calc-banner-meta noc-mono" id="nli-banner-udh"></div>
+                </div>
+                <button type="button" id="btn-apply-nli" class="noc-btn noc-btn-secondary calc-action-btn">
+                  Enable NLI
+                </button>
+              </div>
+
+              <!-- Sanitize / Status Banner -->
+              <div id="sanitize-banner" class="calc-banner calc-banner-red noc-card">
+                <div class="calc-banner-body">
+                  <div class="calc-banner-title">
+                    <strong id="sanitize-headline">Analyzing payload…</strong>
+                    <span id="sanitize-delta-badge" class="noc-pill noc-pill-amber" hidden></span>
+                  </div>
+                  <p id="sanitize-desc" class="calc-banner-desc"></p>
+                </div>
+                <button type="button" id="btn-sanitize" class="noc-btn noc-btn-primary calc-action-btn" hidden>
+                  Sanitize to GSM-7
+                </button>
+              </div>
+
+              <!-- Visual Character Map & Cost-Bomb Inspector -->
+              <div class="calc-panel noc-card">
+                <div class="calc-panel-head">
+                  <span class="calc-panel-title">Visual Character Map &amp; Cost-Bomb Inspector</span>
+                  <div class="calc-legend noc-mono">
+                    <span class="calc-legend-item"><i class="sw sw-red"></i>UCS-2 Trap</span>
+                    <span class="calc-legend-item"><i class="sw sw-sky"></i>GSM-7 Ext (2 septets)</span>
+                  </div>
+                </div>
+
+                <div id="char-map" class="calc-char-map noc-mono" aria-live="polite"></div>
+
+                <div id="bombs-section" class="calc-subblock" hidden>
+                  <div class="calc-subblock-head">
+                    <span class="calc-subblock-title">Detected Cost-Bomb Characters</span>
+                    <span class="noc-mono calc-dim" id="bombs-count-label">0 traps</span>
+                  </div>
+                  <div class="calc-table-wrap">
+                    <table class="calc-table">
+                      <thead>
+                        <tr>
+                          <th>Char</th>
+                          <th>Codepoint</th>
+                          <th>Index</th>
+                          <th>Reason</th>
+                          <th>GSM-7 Fix</th>
+                        </tr>
+                      </thead>
+                      <tbody id="bombs-tbody"></tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div id="ext-section" class="calc-subblock" hidden>
+                  <div class="calc-subblock-head">
+                    <span class="calc-subblock-title">Extended GSM-7 Characters (0x1B Prefix · 2 Septets)</span>
+                    <span class="noc-mono calc-dim" id="ext-count-label">0 ext</span>
+                  </div>
+                  <div id="ext-chips" class="calc-ext-chips noc-mono"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right column: Bulk Cost Calculator + TON/NPI Address Inspector -->
+            <div class="calc-col">
+              <!-- Bulk Monthly Spend & Savings Calculator -->
+              <div class="calc-panel noc-card">
+                <div class="calc-panel-head">
+                  <span class="calc-panel-title">Bulk Monthly Spend &amp; Savings</span>
+                  <span class="noc-pill noc-pill-amber">Carrier Billing</span>
+                </div>
+
+                <div class="calc-cost-inputs">
+                  <div class="calc-control">
+                    <label for="cost-per-seg" class="calc-control-label">Cost / Segment (USD)</label>
+                    <input
+                      id="cost-per-seg"
+                      type="number"
+                      class="calc-input noc-mono"
+                      min="0"
+                      step="0.0005"
+                      value="0.0075"
+                    />
+                  </div>
+                  <div class="calc-control">
+                    <label for="monthly-vol" class="calc-control-label">Monthly SMS Volume</label>
+                    <input
+                      id="monthly-vol"
+                      type="number"
+                      class="calc-input noc-mono"
+                      min="0"
+                      step="10000"
+                      value="1000000"
+                    />
+                  </div>
+                </div>
+
+                <div class="calc-vol-presets noc-mono">
+                  <span>Quick volume:</span>
+                  <button type="button" class="calc-mini-btn" data-vol="100000">100K</button>
+                  <button type="button" class="calc-mini-btn is-active" data-vol="1000000">1M</button>
+                  <button type="button" class="calc-mini-btn" data-vol="10000000">10M</button>
+                  <button type="button" class="calc-mini-btn" data-vol="50000000">50M</button>
+                </div>
+
+                <div class="calc-cost-grid">
+                  <div class="calc-cost-box">
+                    <span class="calc-cost-label">Per-Message Cost</span>
+                    <span class="calc-cost-val noc-mono" id="cost-per-msg">$0.0000</span>
+                  </div>
+                  <div class="calc-cost-box">
+                    <span class="calc-cost-label">Current Monthly</span>
+                    <span class="calc-cost-val noc-mono" id="cost-monthly">$0.00</span>
+                  </div>
+                  <div class="calc-cost-box">
+                    <span class="calc-cost-label">Sanitized Monthly</span>
+                    <span class="calc-cost-val noc-mono" id="cost-sanitized">$0.00</span>
+                  </div>
+                  <div class="calc-cost-box calc-cost-savings" id="cost-savings-box">
+                    <span class="calc-cost-label">Monthly Savings</span>
+                    <span class="calc-cost-val noc-mono" id="cost-savings">$0.00</span>
+                    <span class="calc-cost-sub noc-mono" id="cost-annual">$0/yr</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- TON / NPI Address Inspector -->
+              <div class="calc-panel noc-card">
+                <div class="calc-panel-head">
+                  <label for="addr-input" class="calc-panel-title">TON / NPI Address Inspector</label>
+                  <span class="noc-pill">smsg-core</span>
+                </div>
+                <p class="calc-panel-hint">
+                  Runs real <code>smsg_core::connector::detect_ton_npi</code> and SMPP v3.4 wire
+                  validation rules for sender IDs and E.164 recipients.
+                </p>
+
+                <div class="calc-addr-samples noc-mono">
+                  <button type="button" class="calc-mini-btn is-active" data-addr="+6281234567890">+6281234567890</button>
+                  <button type="button" class="calc-mini-btn" data-addr="SMSGOTP">SMSGOTP</button>
+                  <button type="button" class="calc-mini-btn" data-addr="8888">8888</button>
+                  <button type="button" class="calc-mini-btn" data-addr="08123456789">08123456789</button>
+                  <button type="button" class="calc-mini-btn" data-addr="TOO-LONG-SENDER-ID">Invalid Alpha</button>
+                </div>
+
+                <input
+                  id="addr-input"
+                  type="text"
+                  class="calc-input noc-mono"
+                  value="+6281234567890"
+                  spellcheck="false"
+                  placeholder="Enter +E.164, alphanumeric Sender ID, or short code…"
+                />
+
+                <div class="calc-addr-grid" id="addr-result">
+                  <div class="calc-addr-cell">
+                    <span class="calc-addr-label">TON</span>
+                    <span class="calc-addr-val noc-mono" id="addr-ton">—</span>
+                  </div>
+                  <div class="calc-addr-cell">
+                    <span class="calc-addr-label">NPI</span>
+                    <span class="calc-addr-val noc-mono" id="addr-npi">—</span>
+                  </div>
+                  <div class="calc-addr-cell">
+                    <span class="calc-addr-label">Wire Address</span>
+                    <span class="calc-addr-val noc-mono" id="addr-wire">—</span>
+                  </div>
+                  <div class="calc-addr-cell">
+                    <span class="calc-addr-label">Address Type</span>
+                    <span class="calc-addr-val noc-mono" id="addr-type">—</span>
+                  </div>
+                </div>
+
+                <div class="calc-addr-badges noc-mono" id="addr-badges"></div>
+                <ul class="calc-addr-warnings" id="addr-warnings" hidden></ul>
+              </div>
+            </div>
+          </div>
+
+          <!-- Per-Segment Wire Breakdown -->
+          <div class="calc-panel noc-card">
+            <div class="calc-panel-head">
+              <div>
+                <span class="calc-panel-title">Per-Segment Breakdown &amp; Wire Hex</span>
+                <p class="calc-panel-hint" id="segments-subtitle">
+                  Exact PDU segmentation produced by <code>smsg_sms::split_sms</code>.
+                </p>
+              </div>
+              <span class="noc-pill noc-mono" id="segments-method-pill">UDH 8-bit</span>
+            </div>
+
+            <div id="segments-list" class="calc-segments-grid"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <SiteFooter />
+  </body>
+</html>
+
+<style>
+  .calc-hero {
+    padding-block: 2.5rem 2rem;
+    border-bottom: 1px solid var(--noc-border);
+  }
+
+  .calc-breadcrumb {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    font-size: 0.78rem;
+    color: var(--noc-text-dim);
+    margin-bottom: 0.85rem;
+  }
+
+  .calc-breadcrumb a {
+    color: var(--noc-text-muted);
+    text-decoration: none;
+  }
+
+  .calc-breadcrumb a:hover {
+    color: var(--noc-amber);
+  }
+
+  .calc-sep {
+    opacity: 0.5;
+  }
+
+  .calc-switch-link {
+    color: var(--noc-amber) !important;
+    font-weight: 600;
+  }
+
+  .calc-hero-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1.25rem;
+    flex-wrap: wrap;
+  }
+
+  .calc-hero-copy {
+    min-width: 0;
+    flex: 1 1 520px;
+  }
+
+  .calc-title {
+    margin: 0 0 0.6rem;
+    font-size: clamp(1.7rem, 3.2vw, 2.45rem);
+    line-height: 1.15;
+    letter-spacing: -0.025em;
+    font-weight: 800;
+    color: var(--noc-text);
+  }
+
+  .calc-lead {
+    margin: 0;
+    font-size: 0.98rem;
+    color: var(--noc-text-muted);
+    max-width: 740px;
+  }
+
+  .calc-lead code,
+  .calc-panel-hint code {
+    font-family: var(--sl-font-mono);
+    font-size: 0.86em;
+    padding: 0.08rem 0.32rem;
+    border-radius: 0.3rem;
+    background: var(--noc-surface-2);
+    border: 1px solid var(--noc-border);
+    color: var(--noc-text);
+  }
+
+  .calc-engine-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.42rem 0.78rem;
+    border-radius: 999px;
+    font-size: 0.76rem;
+    font-weight: 600;
+    background: var(--noc-surface);
+    border: 1px solid var(--noc-border-strong);
+    color: var(--noc-text-muted);
+    flex-shrink: 0;
+  }
+
+  .calc-engine-pill[data-state='ready'] {
+    background: var(--noc-emerald-soft);
+    border-color: var(--noc-emerald-border);
+    color: var(--noc-emerald);
+  }
+
+  .calc-engine-pill[data-state='error'] {
+    background: var(--noc-red-soft);
+    border-color: var(--noc-red-border);
+    color: var(--noc-red);
+  }
+
+  .calc-status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--noc-amber);
+  }
+
+  .calc-engine-pill[data-state='ready'] .calc-status-dot {
+    background: var(--noc-emerald);
+  }
+
+  .calc-engine-pill[data-state='error'] .calc-status-dot {
+    background: var(--noc-red);
+  }
+
+  .calc-workspace {
+    padding-block: 1.75rem 4rem;
+  }
+
+  .calc-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 1.25rem;
+  }
+
+  /* 6-card live stats bar */
+  .calc-stats-grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 0.75rem;
+  }
+
+  .calc-stat {
+    min-width: 0;
+    padding: 0.85rem 0.95rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    box-shadow: none;
+  }
+
+  .calc-stat-label {
+    font-size: 0.7rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--noc-text-dim);
+  }
+
+  .calc-stat-val {
+    font-size: 1.08rem;
+    font-weight: 700;
+    color: var(--noc-text);
+    overflow-wrap: anywhere;
+  }
+
+  .calc-stat-val.is-ucs2 {
+    color: var(--noc-red);
+  }
+
+  .calc-stat-val.is-gsm7 {
+    color: var(--noc-emerald);
+  }
+
+  .calc-stat-val.is-amber {
+    color: var(--noc-amber);
+  }
+
+  .calc-stat-sub {
+    font-size: 0.72rem;
+    color: var(--noc-text-dim);
+    overflow-wrap: anywhere;
+  }
+
+  /* 2-column workspace */
+  .calc-main-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+    gap: 1.25rem;
+    align-items: start;
+  }
+
+  .calc-col {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1.25rem;
+  }
+
+  .calc-panel {
+    min-width: 0;
+    padding: 1.15rem 1.25rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+    box-shadow: none;
+  }
+
+  .calc-panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  .calc-panel-title {
+    font-size: 0.86rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--noc-text);
+  }
+
+  .calc-panel-hint {
+    margin: 0.2rem 0 0;
+    font-size: 0.84rem;
+    color: var(--noc-text-muted);
+  }
+
+  .calc-ghost-btn {
+    padding: 0.24rem 0.6rem;
+    border-radius: 0.4rem;
+    background: transparent;
+    border: 1px solid var(--noc-border-strong);
+    color: var(--noc-text-muted);
+    font-size: 0.74rem;
+    cursor: pointer;
+  }
+
+  .calc-ghost-btn:hover {
+    border-color: var(--noc-amber);
+    color: var(--noc-text);
+  }
+
+  .calc-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+
+  .calc-preset-btn {
+    padding: 0.34rem 0.68rem;
+    border-radius: 0.45rem;
+    border: 1px solid var(--noc-border-strong);
+    background: var(--noc-bg-elevated);
+    color: var(--noc-text-muted);
+    font-size: 0.76rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+  }
+
+  .calc-preset-btn:hover {
+    border-color: var(--noc-amber);
+    color: var(--noc-text);
+  }
+
+  .calc-preset-btn.is-active {
+    background: var(--noc-amber-soft);
+    border-color: var(--noc-amber-border);
+    color: var(--noc-amber);
+  }
+
+  .calc-textarea {
+    width: 100%;
+    min-width: 0;
+    padding: 0.8rem 0.9rem;
+    border-radius: 0.6rem;
+    border: 1px solid var(--noc-border-strong);
+    background: var(--noc-bg);
+    color: var(--noc-text);
+    font-size: 0.9rem;
+    line-height: 1.55;
+    resize: vertical;
+  }
+
+  .calc-textarea:focus,
+  .calc-select:focus,
+  .calc-input:focus {
+    outline: none;
+    border-color: var(--noc-amber);
+  }
+
+  .calc-controls-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.85rem;
+  }
+
+  .calc-control {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+
+  .calc-control-label {
+    font-size: 0.72rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--noc-text-dim);
+  }
+
+  .calc-select,
+  .calc-input {
+    width: 100%;
+    min-width: 0;
+    padding: 0.52rem 0.7rem;
+    border-radius: 0.5rem;
+    border: 1px solid var(--noc-border-strong);
+    background: var(--noc-bg);
+    color: var(--noc-text);
+    font-size: 0.84rem;
+  }
+
+  .calc-split-row {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+  }
+
+  .calc-segmented {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0.35rem;
+  }
+
+  .calc-seg-btn {
+    min-width: 0;
+    padding: 0.45rem 0.5rem;
+    border-radius: 0.45rem;
+    border: 1px solid var(--noc-border);
+    background: var(--noc-bg);
+    color: var(--noc-text-muted);
+    font-family: var(--sl-font-mono);
+    font-size: 0.74rem;
+    font-weight: 600;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .calc-seg-btn:hover {
+    border-color: var(--noc-border-strong);
+    color: var(--noc-text);
+  }
+
+  .calc-seg-btn.is-active {
+    background: var(--noc-amber-soft);
+    border-color: var(--noc-amber-border);
+    color: var(--noc-amber);
+  }
+
+  /* Banners */
+  .calc-banner {
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.85rem 1rem;
+    padding: 0.95rem 1.15rem;
+    box-shadow: none;
+  }
+
+  .calc-banner[hidden] {
+    display: none;
+  }
+
+  .calc-banner-red {
+    background: var(--noc-red-soft);
+    border-color: var(--noc-red-border);
+  }
+
+  .calc-banner-emerald {
+    background: var(--noc-emerald-soft);
+    border-color: var(--noc-emerald-border);
+  }
+
+  .calc-banner-sky {
+    background: color-mix(in srgb, var(--noc-sky) 12%, var(--noc-surface));
+    border-color: color-mix(in srgb, var(--noc-sky) 38%, transparent);
+  }
+
+  .calc-banner-body {
+    min-width: 0;
+    flex: 1 1 260px;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+
+  .calc-banner-title {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    font-size: 0.9rem;
+    color: var(--noc-text);
+  }
+
+  .calc-banner-desc {
+    margin: 0;
+    font-size: 0.84rem;
+    color: var(--noc-text-muted);
+    line-height: 1.5;
+  }
+
+  .calc-banner-meta {
+    font-size: 0.74rem;
+    color: var(--noc-text-dim);
+    overflow-wrap: anywhere;
+  }
+
+  .calc-action-btn {
+    flex-shrink: 0;
+    padding: 0.52rem 0.9rem;
+    font-size: 0.82rem;
+    white-space: nowrap;
+  }
+
+  .calc-action-btn[hidden] {
+    display: none;
+  }
+
+  /* Character map */
+  .calc-legend {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    font-size: 0.72rem;
+    color: var(--noc-text-dim);
+  }
+
+  .calc-legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+
+  .sw {
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    border-radius: 2px;
+  }
+
+  .sw-red {
+    background: var(--noc-red);
+  }
+
+  .sw-sky {
+    background: var(--noc-sky);
+  }
+
+  .calc-char-map {
+    padding: 0.85rem 0.95rem;
+    border-radius: 0.6rem;
+    border: 1px solid var(--noc-border);
+    background: var(--noc-bg);
+    font-size: 0.88rem;
+    line-height: 1.85;
+    white-space: pre-wrap;
+    word-break: break-word;
+    min-height: 3.2rem;
+  }
+
+  .calc-char-map :global(.cm-bomb) {
+    display: inline-block;
+    padding: 0.02rem 0.3rem;
+    margin: 0 0.06rem;
+    border-radius: 0.3rem;
+    background: var(--noc-red-soft);
+    border: 1px solid var(--noc-red-border);
+    color: #fca5a5;
+    font-weight: 700;
+  }
+
+  :global([data-theme='light']) .calc-char-map :global(.cm-bomb) {
+    color: #b91c1c;
+  }
+
+  .calc-char-map :global(.cm-ext) {
+    display: inline-block;
+    padding: 0.02rem 0.28rem;
+    margin: 0 0.05rem;
+    border-radius: 0.3rem;
+    background: color-mix(in srgb, var(--noc-sky) 16%, transparent);
+    border: 1px solid color-mix(in srgb, var(--noc-sky) 42%, transparent);
+    color: var(--noc-sky);
+    font-weight: 700;
+  }
+
+  .calc-subblock {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    padding-top: 0.5rem;
+    border-top: 1px solid var(--noc-border);
+  }
+
+  .calc-subblock[hidden] {
+    display: none;
+  }
+
+  .calc-subblock-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    font-size: 0.78rem;
+  }
+
+  .calc-subblock-title {
+    font-weight: 700;
+    color: var(--noc-text);
+  }
+
+  .calc-dim {
+    color: var(--noc-text-dim);
+  }
+
+  .calc-table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border-radius: 0.55rem;
+    border: 1px solid var(--noc-border);
+  }
+
+  .calc-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.8rem;
+  }
+
+  .calc-table th,
+  .calc-table td {
+    text-align: left;
+    padding: 0.5rem 0.65rem;
+    border-bottom: 1px solid var(--noc-border);
+    vertical-align: top;
+  }
+
+  .calc-table th {
+    background: var(--noc-bg-elevated);
+    font-family: var(--sl-font-mono);
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--noc-text-dim);
+    white-space: nowrap;
+  }
+
+  .calc-table tbody tr:last-child td {
+    border-bottom: none;
+  }
+
+  .calc-ext-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    font-size: 0.76rem;
+  }
+
+  .calc-ext-chips :global(.ext-chip) {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.25rem 0.5rem;
+    border-radius: 0.4rem;
+    background: var(--noc-bg);
+    border: 1px solid var(--noc-border-strong);
+    color: var(--noc-text);
+  }
+
+  .calc-ext-chips :global(.ext-chip strong) {
+    color: var(--noc-sky);
+  }
+
+  /* Cost calculator */
+  .calc-cost-inputs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.75rem;
+  }
+
+  .calc-vol-presets,
+  .calc-addr-samples {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    font-size: 0.74rem;
+    color: var(--noc-text-dim);
+  }
+
+  .calc-mini-btn {
+    padding: 0.2rem 0.5rem;
+    border-radius: 0.35rem;
+    border: 1px solid var(--noc-border);
+    background: var(--noc-bg);
+    color: var(--noc-text-muted);
+    font-family: var(--sl-font-mono);
+    font-size: 0.72rem;
+    cursor: pointer;
+  }
+
+  .calc-mini-btn:hover {
+    border-color: var(--noc-amber);
+    color: var(--noc-text);
+  }
+
+  .calc-mini-btn.is-active {
+    background: var(--noc-amber-soft);
+    border-color: var(--noc-amber-border);
+    color: var(--noc-amber);
+  }
+
+  .calc-cost-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.65rem;
+  }
+
+  .calc-cost-box {
+    min-width: 0;
+    padding: 0.72rem 0.85rem;
+    border-radius: 0.6rem;
+    background: var(--noc-bg);
+    border: 1px solid var(--noc-border);
+    display: flex;
+    flex-direction: column;
+    gap: 0.18rem;
+  }
+
+  .calc-cost-savings.has-savings {
+    background: var(--noc-emerald-soft);
+    border-color: var(--noc-emerald-border);
+  }
+
+  .calc-cost-label {
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--noc-text-dim);
+  }
+
+  .calc-cost-val {
+    font-size: 1.05rem;
+    font-weight: 700;
+    color: var(--noc-text);
+    overflow-wrap: anywhere;
+  }
+
+  .calc-cost-savings.has-savings .calc-cost-val {
+    color: var(--noc-emerald);
+  }
+
+  .calc-cost-sub {
+    font-size: 0.72rem;
+    color: var(--noc-text-dim);
+  }
+
+  /* TON/NPI inspector */
+  .calc-addr-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.6rem;
+  }
+
+  .calc-addr-cell {
+    min-width: 0;
+    padding: 0.6rem 0.75rem;
+    border-radius: 0.55rem;
+    background: var(--noc-bg);
+    border: 1px solid var(--noc-border);
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+  }
+
+  .calc-addr-label {
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--noc-text-dim);
+  }
+
+  .calc-addr-val {
+    font-size: 0.84rem;
+    font-weight: 700;
+    color: var(--noc-text);
+    overflow-wrap: anywhere;
+  }
+
+  .calc-addr-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    font-size: 0.72rem;
+  }
+
+  .calc-addr-warnings {
+    margin: 0;
+    padding: 0.7rem 0.85rem 0.7rem 1.45rem;
+    border-radius: 0.55rem;
+    background: var(--noc-amber-soft);
+    border: 1px solid var(--noc-amber-border);
+    color: var(--noc-text);
+    font-size: 0.8rem;
+    line-height: 1.5;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+
+  .calc-addr-warnings[hidden] {
+    display: none;
+  }
+
+  /* Segment cards */
+  .calc-segments-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+    gap: 0.9rem;
+  }
+
+  .calc-segments-grid :global(.seg-card) {
+    min-width: 0;
+    padding: 0.95rem 1rem;
+    border-radius: 0.7rem;
+    background: var(--noc-bg);
+    border: 1px solid var(--noc-border);
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+  }
+
+  .calc-segments-grid :global(.seg-head) {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    font-size: 0.78rem;
+  }
+
+  .calc-segments-grid :global(.seg-title) {
+    font-weight: 700;
+    color: var(--noc-amber);
+  }
+
+  .calc-segments-grid :global(.seg-meta) {
+    color: var(--noc-text-dim);
+    font-size: 0.73rem;
+  }
+
+  .calc-segments-grid :global(.seg-text) {
+    padding: 0.6rem 0.72rem;
+    border-radius: 0.48rem;
+    background: var(--noc-surface);
+    border: 1px solid var(--noc-border);
+    font-size: 0.82rem;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--noc-text);
+  }
+
+  .calc-segments-grid :global(.seg-hex-row) {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+
+  .calc-segments-grid :global(.seg-hex-head) {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--noc-text-dim);
+  }
+
+  .calc-segments-grid :global(.seg-hex-val) {
+    padding: 0.45rem 0.6rem;
+    border-radius: 0.42rem;
+    background: var(--noc-code-bg);
+    color: #e2e8f0;
+    border: 1px solid #1e293b;
+    font-size: 0.74rem;
+    line-height: 1.5;
+    word-break: break-all;
+    max-height: 5.5rem;
+    overflow-y: auto;
+  }
+
+  .calc-segments-grid :global(.seg-copy-btn) {
+    padding: 0.14rem 0.45rem;
+    border-radius: 0.32rem;
+    background: var(--noc-surface);
+    border: 1px solid var(--noc-border-strong);
+    color: var(--noc-text-muted);
+    font-family: var(--sl-font-mono);
+    font-size: 0.68rem;
+    cursor: pointer;
+  }
+
+  .calc-segments-grid :global(.seg-copy-btn:hover) {
+    border-color: var(--noc-amber);
+    color: var(--noc-amber);
+  }
+
+  .calc-segments-grid :global(.seg-empty) {
+    color: var(--noc-text-dim);
+    font-size: 0.86rem;
+    padding: 1rem 0;
+  }
+
+  @media (max-width: 1024px) {
+    .calc-stats-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .calc-main-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  @media (max-width: 600px) {
+    .calc-stats-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .calc-controls-grid,
+    .calc-cost-inputs,
+    .calc-cost-grid,
+    .calc-addr-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .calc-segmented {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .calc-banner {
+      flex-direction: column;
+      align-items: flex-start;
+    }
+
+    .calc-banner-body {
+      flex: none;
+      width: 100%;
+    }
+  }
+</style>
+
+<script>
+  import {
+    analyzeSms,
+    inspectAddress,
+    loadSmsgWasm,
+    type AnalyzeSmsOptions,
+    type AnalyzeSmsResult,
+    type AddressInspection,
+  } from '../../lib/wasm-loader';
+
+  const SMS_PRESETS: Record<string, string> = {
+    otp_trap:
+      'Your verification code is 482910 — don’t share it with anyone. Valid for 5 minutes.',
+    turkish_nli:
+      'Şifre yenileme kodunuz: 918273. İyi günler dileriz - güvenliğiniz için paylaşmayın.',
+    multipart_gsm7:
+      'ACME Carrier Alert: Scheduled maintenance on SMPP gateway cluster ap-southeast-1 begins at 02:00 UTC. Active-active failover will migrate all 8 transceiver binds automatically via fenced KV leases with zero ESME_RALYBND rejections. Track live bind health at https://status.acme.example/smpp or contact noc@acme.example for priority routing support.',
+    extended_gsm7:
+      'Invoice #4821 paid: €149.00 [tier: enterprise] | {TPS: 5000} ~ valid ^2026 \\ ref: ACME-9910.',
+    emoji_ucs2:
+      'Flash Sale! 🚀 Save 40% on all plans today 🎉 Tap https://smsg-rs.dev/deal before midnight ✨',
+  };
+
+  const SPLIT_LABELS: Record<string, string> = {
+    udh8: 'UDH 8-bit',
+    udh16: 'UDH 16-bit',
+    sar: 'SAR TLVs (0x020C–0x020F)',
+    payload: 'message_payload (0x0424)',
+  };
+
+  function escapeHtml(s: string): string {
+    return s
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;');
+  }
+
+  function formatUsd(n: number, decimals = 2): string {
+    if (!Number.isFinite(n)) return '$0.00';
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: 'USD',
+      minimumFractionDigits: decimals,
+      maximumFractionDigits: decimals,
+    }).format(n);
+  }
+
+  function displayChar(ch: string): string {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp === 0x00a0) return 'NBSP';
+    if (cp === 0x200b) return 'ZWSP';
+    if (cp === 0x200c) return 'ZWNJ';
+    if (cp === 0x200d) return 'ZWJ';
+    if (cp === 0xfeff) return 'BOM';
+    if (cp === 0x00ad) return 'SHY';
+    if (ch === '\t') return 'TAB';
+    return ch;
+  }
+
+  const statusPill = document.getElementById('wasm-status-pill');
+  const statusText = document.getElementById('wasm-status-text');
+
+  const composer = document.getElementById('sms-composer') as HTMLTextAreaElement | null;
+  const clearBtn = document.getElementById('btn-clear-sms');
+  const optEncoding = document.getElementById('opt-encoding') as HTMLSelectElement | null;
+  const optNli = document.getElementById('opt-nli') as HTMLSelectElement | null;
+  const splitBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-split-method]'));
+  const presetBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-sms-preset]'));
+
+  const statEncoding = document.getElementById('stat-encoding');
+  const statNliSub = document.getElementById('stat-nli-sub');
+  const statDcs = document.getElementById('stat-dcs');
+  const statDcsSub = document.getElementById('stat-dcs-sub');
+  const statChars = document.getElementById('stat-chars');
+  const statUnitsLabel = document.getElementById('stat-units-label');
+  const statUnits = document.getElementById('stat-units');
+  const statLimitsSub = document.getElementById('stat-limits-sub');
+  const statSegments = document.getElementById('stat-segments');
+  const statPdusSub = document.getElementById('stat-pdus-sub');
+  const statRemaining = document.getElementById('stat-remaining');
+
+  const nliBanner = document.getElementById('nli-banner');
+  const nliHeadline = document.getElementById('nli-banner-headline');
+  const nliDesc = document.getElementById('nli-banner-desc');
+  const nliUdh = document.getElementById('nli-banner-udh');
+  const btnApplyNli = document.getElementById('btn-apply-nli');
+
+  const sanitizeBanner = document.getElementById('sanitize-banner');
+  const sanitizeHeadline = document.getElementById('sanitize-headline');
+  const sanitizeDelta = document.getElementById('sanitize-delta-badge');
+  const sanitizeDesc = document.getElementById('sanitize-desc');
+  const btnSanitize = document.getElementById('btn-sanitize');
+
+  const charMap = document.getElementById('char-map');
+  const bombsSection = document.getElementById('bombs-section');
+  const bombsCountLabel = document.getElementById('bombs-count-label');
+  const bombsTbody = document.getElementById('bombs-tbody');
+  const extSection = document.getElementById('ext-section');
+  const extCountLabel = document.getElementById('ext-count-label');
+  const extChips = document.getElementById('ext-chips');
+
+  const costPerSegInput = document.getElementById('cost-per-seg') as HTMLInputElement | null;
+  const monthlyVolInput = document.getElementById('monthly-vol') as HTMLInputElement | null;
+  const volBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-vol]'));
+  const costPerMsg = document.getElementById('cost-per-msg');
+  const costMonthly = document.getElementById('cost-monthly');
+  const costSanitized = document.getElementById('cost-sanitized');
+  const costSavingsBox = document.getElementById('cost-savings-box');
+  const costSavings = document.getElementById('cost-savings');
+  const costAnnual = document.getElementById('cost-annual');
+
+  const segmentsList = document.getElementById('segments-list');
+  const segmentsMethodPill = document.getElementById('segments-method-pill');
+
+  const addrInput = document.getElementById('addr-input') as HTMLInputElement | null;
+  const addrSampleBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-addr]'));
+  const addrTon = document.getElementById('addr-ton');
+  const addrNpi = document.getElementById('addr-npi');
+  const addrWire = document.getElementById('addr-wire');
+  const addrType = document.getElementById('addr-type');
+  const addrBadges = document.getElementById('addr-badges');
+  const addrWarnings = document.getElementById('addr-warnings');
+
+  let currentSplit: NonNullable<AnalyzeSmsOptions['split_method']> = 'udh8';
+  let lastResult: AnalyzeSmsResult | null = null;
+  let recommendedNliTable: NonNullable<AnalyzeSmsOptions['nli_table']> | null = null;
+
+  function renderSmsResult(text: string, res: AnalyzeSmsResult) {
+    lastResult = res;
+    const isUcs2 = res.data_coding === 8;
+
+    if (statEncoding) {
+      statEncoding.textContent = res.encoding;
+      statEncoding.classList.toggle('is-ucs2', isUcs2);
+      statEncoding.classList.toggle('is-gsm7', !isUcs2);
+    }
+    if (statNliSub) {
+      statNliSub.textContent =
+        res.nli_locking === 'Default' && res.nli_single === 'Default'
+          ? 'NLI: Default'
+          : `NLI: ${res.nli_locking} / ${res.nli_single}`;
+    }
+    if (statDcs) statDcs.textContent = res.data_coding_hex;
+    if (statDcsSub) statDcsSub.textContent = isUcs2 ? 'UCS-2 (UTF-16BE)' : 'GSM-7 Default';
+    if (statChars) statChars.textContent = String(res.char_count);
+    if (statUnitsLabel) statUnitsLabel.textContent = isUcs2 ? 'UTF-16 Units' : 'Septets';
+    if (statUnits) statUnits.textContent = String(res.unit_count);
+    if (statLimitsSub) {
+      statLimitsSub.textContent = `${res.single_limit} single / ${res.multipart_limit} multi`;
+    }
+    if (statSegments) {
+      statSegments.textContent = `${res.segment_count} ${res.segment_count === 1 ? 'part' : 'parts'}`;
+      statSegments.classList.toggle('is-amber', res.segment_count > 1);
+    }
+    if (statPdusSub) {
+      statPdusSub.textContent =
+        res.split_method === 'payload' && res.segment_count > 1
+          ? `1 PDU (billed as ${res.segment_count})`
+          : `${res.pdu_count} ${res.pdu_count === 1 ? 'PDU' : 'PDUs'}`;
+    }
+    if (statRemaining) statRemaining.textContent = String(res.remaining_in_segment);
+
+    // NLI Auto-Savings Banner
+    const selectedNli = optNli?.value ?? 'none';
+    if (nliBanner && nliHeadline && nliDesc && nliUdh && btnApplyNli) {
+      const cmp = res.nli_comparison;
+      if (cmp && selectedNli === 'none') {
+        const capTable = cmp.recommended_table.charAt(0).toUpperCase() + cmp.recommended_table.slice(1);
+        recommendedNliTable = cmp.recommended_table as NonNullable<AnalyzeSmsOptions['nli_table']>;
+        nliBanner.hidden = false;
+        nliHeadline.textContent =
+          cmp.saved_segments > 0
+            ? `${capTable} NLI saves ${cmp.saved_segments} segment${cmp.saved_segments > 1 ? 's' : ''} (${cmp.ucs2_segment_count} UCS-2 → ${cmp.nli_segment_count} GSM-7)`
+            : `${capTable} NLI keeps payload in GSM-7 (${cmp.nli_segment_count} part vs UCS-2)`;
+        nliDesc.textContent = `Locking: ${cmp.locking} · Single Shift: ${cmp.single}. Avoids UCS-2 fallback while preserving native diacritics.`;
+        nliUdh.textContent = cmp.udh_hex ? `NLI UDH Header: ${cmp.udh_hex}` : '';
+        btnApplyNli.textContent = `Enable ${capTable} NLI`;
+      } else {
+        recommendedNliTable = null;
+        nliBanner.hidden = true;
+      }
+    }
+
+    // Sanitize / Status Banner
+    if (sanitizeBanner && sanitizeHeadline && sanitizeDelta && sanitizeDesc && btnSanitize) {
+      if (res.cost_bombs.length > 0) {
+        sanitizeBanner.classList.add('calc-banner-red');
+        sanitizeBanner.classList.remove('calc-banner-emerald');
+        sanitizeHeadline.textContent = `${res.cost_bombs.length} Unicode cost-bomb character${res.cost_bombs.length > 1 ? 's' : ''} detected`;
+        if (res.sanitized.saved_segments > 0) {
+          const pct = Math.round((res.sanitized.saved_segments / Math.max(1, res.segment_count)) * 100);
+          sanitizeDelta.textContent = `${res.segment_count} → ${res.sanitized.segment_count} parts (-${pct}%)`;
+          sanitizeDelta.hidden = false;
+        } else if (res.sanitized.fully_gsm7 && isUcs2) {
+          sanitizeDelta.textContent = 'UCS-2 → GSM-7';
+          sanitizeDelta.hidden = false;
+        } else {
+          sanitizeDelta.hidden = true;
+        }
+
+        if (res.sanitized.replacements_count > 0) {
+          sanitizeDesc.textContent = res.sanitized.fully_gsm7
+            ? `1-click sanitize replaces ${res.sanitized.replacements_count} trap char${res.sanitized.replacements_count > 1 ? 's' : ''} and restores 160/153-septet GSM-7 capacity.`
+            : `1-click sanitize replaces ${res.sanitized.replacements_count} trap char${res.sanitized.replacements_count > 1 ? 's' : ''}; remaining non-GSM-7 chars (e.g. emoji) still require UCS-2.`;
+          btnSanitize.hidden = false;
+        } else {
+          sanitizeDesc.textContent =
+            'These characters (such as emoji or non-Latin scripts) have no lossless GSM-7 equivalent and require UCS-2 (0x08).';
+          btnSanitize.hidden = true;
+        }
+      } else {
+        sanitizeBanner.classList.remove('calc-banner-red');
+        sanitizeBanner.classList.add('calc-banner-emerald');
+        sanitizeHeadline.textContent = `Clean ${res.encoding} payload — optimal carrier rate`;
+        sanitizeDelta.hidden = true;
+        sanitizeDesc.textContent =
+          res.extended_gsm7_chars.length > 0
+            ? `Zero UCS-2 traps. Includes ${res.extended_gsm7_chars.length} GSM-7 0x1B extension char${res.extended_gsm7_chars.length > 1 ? 's' : ''} costing 2 septets each.`
+            : 'Zero UCS-2 traps. Encodes cleanly at 160 single / 153 multipart septets per segment.';
+        btnSanitize.hidden = true;
+      }
+    }
+
+    // Visual Character Map
+    if (charMap) {
+      if (!text.length) {
+        charMap.innerHTML = '<span style="opacity:0.5">Enter an SMS message above to inspect characters…</span>';
+      } else {
+        const bombByIdx = new Map(res.cost_bombs.map((b) => [b.char_index, b]));
+        const extByIdx = new Map(res.extended_gsm7_chars.map((e) => [e.char_index, e]));
+        const chars = Array.from(text);
+        charMap.innerHTML = chars
+          .map((ch, idx) => {
+            const bomb = bombByIdx.get(idx);
+            if (bomb) {
+              const tip = `${bomb.codepoint} · ${bomb.unicode_name_hint}${bomb.gsm7_suggestion !== null ? ` · Fix: "${bomb.gsm7_suggestion}"` : ''}`;
+              return `<span class="cm-bomb" title="${escapeHtml(tip)}">${escapeHtml(displayChar(ch))}</span>`;
+            }
+            const ext = extByIdx.get(idx);
+            if (ext) {
+              const tip = `${ext.codepoint} · GSM-7 0x1B extension (${ext.escape_hex}, 2 septets)`;
+              return `<span class="cm-ext" title="${escapeHtml(tip)}">${escapeHtml(ch)}</span>`;
+            }
+            return escapeHtml(ch);
+          })
+          .join('');
+      }
+    }
+
+    // Cost-Bomb Table
+    if (bombsSection && bombsCountLabel && bombsTbody) {
+      if (res.cost_bombs.length > 0) {
+        bombsSection.hidden = false;
+        bombsCountLabel.textContent = `${res.cost_bombs.length} trap${res.cost_bombs.length > 1 ? 's' : ''}`;
+        bombsTbody.innerHTML = res.cost_bombs
+          .map((b) => {
+            const fix =
+              b.gsm7_suggestion === null
+                ? '<span class="calc-dim">None (UCS-2)</span>'
+                : b.gsm7_suggestion === ''
+                  ? '<span class="noc-pill noc-pill-emerald">Remove</span>'
+                  : `<code class="noc-mono">${escapeHtml(b.gsm7_suggestion)}</code>`;
+            return `<tr>
+              <td class="noc-mono"><strong>${escapeHtml(displayChar(b.character))}</strong></td>
+              <td class="noc-mono">${escapeHtml(b.codepoint)}</td>
+              <td class="noc-mono">#${b.char_index}</td>
+              <td>${escapeHtml(b.unicode_name_hint)}</td>
+              <td>${fix}</td>
+            </tr>`;
+          })
+          .join('');
+      } else {
+        bombsSection.hidden = true;
+        bombsTbody.innerHTML = '';
+      }
+    }
+
+    // Extended GSM-7 Chips
+    if (extSection && extCountLabel && extChips) {
+      if (res.extended_gsm7_chars.length > 0) {
+        extSection.hidden = false;
+        extCountLabel.textContent = `${res.extended_gsm7_chars.length} char${res.extended_gsm7_chars.length > 1 ? 's' : ''} (+${res.extended_gsm7_chars.length} extra septets)`;
+        extChips.innerHTML = res.extended_gsm7_chars
+          .map(
+            (e) =>
+              `<span class="ext-chip"><strong>${escapeHtml(e.character)}</strong><span>${escapeHtml(e.codepoint)}</span><span class="calc-dim">${escapeHtml(e.escape_hex)}</span></span>`,
+          )
+          .join('');
+      } else {
+        extSection.hidden = true;
+        extChips.innerHTML = '';
+      }
+    }
+
+    // Bulk Cost Calculator
+    if (costPerMsg && costMonthly && costSanitized && costSavings && costAnnual && costSavingsBox) {
+      const est = res.cost_estimate;
+      if (est) {
+        costPerMsg.textContent = formatUsd(est.per_message_cost, 4);
+        costMonthly.textContent = formatUsd(est.monthly_cost, 2);
+        costSanitized.textContent = formatUsd(est.sanitized_monthly_cost, 2);
+        costSavings.textContent = formatUsd(est.monthly_savings, 2);
+        costAnnual.textContent = `${formatUsd(est.monthly_savings * 12, 0)}/yr annualized`;
+        costSavingsBox.classList.toggle('has-savings', est.monthly_savings > 0);
+      } else {
+        costPerMsg.textContent = '$0.0000';
+        costMonthly.textContent = '$0.00';
+        costSanitized.textContent = '$0.00';
+        costSavings.textContent = '$0.00';
+        costAnnual.textContent = '$0/yr';
+        costSavingsBox.classList.remove('has-savings');
+      }
+    }
+
+    // Segments Breakdown
+    if (segmentsMethodPill) {
+      segmentsMethodPill.textContent = SPLIT_LABELS[res.split_method] ?? res.split_method;
+    }
+    if (segmentsList) {
+      if (res.segments.length === 0) {
+        segmentsList.innerHTML = '<div class="seg-empty">No segments — type a message to inspect SMPP wire framing.</div>';
+      } else {
+        segmentsList.innerHTML = res.segments
+          .map((seg) => {
+            const headerLabel =
+              res.split_method === 'payload'
+                ? 'TLV 0x0424 Header'
+                : seg.sar_tlvs_hex
+                  ? 'SAR Optional TLVs (0x020C / 0x020E / 0x020F)'
+                  : 'UDH Hex';
+            const sarBlock = seg.sar_tlvs_hex
+              ? `<div class="seg-hex-row">
+                  <div class="seg-hex-head">
+                    <span>${headerLabel}</span>
+                    <button type="button" class="seg-copy-btn" data-copy-hex="${escapeHtml(seg.udh_hex)}">Copy</button>
+                  </div>
+                  <div class="seg-hex-val noc-mono">ref: ${escapeHtml(seg.sar_tlvs_hex.sar_msg_ref_num)}<br/>tot: ${escapeHtml(seg.sar_tlvs_hex.sar_total_segments)}<br/>seq: ${escapeHtml(seg.sar_tlvs_hex.sar_segment_seqnum)}</div>
+                </div>`
+              : seg.udh_hex
+                ? `<div class="seg-hex-row">
+                    <div class="seg-hex-head">
+                      <span>${headerLabel}</span>
+                      <button type="button" class="seg-copy-btn" data-copy-hex="${escapeHtml(seg.udh_hex)}">Copy</button>
+                    </div>
+                    <div class="seg-hex-val noc-mono">${escapeHtml(seg.udh_hex)}</div>
+                  </div>`
+                : '';
+
+            return `<article class="seg-card">
+              <div class="seg-head noc-mono">
+                <span class="seg-title">${res.split_method === 'payload' ? 'Single PDU (0x0424)' : `Segment ${seg.index} / ${res.segments.length}`}</span>
+                <span class="seg-meta">${seg.units} ${isUcs2 ? 'units' : 'septets'} · ${seg.total_bytes} wire bytes</span>
+              </div>
+              <div class="seg-text noc-mono">${escapeHtml(seg.text)}</div>
+              ${sarBlock}
+              <div class="seg-hex-row">
+                <div class="seg-hex-head">
+                  <span>Payload Hex</span>
+                  <button type="button" class="seg-copy-btn" data-copy-hex="${escapeHtml(seg.payload_hex)}">Copy</button>
+                </div>
+                <div class="seg-hex-val noc-mono">${escapeHtml(seg.payload_hex || '(empty)')}</div>
+              </div>
+              <div class="seg-hex-row">
+                <div class="seg-hex-head">
+                  <span>Full Wire Hex</span>
+                  <button type="button" class="seg-copy-btn" data-copy-hex="${escapeHtml(seg.wire_hex)}">Copy</button>
+                </div>
+                <div class="seg-hex-val noc-mono">${escapeHtml(seg.wire_hex || '(empty)')}</div>
+              </div>
+            </article>`;
+          })
+          .join('');
+      }
+    }
+  }
+
+  function renderAddressResult(info: AddressInspection) {
+    if (addrTon) addrTon.textContent = `${info.ton} (${info.ton_name})`;
+    if (addrNpi) addrNpi.textContent = `${info.npi} (${info.npi_name})`;
+    if (addrWire) addrWire.textContent = info.wire_address || '(empty)';
+    if (addrType) addrType.textContent = info.address_type;
+
+    if (addrBadges) {
+      const pills: string[] = [];
+      pills.push(
+        `<span class="noc-pill ${info.valid_as_source ? 'noc-pill-emerald' : 'noc-pill-red'}">${info.valid_as_source ? '✓' : '✗'} source_addr</span>`,
+      );
+      pills.push(
+        `<span class="noc-pill ${info.valid_as_dest ? 'noc-pill-emerald' : 'noc-pill-red'}">${info.valid_as_dest ? '✓' : '✗'} dest_addr</span>`,
+      );
+      pills.push(`<span class="noc-pill">${info.octet_length} octets</span>`);
+      if (info.septet_length !== null) {
+        pills.push(`<span class="noc-pill">${info.septet_length}/11 GSM-7 septets</span>`);
+      }
+      addrBadges.innerHTML = pills.join('');
+    }
+
+    if (addrWarnings) {
+      if (info.warnings.length > 0) {
+        addrWarnings.hidden = false;
+        addrWarnings.innerHTML = info.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join('');
+      } else {
+        addrWarnings.hidden = true;
+        addrWarnings.innerHTML = '';
+      }
+    }
+  }
+
+  async function runSmsAnalysis() {
+    if (!composer) return;
+    const text = composer.value;
+    const cps = Number.parseFloat(costPerSegInput?.value ?? '0.0075');
+    const vol = Number.parseInt(monthlyVolInput?.value ?? '1000000', 10);
+
+    const opts: AnalyzeSmsOptions = {
+      force_encoding: (optEncoding?.value as AnalyzeSmsOptions['force_encoding']) ?? 'auto',
+      split_method: currentSplit,
+      nli_table: (optNli?.value as AnalyzeSmsOptions['nli_table']) ?? 'none',
+      cost_per_segment: Number.isFinite(cps) && cps >= 0 ? cps : 0,
+      monthly_volume:
+        Number.isFinite(vol) && vol >= 0
+          ? Math.min(Math.floor(vol), Number.MAX_SAFE_INTEGER)
+          : 0,
+    };
+
+    try {
+      const res = await analyzeSms(text, opts);
+      renderSmsResult(text, res);
+    } catch (err) {
+      console.error('smsg-wasm analyzeSms error:', err);
+    }
+  }
+
+  async function runAddressInspection() {
+    if (!addrInput) return;
+    try {
+      const info = await inspectAddress(addrInput.value);
+      renderAddressResult(info);
+    } catch (err) {
+      console.error('smsg-wasm inspectAddress error:', err);
+    }
+  }
+
+  // Event bindings
+  composer?.addEventListener('input', () => {
+    presetBtns.forEach((b) => b.classList.remove('is-active'));
+    void runSmsAnalysis();
+  });
+
+  clearBtn?.addEventListener('click', () => {
+    if (!composer) return;
+    composer.value = '';
+    presetBtns.forEach((b) => b.classList.remove('is-active'));
+    void runSmsAnalysis();
+  });
+
+  optEncoding?.addEventListener('change', () => void runSmsAnalysis());
+  optNli?.addEventListener('change', () => void runSmsAnalysis());
+
+  splitBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const method = btn.dataset.splitMethod as NonNullable<AnalyzeSmsOptions['split_method']>;
+      if (!method) return;
+      currentSplit = method;
+      splitBtns.forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-pressed', String(active));
+      });
+      void runSmsAnalysis();
+    });
+  });
+
+  presetBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!composer) return;
+      const key = btn.dataset.smsPreset;
+      if (!key || !(key in SMS_PRESETS)) return;
+      composer.value = SMS_PRESETS[key];
+      if (optEncoding) optEncoding.value = 'auto';
+      if (optNli) optNli.value = 'none';
+      presetBtns.forEach((b) => b.classList.toggle('is-active', b === btn));
+      void runSmsAnalysis();
+    });
+  });
+
+  btnSanitize?.addEventListener('click', () => {
+    if (!composer || !lastResult) return;
+    composer.value = lastResult.sanitized.text;
+    presetBtns.forEach((b) => b.classList.remove('is-active'));
+    void runSmsAnalysis();
+  });
+
+  btnApplyNli?.addEventListener('click', () => {
+    if (!optNli || !recommendedNliTable) return;
+    optNli.value = recommendedNliTable;
+    void runSmsAnalysis();
+  });
+
+  costPerSegInput?.addEventListener('input', () => void runSmsAnalysis());
+  monthlyVolInput?.addEventListener('input', () => {
+    volBtns.forEach((b) => b.classList.remove('is-active'));
+    void runSmsAnalysis();
+  });
+
+  volBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!monthlyVolInput || !btn.dataset.vol) return;
+      monthlyVolInput.value = btn.dataset.vol;
+      volBtns.forEach((b) => b.classList.toggle('is-active', b === btn));
+      void runSmsAnalysis();
+    });
+  });
+
+  addrInput?.addEventListener('input', () => {
+    addrSampleBtns.forEach((b) => b.classList.remove('is-active'));
+    void runAddressInspection();
+  });
+
+  addrSampleBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!addrInput || btn.dataset.addr === undefined) return;
+      addrInput.value = btn.dataset.addr;
+      addrSampleBtns.forEach((b) => b.classList.toggle('is-active', b === btn));
+      void runAddressInspection();
+    });
+  });
+
+  segmentsList?.addEventListener('click', async (event) => {
+    const target = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-copy-hex]');
+    if (!target) return;
+    const hex = target.dataset.copyHex ?? '';
+    try {
+      await navigator.clipboard.writeText(hex);
+      const prev = target.textContent;
+      target.textContent = 'Copied!';
+      setTimeout(() => {
+        target.textContent = prev || 'Copy';
+      }, 1200);
+    } catch {
+      target.textContent = 'Failed';
+    }
+  });
+
+  // Boot WASM & run initial inspections
+  loadSmsgWasm()
+    .then(() => {
+      if (statusPill) statusPill.dataset.state = 'ready';
+      if (statusText) statusText.textContent = 'Rust/WASM Ready · 0 bytes uploaded';
+      return Promise.all([runSmsAnalysis(), runAddressInspection()]);
+    })
+    .catch((err) => {
+      console.error('Failed to load smsg-wasm:', err);
+      if (statusPill) statusPill.dataset.state = 'error';
+      if (statusText) statusText.textContent = 'WASM load error';
+    });
+</script>

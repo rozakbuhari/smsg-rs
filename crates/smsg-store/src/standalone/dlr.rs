@@ -1,11 +1,14 @@
 use crate::error::{StoreError, StoreResult};
 use crate::traits::{DlrKey, DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore};
+use crate::wire::{
+    WireDlrDispatched, WireDlrEntry, WireDlrEntryState, WireDlrReceiptRecord, WireDlrRegistration,
+    WireEarlyReceipts, WireStoredDlrRegistration,
+};
 use chrono::{DateTime, Utc};
 use fjall::config::{BloomConstructionPolicy, FilterPolicy, FilterPolicyEntry};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions};
 use moka::sync::Cache;
 use parking_lot::{Mutex, RwLock};
-use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
@@ -15,10 +18,6 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 const DLR_KS_PREFIX: &str = "dlr_";
-const TAG_REGISTERED: u8 = 0x00;
-const TAG_EARLY_RECEIPTS: u8 = 0x01;
-const TAG_REGISTERED_WITH_EXPIRY: u8 = 0x02;
-const TAG_DISPATCHED: u8 = 0xFF;
 const SHARD_COUNT: usize = 64;
 const MAX_EARLY_RECEIPTS: usize = 8;
 const DEFAULT_DLR_EXPIRY_SECS: u64 = 72 * 3600;
@@ -47,7 +46,7 @@ impl Default for DlrConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 struct StoredRegistration {
     reg: DlrRegistration,
     expires_at_unix: Option<i64>,
@@ -83,52 +82,44 @@ enum DlrEntry {
 
 impl DlrEntry {
     fn encode(&self) -> StoreResult<Vec<u8>> {
-        match self {
-            Self::Dispatched => Ok(vec![TAG_DISPATCHED]),
+        let state = match self {
+            Self::Dispatched => WireDlrEntryState::Dispatched(WireDlrDispatched {}),
             Self::Registered(stored) => {
-                let mut out = Vec::with_capacity(104);
-                out.push(TAG_REGISTERED_WITH_EXPIRY);
-                bincode::serialize_into(&mut out, stored)
-                    .map_err(|e| StoreError::Codec(e.to_string()))?;
-                Ok(out)
+                WireDlrEntryState::Registered(Box::new(WireStoredDlrRegistration {
+                    reg: Some(WireDlrRegistration::from(&stored.reg)),
+                    expires_at_unix: stored.expires_at_unix,
+                }))
             }
-            Self::EarlyReceipts(receipts) => {
-                let mut out = Vec::with_capacity(128);
-                out.push(TAG_EARLY_RECEIPTS);
-                bincode::serialize_into(&mut out, receipts)
-                    .map_err(|e| StoreError::Codec(e.to_string()))?;
-                Ok(out)
-            }
-        }
+            Self::EarlyReceipts(receipts) => WireDlrEntryState::EarlyReceipts(WireEarlyReceipts {
+                receipts: receipts.iter().map(WireDlrReceiptRecord::from).collect(),
+            }),
+        };
+        Ok(WireDlrEntry { state: Some(state) }.encode_dlr())
     }
 
     fn decode(bytes: &[u8]) -> StoreResult<Self> {
-        let Some((&tag, rest)) = bytes.split_first() else {
-            return Err(StoreError::Codec("empty DLR entry".into()));
-        };
-        match tag {
-            TAG_DISPATCHED => Ok(Self::Dispatched),
-            TAG_REGISTERED => {
-                let reg: DlrRegistration =
-                    bincode::deserialize(rest).map_err(|e| StoreError::Codec(e.to_string()))?;
+        let wire = WireDlrEntry::decode_dlr(bytes)?;
+        match wire.state {
+            Some(WireDlrEntryState::Dispatched(_)) => Ok(Self::Dispatched),
+            Some(WireDlrEntryState::Registered(stored)) => {
+                let reg = stored
+                    .reg
+                    .ok_or_else(|| StoreError::Codec("missing dlr.reg".into()))?
+                    .try_into()?;
                 Ok(Self::Registered(StoredRegistration {
                     reg,
-                    expires_at_unix: None,
+                    expires_at_unix: stored.expires_at_unix,
                 }))
             }
-            TAG_REGISTERED_WITH_EXPIRY => {
-                let stored: StoredRegistration =
-                    bincode::deserialize(rest).map_err(|e| StoreError::Codec(e.to_string()))?;
-                Ok(Self::Registered(stored))
-            }
-            TAG_EARLY_RECEIPTS => {
-                let receipts =
-                    bincode::deserialize(rest).map_err(|e| StoreError::Codec(e.to_string()))?;
+            Some(WireDlrEntryState::EarlyReceipts(early)) => {
+                let receipts = early
+                    .receipts
+                    .into_iter()
+                    .map(DlrReceiptRecord::from)
+                    .collect();
                 Ok(Self::EarlyReceipts(receipts))
             }
-            other => Err(StoreError::Codec(format!(
-                "unknown DLR entry tag {other:#x}"
-            ))),
+            None => Err(StoreError::Codec("missing WireDlrEntry state".into())),
         }
     }
 }
@@ -273,6 +264,7 @@ impl StandaloneDlrStore {
         now_unix: i64,
     ) -> StoreResult<Option<DlrRegistration>> {
         self.on_receipt_inner(key, receipt, now_unix.div_euclid(3600), now_unix)
+            .map(crate::traits::DlrReceiptOutcome::into_matched)
     }
 
     fn current_hour() -> i64 {
@@ -429,7 +421,8 @@ impl StandaloneDlrStore {
         receipt: DlrReceiptRecord,
         now_hour: i64,
         now_unix: i64,
-    ) -> StoreResult<Option<DlrRegistration>> {
+    ) -> StoreResult<crate::traits::DlrReceiptOutcome> {
+        use crate::traits::DlrReceiptOutcome;
         let key_bytes = Self::encode_key(&key);
         let _guard = self.shards[Self::shard_for(&key)].lock();
 
@@ -439,7 +432,7 @@ impl StandaloneDlrStore {
                 ..
             }) => {
                 // Duplicate carrier `deliver_sm` after terminal DLR: suppress without resurrecting.
-                Ok(None)
+                Ok(DlrReceiptOutcome::Duplicate)
             }
             Some(CachedDlrEntry {
                 hour_bucket,
@@ -448,13 +441,13 @@ impl StandaloneDlrStore {
                 if stored.is_expired(now_unix) {
                     let target_hour = hour_bucket.max(now_hour);
                     self.write_entry(key, &key_bytes, target_hour, DlrEntry::Dispatched)?;
-                    return Ok(None);
+                    return Ok(DlrReceiptOutcome::Expired);
                 }
                 if receipt.is_final {
                     let target_hour = hour_bucket.max(now_hour);
                     self.write_entry(key, &key_bytes, target_hour, DlrEntry::Dispatched)?;
                 }
-                Ok(Some(stored.reg))
+                Ok(DlrReceiptOutcome::Matched(Box::new(stored.reg)))
             }
             Some(CachedDlrEntry {
                 hour_bucket,
@@ -470,7 +463,7 @@ impl StandaloneDlrStore {
                     target_hour,
                     DlrEntry::EarlyReceipts(receipts),
                 )?;
-                Ok(None)
+                Ok(DlrReceiptOutcome::StashedEarly)
             }
             None => {
                 self.write_entry(
@@ -479,7 +472,7 @@ impl StandaloneDlrStore {
                     now_hour,
                     DlrEntry::EarlyReceipts(smallvec![receipt]),
                 )?;
-                Ok(None)
+                Ok(DlrReceiptOutcome::StashedEarly)
             }
         }
     }
@@ -502,11 +495,11 @@ impl DlrStore for StandaloneDlrStore {
         self.on_submit_resp_inner(key, reg, now.div_euclid(3600), now)
     }
 
-    async fn on_receipt(
+    async fn on_receipt_outcome(
         &self,
         key: DlrKey,
         receipt: DlrReceiptRecord,
-    ) -> StoreResult<Option<DlrRegistration>> {
+    ) -> StoreResult<crate::traits::DlrReceiptOutcome> {
         let now = Utc::now().timestamp();
         self.on_receipt_inner(key, receipt, now.div_euclid(3600), now)
     }

@@ -17,13 +17,37 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check WASM target (smsg-wasm)
+        run: cargo check -p smsg-wasm --target wasm32-unknown-unknown
       - name: Cargo Deny (licenses, advisories, bans)
         uses: EmbarkStudios/cargo-deny-action@v2
+
+  proto:
+    name: Protobuf Lint & Breaking Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: bufbuild/buf-setup-action@v1
+      - name: Lint protobuf schemas
+        run: buf lint
+      - name: Check protobuf breaking changes against main (post-v0.6.0 contract freeze)
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch --no-tags origin main
+          if git show origin/main:proto/smsg/v2/gateway.proto 2>/dev/null | grep -q 'balance_micros'; then
+            git branch -f main origin/main
+            buf breaking --against '.git#branch=main'
+          else
+            echo "Skipping buf breaking: origin/main predates the v0.6.0 gRPC v2 contract freeze."
+          fi
 
   test:
     name: Workspace & Cluster Chaos Tests

@@ -240,6 +240,31 @@ pub struct DlrReceiptRecord {
     pub is_final: bool,
 }
 
+/// Typed outcome of [`DlrStore::on_receipt_outcome`] distinguishing genuine correlation matches
+/// from early receipts stashed ahead of `submit_sm_resp`, duplicate terminal receipts, and expired
+/// registrations so telemetry counters do not double-count early DLRs as misses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DlrReceiptOutcome {
+    /// Receipt correlated to an active registration.
+    Matched(Box<DlrRegistration>),
+    /// Receipt arrived before `submit_sm_resp` and was stashed for replay on registration.
+    StashedEarly,
+    /// Duplicate receipt for an already-dispatched terminal DLR.
+    Duplicate,
+    /// Registration existed but had already expired.
+    Expired,
+}
+
+impl DlrReceiptOutcome {
+    /// Extracts the matched registration, if any.
+    pub fn into_matched(self) -> Option<DlrRegistration> {
+        match self {
+            Self::Matched(reg) => Some(*reg),
+            Self::StashedEarly | Self::Duplicate | Self::Expired => None,
+        }
+    }
+}
+
 /// Input specification for charging a user's balance and/or SMS count quota.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChargeSpec {
@@ -339,6 +364,25 @@ pub struct InterceptorRecord {
     pub direction: InterceptorDirection,
     pub kind: CompactString,
     pub payload_json: String,
+}
+
+/// Revocable Bearer API key record bound to a gateway user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiKeyRecord {
+    pub key_id: String,
+    pub key_prefix: String,
+    pub key_hash: String,
+    pub uid: Uid,
+    pub name: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
 }
 
 /// Lock-free monotonic arrival counter paired with a Tokio [`Notify`] so egress workers
@@ -451,7 +495,19 @@ pub trait DlrStore: Send + Sync + 'static {
         &self,
         key: DlrKey,
         receipt: DlrReceiptRecord,
-    ) -> impl Future<Output = StoreResult<Option<DlrRegistration>>> + Send;
+    ) -> impl Future<Output = StoreResult<Option<DlrRegistration>>> + Send {
+        async move {
+            self.on_receipt_outcome(key, receipt)
+                .await
+                .map(DlrReceiptOutcome::into_matched)
+        }
+    }
+
+    fn on_receipt_outcome(
+        &self,
+        key: DlrKey,
+        receipt: DlrReceiptRecord,
+    ) -> impl Future<Output = StoreResult<DlrReceiptOutcome>> + Send;
 
     fn register_pending_msg(
         &self,
@@ -584,6 +640,27 @@ pub trait ConfigStore: Send + Sync + 'static {
         &self,
         direction: InterceptorDirection,
         order: u32,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    fn create_api_key(&self, record: &ApiKeyRecord)
+    -> impl Future<Output = StoreResult<()>> + Send;
+    fn get_api_key_by_prefix(
+        &self,
+        key_prefix: &str,
+    ) -> impl Future<Output = StoreResult<Option<ApiKeyRecord>>> + Send;
+    fn list_api_keys(
+        &self,
+        uid: Option<&Uid>,
+    ) -> impl Future<Output = StoreResult<Vec<ApiKeyRecord>>> + Send;
+    fn revoke_api_key(
+        &self,
+        key_id: &str,
+        revoked_at: i64,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    fn touch_api_key_last_used(
+        &self,
+        key_id: &str,
+        used_at: i64,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 }
 
@@ -743,6 +820,20 @@ pub trait CdrStore: Send + Sync + 'static {
         &self,
         msg_id: Uuid,
     ) -> impl Future<Output = StoreResult<Option<SubmitLogEntry>>> + Send;
+
+    /// Convenience lookup by string message ID (returns `Ok(None)` if `msg_id` is not a valid UUID).
+    fn get_by_msg_id(
+        &self,
+        msg_id: &str,
+    ) -> impl Future<Output = StoreResult<Option<SubmitLogEntry>>> + Send {
+        let parsed = Uuid::parse_str(msg_id).ok();
+        async move {
+            match parsed {
+                Some(id) => self.get_submit_log(id).await,
+                None => Ok(None),
+            }
+        }
+    }
 
     fn query_submit_logs(
         &self,

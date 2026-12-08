@@ -36,14 +36,43 @@ Matching origins receive `Access-Control-Allow-Methods: GET, POST, PATCH, PUT, D
 |---|---|
 | **Groups** | `GET /admin/groups`, `POST /admin/groups`, `POST /admin/groups/{gid}/enable`, `POST /admin/groups/{gid}/disable`, `DELETE /admin/groups/{gid}` |
 | **Users** | `GET /admin/users` (optional `?gid=<gid>`), `POST /admin/users`, `GET /admin/users/{uid}`, `PATCH /admin/users/{uid}`, `DELETE /admin/users/{uid}`, `POST /admin/users/{uid}/enable`, `POST /admin/users/{uid}/disable`, `POST /admin/users/{uid}/unbind`, `POST /admin/users/{uid}/ban`, `POST /admin/users/{uid}/quotas` |
-| **SMPP Connectors** | `GET /admin/connectors/smpp`, `POST /admin/connectors/smpp`, `GET /admin/connectors/smpp/{cid}`, `PATCH /admin/connectors/smpp/{cid}`, `POST /admin/connectors/smpp/{cid}/start`, `POST /admin/connectors/smpp/{cid}/stop`, `DELETE /admin/connectors/smpp/{cid}` |
+| **API Keys** | `GET /admin/api-keys` (optional `?uid=<uid>`, redacted), `POST /admin/api-keys` (mints one-time `smsg_live_...` Bearer token), `DELETE /admin/api-keys/{id}` (immediate revocation) |
+| **SMPP Connectors** | `GET /admin/connectors/smpp`, `POST /admin/connectors/smpp`, `GET /admin/connectors/smpp/{cid}`, `PUT /admin/connectors/smpp/{cid}`, `PATCH /admin/connectors/smpp/{cid}`, `POST /admin/connectors/smpp/{cid}/start`, `POST /admin/connectors/smpp/{cid}/stop`, `DELETE /admin/connectors/smpp/{cid}` |
 | **HTTP Connectors** | `GET /admin/connectors/http`, `POST /admin/connectors/http`, `GET /admin/connectors/http/{cid}`, `DELETE /admin/connectors/http/{cid}` |
 | **Filters** | `GET /admin/filters`, `POST /admin/filters`, `GET /admin/filters/{fid}`, `DELETE /admin/filters/{fid}` |
 | **MT & MO Routes** | `GET/POST/DELETE /admin/routes/mt` (`DELETE` flushes all MT routes), `GET/DELETE /admin/routes/mt/{order}`, `GET/POST/DELETE /admin/routes/mo` (`DELETE` flushes all MO routes), `GET/DELETE /admin/routes/mo/{order}`, `POST /admin/routes/test` |
 | **Interceptors** | `GET/POST /admin/interceptors/mt`, `DELETE /admin/interceptors/mt/{order}`, `GET/POST /admin/interceptors/mo`, `DELETE /admin/interceptors/mo/{order}` |
 | **CDR Logs & Analytics** | `GET /admin/logs`, `GET /admin/analytics/summary`, `GET /admin/analytics/daily` |
 | **Live Stats** | `GET /admin/stats`, `GET /admin/stats/users`, `GET /admin/stats/users/{uid}`, `GET /admin/stats/connectors/{cid}`, `GET /admin/stats/smpps` |
-| **Operations** | `GET /admin/audit`, `GET /admin/cluster`, `GET/DELETE /admin/dlq`, `POST /admin/dlq/{id}/replay`, `POST /admin/tls/reload` |
+| **Operations** | `GET /admin/audit`, `GET /admin/cluster`, `GET/DELETE /admin/dlq`, `POST /admin/dlq/{id}/replay`, `POST /admin/tls/reload` (OpenAPI 3.1.0 is served on the REST/v2 `:1402` listener at `GET /openapi.json` and `GET /v2/openapi.json`) |
+
+---
+
+## Revocable Gateway API Keys (`/admin/api-keys`)
+
+Provision scoped `smsg_live_<12-hex-prefix>_<48-hex-secret>` Bearer tokens for `/v2/*` HTTP and gRPC v2 clients without sharing user passwords:
+
+- **One-time secret display:** `POST /admin/api-keys` returns the plaintext `token` once; only its BLAKE3 hash and `key_prefix` are stored in SQLite/PostgreSQL (`api_keys` table).
+- **Scopes:** Pass any subset of `["messages:write", "messages:read", "balance:read", "rate:read"]` (empty array `[]` or `["*"]` permits all scopes).
+- **Instant revocation:** `DELETE /admin/api-keys/{id}` revokes the key immediately across the gateway (audited as `api_key.revoke`) and broadcasts `smsg.cluster.config.changed` in cluster mode.
+
+```bash
+# Mint a scoped Bearer API key for user u1
+curl -s -X POST http://127.0.0.1:8991/admin/api-keys \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "uid": "u1",
+    "name": "checkout-otp-service",
+    "scopes": ["messages:write", "messages:read", "balance:read", "rate:read"]
+  }'
+
+# List active keys (hashes/secrets omitted) and revoke by ID
+curl -s "http://127.0.0.1:8991/admin/api-keys?uid=u1" \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
+curl -s -X DELETE http://127.0.0.1:8991/admin/api-keys/<key-id> \
+  -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
+```
 
 ---
 
@@ -129,4 +158,4 @@ curl -s http://127.0.0.1:8991/admin/stats/connectors/carrier_a \
   -H "Authorization: Bearer $SMSG_ADMIN_TOKEN"
 ```
 
-For day-to-day CLI operations without writing raw JSON, use [`smsgctl`](/reference/cli-smsgctl/).
+For day-to-day CLI operations without writing raw JSON, use [`smsgctl`](/reference/cli-smsgctl/), or explore every Admin endpoint interactively in the [OpenAPI 3.1 Playground](/reference/api-playground/).
