@@ -632,13 +632,16 @@ body.smsg-mlb-open {
   font-family: var(--sl-font-mono);
   font-size: 0.82rem;
   line-height: 1.65;
+  max-width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .noc-copy-btn {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
+  flex-shrink: 0;
   padding: 0.3rem 0.65rem;
   border-radius: 0.45rem;
   background: rgba(15, 23, 42, 0.85);

@@ -526,6 +526,7 @@ cargo nextest run -p smsg-engine --test cluster_ha_and_chaos`;
     display: flex;
     flex-direction: column;
     gap: 0.25rem;
+    min-width: 0;
   }
 
   .bm-env-label {
@@ -539,6 +540,7 @@ cargo nextest run -p smsg-engine --test cluster_ha_and_chaos`;
   .bm-env-val {
     font-size: 0.84rem;
     color: var(--noc-text-muted);
+    overflow-wrap: anywhere;
   }
 
   .bm-honest {
@@ -552,7 +554,8 @@ cargo nextest run -p smsg-engine --test cluster_ha_and_chaos`;
 
   .bm-honest p {
     margin: 0;
-    flex: 1 1 500px;
+    flex: 1 1 280px;
+    min-width: 0;
     font-size: 0.87rem;
     color: var(--noc-text-muted);
   }
@@ -573,8 +576,10 @@ cargo nextest run -p smsg-engine --test cluster_ha_and_chaos`;
 
   .bm-bar-head {
     display: flex;
+    align-items: baseline;
     justify-content: space-between;
-    gap: 0.75rem;
+    flex-wrap: wrap;
+    gap: 0.35rem 0.75rem;
     font-size: 0.88rem;
   }
 
@@ -611,7 +616,9 @@ cargo nextest run -p smsg-engine --test cluster_ha_and_chaos`;
   }
 
   .bm-table-wrap {
+    max-width: 100%;
     overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
   }
 
   .bm-table {
@@ -665,11 +672,12 @@ cargo nextest run -p smsg-engine --test cluster_ha_and_chaos`;
 
   .repro-stack {
     display: grid;
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 1rem;
   }
 
   .repro-box {
+    min-width: 0;
     padding: 1rem 1.15rem;
     display: flex;
     flex-direction: column;
@@ -680,13 +688,15 @@ cargo nextest run -p smsg-engine --test cluster_ha_and_chaos`;
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem 0.75rem;
     font-size: 0.82rem;
     color: var(--noc-text-muted);
   }
 
   @media (max-width: 768px) {
     .bm-env {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
     }
   }
 </style>

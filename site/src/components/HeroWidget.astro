@@ -135,6 +135,7 @@ const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-
 
 <style>
   .hero-widget {
+    min-width: 0;
     overflow: hidden;
     display: flex;
     flex-direction: column;
@@ -144,7 +145,8 @@ const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.75rem;
+    flex-wrap: wrap;
+    gap: 0.5rem 0.75rem;
     padding: 0.7rem 0.9rem;
     background: var(--noc-bg-elevated);
     border-bottom: 1px solid var(--noc-border);
@@ -152,6 +154,7 @@ const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-
 
   .hw-tabs {
     display: flex;
+    flex-wrap: wrap;
     gap: 0.35rem;
   }
 
@@ -200,6 +203,7 @@ const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-
   }
 
   .hw-panel {
+    min-width: 0;
     padding: 1rem 1.05rem 1.05rem;
     display: flex;
     flex-direction: column;
@@ -341,7 +345,7 @@ const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-
 
   .hw-metrics {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 0.5rem;
   }
 
@@ -451,6 +455,7 @@ const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-
   }
 
   .hw-term-block {
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 0.4rem;
@@ -460,6 +465,8 @@ const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.45rem 0.75rem;
     font-size: 0.75rem;
     color: var(--noc-text-muted);
   }
@@ -468,6 +475,7 @@ const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: 0.5rem;
     font-size: 0.8rem;
     color: var(--noc-text-muted);
@@ -486,7 +494,7 @@ const curlCmd = `curl "http://127.0.0.1:1401/send?username=demo&password=change-
 
   @media (max-width: 560px) {
     .hw-metrics {
-      grid-template-columns: repeat(2, 1fr);
+      grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 
     .hw-alert {
