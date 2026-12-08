@@ -1,12 +1,12 @@
 ---
 title: Public Roadmap
-description: Public roadmap for smsg-rs from v0.6.0 through v1.0.0 LTS, including the v1.x Stability Contract preview, pure-community OSS governance, and explicit non-goals.
+description: Public roadmap for smsg-rs from v0.6.0 through v1.0.0 LTS, including the v1.x Stability Contract preview, licensing scope, and explicit non-goals.
 ---
 
-`smsg-rs` is a pure-community, dual-licensed (**`MIT OR Apache-2.0`**) carrier-grade SMS gateway written in Rust. This roadmap outlines the path from **`v0.6.0`** to a stable, production-certified **`v1.0.0` LTS** release and beyond.
+`smsg-rs` is a dual-licensed (**`MIT OR Apache-2.0`**) carrier-grade SMS gateway written in Rust. This roadmap outlines the path from **`v0.6.0`** to a stable, production-certified **`v1.0.0` LTS** release and beyond.
 
-:::tip[Governance & Licensing Commitment]
-`smsg-rs` is 100% open source under `MIT OR Apache-2.0` with **no open-core or enterprise paywall split**. Production security and operations capabilities—including Admin RBAC, secret references, GDPR MSISDN controls, signed SLSA/Cosign/SBOM releases, and official client SDKs—ship directly to the community.
+:::tip[Licensing]
+`smsg-rs` is open source under `MIT OR Apache-2.0`. The core SMS gateway, active-active HA clustering, APIs, CLI, official client SDKs, and essential production security and operations controls—including Admin RBAC, secret references, GDPR MSISDN controls, and signed SLSA/Cosign/SBOM releases—ship in the open-source distribution.
 :::
 
 ---
@@ -93,6 +93,6 @@ flowchart TB
 
 ## Post-1.0 (`v1.1+`) & Permanent Non-Goals
 
-- **Planned for `v1.1.0`:** Full A-Z LCR buy/sell rate cards & negative-margin guard, full multi-tenant reseller hierarchy, native MNP/HLR hooks, OIDC/SAML SSO, native Kafka CDR sink, declarative PG `submit_log` partitioning, `smsg backup` CLI, and Terraform Provider / Kubernetes Operator.
-- **Planned for `v1.2+`:** Sandboxed WASM Component-Model in-process interceptors (`wasmtime` with fuel budgets), SMPP transparent edge proxy / multiplexer mode, and SMPP v5.0 Cell Broadcast (`broadcast_sm*`).
+- **Post-1.0 Exploration (`v1.1+`, prioritized after `v1.0` adoption):** Full A-Z LCR buy/sell rate cards & negative-margin guard, full multi-tenant reseller hierarchy, native MNP/HLR hooks, OIDC/SAML SSO, native Kafka CDR sink, declarative PG `submit_log` partitioning, `smsg backup` CLI, and Terraform Provider / Kubernetes Operator.
+- **Longer-Term Exploration (`v1.2+`):** Sandboxed WASM Component-Model in-process interceptors (`wasmtime` with fuel budgets), SMPP transparent edge proxy / multiplexer mode, and SMPP v5.0 Cell Broadcast (`broadcast_sm*`).
 - **Permanent Non-Goals:** Marketing CRM / campaign UIs, financial invoicing / tax / Stripe ERP, monolithic WhatsApp/RCS rich-media state machines, hardware GSM modems / SIM farms / MMSC, core SS7/SIGTRAN/MAP signaling, and unsandboxed Python `pickle` or arbitrary in-process script execution (`EvalPyFilter`).
