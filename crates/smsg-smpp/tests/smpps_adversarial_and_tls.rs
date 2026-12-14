@@ -921,7 +921,11 @@ async fn bound_session_stalled_reader_hits_write_timeout_and_closes() {
     ));
 
     let mut rbuf = BytesMut::new();
-    write_pdu(&mut client, &bind_pdu(CommandId::BindReceiver, 1, "stalled")).await;
+    write_pdu(
+        &mut client,
+        &bind_pdu(CommandId::BindReceiver, 1, "stalled"),
+    )
+    .await;
     let br = read_pdu(&mut client, &mut rbuf).await.unwrap();
     assert_eq!(br.command_status(), CommandStatus::EsmeRok);
 

@@ -414,7 +414,12 @@ mod tests {
         );
 
         // Warm the cache first.
-        assert!(cache.verify(&user, true, "secret", Some(ip)).await.is_some());
+        assert!(
+            cache
+                .verify(&user, true, "secret", Some(ip))
+                .await
+                .is_some()
+        );
         assert!(cache.try_verify_cached(&user, true, "secret").is_some());
 
         // Trip lockout for this IP.
@@ -424,7 +429,10 @@ mod tests {
 
         // Locked-out IP MUST be rejected by verify() even though the password is cached.
         assert!(
-            cache.verify(&user, true, "secret", Some(ip)).await.is_none(),
+            cache
+                .verify(&user, true, "secret", Some(ip))
+                .await
+                .is_none(),
             "locked-out IP must not bypass lockout via cache hit"
         );
     }
