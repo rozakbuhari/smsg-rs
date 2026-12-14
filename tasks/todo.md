@@ -91,15 +91,15 @@ Plan: [tasks/plan.md](plan.md) · Spec: [spec/SPEC-ingress-lifecycle-and-ci.md](
 **Description:** Promote already-locked `hyper` and `hyper-util` (MIT) to direct dependencies of `smsg-http` and replace bare `axum::serve` in `crates/smsg-http/src/tls.rs` with a unified `serve_listener_hardened` driver using `hyper_util::server::conn::auto::Builder` + `TokioTimer` + `GracefulShutdown` (`10s` header-read timeout, `30s`/`15s` HTTP/2 keep-alive, `4096` connection semaphore, `10s` bounded drain timeout) while preserving `ConnectInfo<SocketAddr>` and TLS hot-reload.
 
 **Acceptance criteria:**
-- [ ] A Slowloris TCP peer sending incomplete HTTP/1 headers (`GET /ping HTTP/1.1\r\n`) is disconnected automatically when `header_read_timeout` expires.
-- [ ] An open stalled HTTP connection does not hang `serve_http*` shutdown past `drain_timeout`.
-- [ ] `ConnectInfo<SocketAddr>` and reloadable TLS continue working identically across all existing `smsg-http` tests.
-- [ ] `cargo deny check` passes with zero new external crates added to `Cargo.lock`.
+- [x] A Slowloris TCP peer sending incomplete HTTP/1 headers (`GET /ping HTTP/1.1\r\n`) is disconnected automatically when `header_read_timeout` expires.
+- [x] An open stalled HTTP connection does not hang `serve_http*` shutdown past `drain_timeout`.
+- [x] `ConnectInfo<SocketAddr>` and reloadable TLS continue working identically across all existing `smsg-http` tests.
+- [x] `cargo deny check` passes with zero new external crates added to `Cargo.lock`.
 
 **Verification:**
-- [ ] Tests pass: `cargo nextest run -p smsg-http`
-- [ ] Audit clean: `cargo deny check`
-- [ ] Lint clean: `cargo clippy -p smsg-http --all-targets -- -D warnings`
+- [x] Tests pass: `cargo nextest run -p smsg-http`
+- [x] Audit clean: `cargo deny check`
+- [x] Lint clean: `cargo clippy -p smsg-http --all-targets -- -D warnings`
 
 **Dependencies:** None
 

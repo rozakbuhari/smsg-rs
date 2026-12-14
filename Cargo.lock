@@ -3623,6 +3623,8 @@ dependencies = [
  "governor",
  "hex",
  "http",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "rcgen",
  "reqwest 0.12.28",
