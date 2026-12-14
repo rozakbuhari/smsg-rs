@@ -114,14 +114,14 @@ Plan: [tasks/compounding-loop-plan.md](compounding-loop-plan.md) · Spec: [spec/
 **Description:** Update `scripts/verify.mjs` so `fast`/`task`/`pr` automatically run `node scripts/learnings.mjs validate` whenever `docs/learnings/` or `scripts/learnings.mjs` change, and run `node --test scripts/tests/*.test.mjs` whenever `scripts/` changes. Add the learnings validation and script-tests rows to `CONSTRAINTS.md` (tightening only — never loosening existing rules), and add a concise `## Learnings & Task Loop` section to `AGENTS.md` (keeping `AGENTS.md` strictly `< 80` lines).
 
 **Acceptance criteria:**
-- [ ] `node scripts/verify.mjs fast` runs `learnings.mjs validate` and `node --test scripts/tests/*.test.mjs` cleanly on this branch.
-- [ ] `node scripts/floor-guard.mjs` reports clean (confirming `CONSTRAINTS.md` was only tightened, never weakened).
-- [ ] `wc -l AGENTS.md` is `< 80` lines.
+- [x] `node scripts/verify.mjs fast` runs `learnings.mjs validate` and `node --test scripts/tests/*.test.mjs` cleanly on this branch.
+- [x] `node scripts/floor-guard.mjs` reports clean (confirming `CONSTRAINTS.md` was only tightened, never weakened).
+- [x] `wc -l AGENTS.md` is `< 80` lines.
 
 **Verification:**
-- [ ] Fast gate: `node scripts/verify.mjs fast`
-- [ ] Line count check: `wc -l AGENTS.md`
-- [ ] Script tests: `node --test scripts/tests/*.test.mjs`
+- [x] Fast gate: `node scripts/verify.mjs fast`
+- [x] Line count check: `wc -l AGENTS.md`
+- [x] Script tests: `node --test scripts/tests/*.test.mjs`
 
 **Dependencies:** Tasks 1, 2, 3, 4
 

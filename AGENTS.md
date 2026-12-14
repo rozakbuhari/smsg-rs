@@ -23,3 +23,9 @@ Stop and ask the owner before:
 - `smsg-wasm` depends only on `smsg-core`, `smsg-smpp`, `smsg-sms` (must compile on `wasm32-unknown-unknown`).
 - `smsg-engine` must never depend on `smsg-http`, `smsg-grpc`, `smsg-sim`, or `smsg`.
 - Never copy names, URLs, or credentials from unrelated personal projects into this repository.
+
+## Learnings & Task Loop
+
+- **Before planning or coding:** query relevant past lessons with `node scripts/learnings.mjs search --crate <pkg> --format md` (stored in `docs/learnings/`, never dump them here).
+- **After non-obvious bugs, CI fixes, or review findings:** capture 0–2 reusable lessons with `node scripts/learnings.mjs add ...` and verify via `node scripts/learnings.mjs validate`.
+- **Fresh-context module execution (Antigravity CLI):** run `workflows/task-loop.py` via `run_workflow` against an approved spec + `tasks/todo.md` (`node scripts/parse-todo.mjs`) to execute one fresh agent per task, run `verify.mjs pr`, run adversarial review, compound learnings, and open a ready-for-review PR.
