@@ -596,10 +596,10 @@ impl StandaloneLedger {
         part_no: u8,
         uid: &Uid,
         apply: impl FnOnce(&UserQuotaAtomics, (Uuid, u8, i64)),
-    ) -> StoreResult<bool> {
+    ) -> StoreResult<(bool, Option<Arc<UserQuotaAtomics>>)> {
         let dedup_key = (parent_msg_id, part_no);
         if self.settled_dedup.get(&dedup_key).is_some() {
-            return Ok(false);
+            return Ok((false, None));
         }
 
         // Resolve user BEFORE committing `settled_dedup` so transient SQLite read failures
@@ -611,16 +611,17 @@ impl StandaloneLedger {
             is_new = true;
         });
         if !is_new {
-            return Ok(false);
+            return Ok((false, None));
         }
 
         let settled_key = (parent_msg_id, part_no, Utc::now().timestamp());
         if let Some(atomics) = atomics {
             apply(&atomics, settled_key);
+            Ok((true, Some(atomics)))
         } else {
             self.orphan_settled.lock().push(settled_key);
+            Ok((true, None))
         }
-        Ok(true)
     }
 
     /// Replays uncheckpointed early charges recovered from the WAL, skipping any charge
@@ -678,10 +679,6 @@ impl StandaloneLedger {
             let mut orphan = self.orphan_settled.lock();
             std::mem::take(&mut *orphan)
         };
-        let has_settled_keys = !orphan_drained.is_empty()
-            || snapshots
-                .iter()
-                .any(|(_, _, s)| !s.pending_settled.is_empty());
 
         let commit_res: StoreResult<usize> = async {
             let mut tx = self.pool.begin().await?;
@@ -705,28 +702,14 @@ impl StandaloneLedger {
                 }
             }
 
-            if has_settled_keys {
-                for &(msg_id, part_no, settled_at) in snapshots
+            persist_settled_bills(
+                &mut tx,
+                snapshots
                     .iter()
                     .flat_map(|(_, _, s)| s.pending_settled.iter())
-                    .chain(orphan_drained.iter())
-                {
-                    sqlx::query(
-                        "INSERT OR IGNORE INTO settled_bills (parent_msg_id, part_no, settled_at)
-                         VALUES (?1, ?2, ?3)",
-                    )
-                    .bind(msg_id.to_string())
-                    .bind(i64::from(part_no))
-                    .bind(settled_at)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                let prune_cutoff = Utc::now().timestamp() - SETTLED_BILLS_RETENTION_SECS;
-                sqlx::query("DELETE FROM settled_bills WHERE settled_at < ?1")
-                    .bind(prune_cutoff)
-                    .execute(&mut *tx)
-                    .await?;
-            }
+                    .chain(orphan_drained.iter()),
+            )
+            .await?;
 
             tx.commit().await?;
             Ok(written)
@@ -760,6 +743,49 @@ impl StandaloneLedger {
                 if !orphan_drained.is_empty() {
                     self.orphan_settled.lock().extend(orphan_drained);
                 }
+                Err(err)
+            }
+        }
+    }
+
+    /// Persists a single user's quota row and pending `settled_bills` keys atomically under
+    /// `admin_lock`, preserving `uid`'s existing `wal_seq` watermark without advancing global
+    /// `checkpoint_wal_seq` or touching other users' rows.
+    async fn persist_single_user_locked(
+        &self,
+        uid: &Uid,
+        atomics: &Arc<UserQuotaAtomics>,
+    ) -> StoreResult<()> {
+        let snap = atomics.snapshot_for_checkpoint();
+
+        let commit_res: StoreResult<()> = async {
+            let mut tx = self.pool.begin().await?;
+            upsert_quota_row(
+                &mut tx,
+                uid,
+                &snap.quotas,
+                snap.escrowed_micros,
+                snap.persisted_wal_seq,
+                snap.lease_seq,
+            )
+            .await?;
+            persist_settled_bills(&mut tx, snap.pending_settled.iter()).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+
+        match commit_res {
+            Ok(()) => {
+                atomics.mark_checkpointed(
+                    snap.dirty_version,
+                    snap.persisted_wal_seq,
+                    snap.lease_seq,
+                );
+                Ok(())
+            }
+            Err(err) => {
+                atomics.restore_pending_settled(snap.pending_settled);
                 Err(err)
             }
         }
@@ -824,6 +850,33 @@ async fn upsert_quota_row(
     Ok(())
 }
 
+async fn persist_settled_bills<'a>(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    keys: impl Iterator<Item = &'a (Uuid, u8, i64)>,
+) -> StoreResult<()> {
+    let mut any = false;
+    for &(msg_id, part_no, settled_at) in keys {
+        any = true;
+        sqlx::query(
+            "INSERT OR IGNORE INTO settled_bills (parent_msg_id, part_no, settled_at)
+             VALUES (?1, ?2, ?3)",
+        )
+        .bind(msg_id.to_string())
+        .bind(i64::from(part_no))
+        .bind(settled_at)
+        .execute(&mut **tx)
+        .await?;
+    }
+    if any {
+        let prune_cutoff = Utc::now().timestamp() - SETTLED_BILLS_RETENTION_SECS;
+        sqlx::query("DELETE FROM settled_bills WHERE settled_at < ?1")
+            .bind(prune_cutoff)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 impl Ledger for StandaloneLedger {
     fn try_charge_fast(&self, uid: &Uid, spec: &ChargeSpec) -> FastCharge {
         let atomics = {
@@ -866,41 +919,52 @@ impl Ledger for StandaloneLedger {
     }
 
     async fn abort_charge(&self, reservation: ChargeReservation) -> StoreResult<()> {
-        let atomics = self.users.read().get(&reservation.token.uid).cloned();
-        if let Some(atomics) = atomics {
-            atomics.abort_reservation(&reservation);
-        }
-        Ok(())
+        let Some(atomics) = self.resolve_user_atomics(&reservation.token.uid).await? else {
+            return Ok(());
+        };
+        atomics.abort_reservation(&reservation);
+        let _guard = self.admin_lock.lock().await;
+        self.persist_single_user_locked(&reservation.token.uid, &atomics)
+            .await
     }
 
     async fn settle(&self, event: BillingEvent) -> StoreResult<bool> {
-        self.record_dedup_settlement(
-            event.parent_msg_id,
-            event.part_no,
-            &event.uid,
-            |atomics, settled_key| {
-                atomics.apply_settle_and_record(event.amount.micros(), settled_key);
-            },
-        )
-        .await
+        let (applied, _) = self
+            .record_dedup_settlement(
+                event.parent_msg_id,
+                event.part_no,
+                &event.uid,
+                |atomics, settled_key| {
+                    atomics.apply_settle_and_record(event.amount.micros(), settled_key);
+                },
+            )
+            .await?;
+        Ok(applied)
     }
 
     async fn refund_charge(&self, event: RefundEvent) -> StoreResult<bool> {
         let sms_refund = i64::try_from(event.sms_count).unwrap_or(i64::MAX);
-        self.record_dedup_settlement(
-            event.parent_msg_id,
-            event.part_no,
-            &event.uid,
-            |atomics, settled_key| {
-                atomics.apply_refund_and_record(
-                    event.early_refund.micros(),
-                    event.late_escrow_release.micros(),
-                    sms_refund,
-                    settled_key,
-                );
-            },
-        )
-        .await
+        let (applied, atomics) = self
+            .record_dedup_settlement(
+                event.parent_msg_id,
+                event.part_no,
+                &event.uid,
+                |atomics, settled_key| {
+                    atomics.apply_refund_and_record(
+                        event.early_refund.micros(),
+                        event.late_escrow_release.micros(),
+                        sms_refund,
+                        settled_key,
+                    );
+                },
+            )
+            .await?;
+        if applied && let Some(atomics) = atomics {
+            let _guard = self.admin_lock.lock().await;
+            self.persist_single_user_locked(&event.uid, &atomics)
+                .await?;
+        }
+        Ok(applied)
     }
 
     async fn apply_quota_change(&self, uid: &Uid, op: QuotaOp) -> StoreResult<MtQuotas> {

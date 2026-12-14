@@ -3267,3 +3267,277 @@ async fn c4_checkpoint_failure_restores_pending_settled_and_orphan_settled() {
         .unwrap();
     assert_eq!(settled_count, 2);
 }
+
+#[tokio::test]
+async fn c5_refund_charge_persists_across_crash_without_advancing_other_user_wal_seq() {
+    use crate::RefundEvent;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("c5_refund_crash.db");
+    let wal_dir = dir.path().join("wal");
+
+    let uid_a = Uid::new("c5_refund_a").unwrap();
+    let uid_b = Uid::new("c5_refund_b").unwrap();
+    let failed_msg = Uuid::now_v7();
+    let other_msg = Uuid::now_v7();
+
+    {
+        let ledger = StandaloneLedger::open(&db_path).await.unwrap();
+        let (log, _) = StandaloneMessageLog::open(&wal_dir, WalConfig::default(), 0).unwrap();
+
+        for uid in [&uid_a, &uid_b] {
+            ledger
+                .ensure_user(
+                    uid,
+                    &MtQuotas {
+                        balance: Some(Money::from_micros(2_000_000)),
+                        submit_sm_count: Some(5),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        ledger.checkpoint_to_sqlite(0).await.unwrap();
+
+        // User A submits a split-billed message ($0.50 early, $0.50 late, 1 sms).
+        let spec_a = ChargeSpec {
+            required_balance: Money::from_micros(1_000_000),
+            early_charge: Money::from_micros(500_000),
+            late_charge: Money::from_micros(500_000),
+            sms_count: 1,
+            parts: 1,
+        };
+        let res_a = match ledger.try_charge_fast(&uid_a, &spec_a) {
+            FastCharge::Reserved(r) => r,
+            other => panic!("expected Reserved for uid_a, got {other:?}"),
+        };
+        log.append_ingress(IngressEnvelope {
+            parent_msg_id: failed_msg,
+            parts: smallvec![sample_part("smpp_01", 0, failed_msg, 1)],
+            charge: Some(res_a.token),
+            dlr_origin: None,
+        })
+        .await
+        .unwrap();
+
+        // Mid-flight checkpoint persists User A's deducted/escrowed state ($1.50, $0.50 escrow, 4 sms) at wal_seq = 1.
+        ledger.checkpoint_to_sqlite(1).await.unwrap();
+
+        // User B submits an uncheckpointed charge ($1.00 early, 1 sms) in the WAL after wal_seq = 1.
+        let spec_b = ChargeSpec {
+            required_balance: Money::from_micros(1_000_000),
+            early_charge: Money::from_micros(1_000_000),
+            late_charge: Money::ZERO,
+            sms_count: 1,
+            parts: 1,
+        };
+        let res_b = match ledger.try_charge_fast(&uid_b, &spec_b) {
+            FastCharge::Reserved(r) => r,
+            other => panic!("expected Reserved for uid_b, got {other:?}"),
+        };
+        log.append_ingress(IngressEnvelope {
+            parent_msg_id: other_msg,
+            parts: smallvec![sample_part("smpp_01", 0, other_msg, 1)],
+            charge: Some(res_b.token),
+            dlr_origin: None,
+        })
+        .await
+        .unwrap();
+
+        // Permanent failure refund for User A MUST persist durably without a periodic checkpoint.
+        let refund = RefundEvent {
+            parent_msg_id: failed_msg,
+            part_no: 1,
+            uid: uid_a.clone(),
+            early_refund: Money::from_micros(500_000),
+            late_escrow_release: Money::from_micros(500_000),
+            sms_count: 1,
+        };
+        assert!(ledger.refund_charge(refund).await.unwrap());
+
+        // Simulate crash: drop ledger without calling checkpoint_to_sqlite.
+        log.shutdown().await.unwrap();
+    }
+
+    // Reopen after crash.
+    let ledger2 = StandaloneLedger::open(&db_path).await.unwrap();
+    let (_log2, report) = StandaloneMessageLog::open_with_watermarks(
+        &wal_dir,
+        WalConfig::default(),
+        ledger2.checkpoint_wal_seq(),
+        &ledger2.user_checkpoint_watermarks(),
+    )
+    .unwrap();
+
+    // Global checkpoint_wal_seq MUST NOT have advanced past 1.
+    assert_eq!(ledger2.checkpoint_wal_seq(), 1);
+    assert_eq!(ledger2.user_checkpoint_watermarks()[&uid_a].wal_seq, 1);
+    assert_eq!(ledger2.user_checkpoint_watermarks()[&uid_b].wal_seq, 1);
+
+    // User A's refunded balance, released escrow, restored sms_count, and settled_bills dedup key MUST survive.
+    assert_eq!(
+        ledger2.get_quotas(&uid_a).unwrap().balance,
+        Some(Money::from_micros(2_000_000))
+    );
+    assert_eq!(ledger2.escrowed_balance(&uid_a), Some(Money::ZERO));
+    assert_eq!(ledger2.get_quotas(&uid_a).unwrap().submit_sm_count, Some(5));
+
+    // Replaying the same refund or settle after reopen MUST be deduplicated (no double-refund).
+    assert!(
+        !ledger2
+            .refund_charge(RefundEvent {
+                parent_msg_id: failed_msg,
+                part_no: 1,
+                uid: uid_a.clone(),
+                early_refund: Money::from_micros(500_000),
+                late_escrow_release: Money::from_micros(500_000),
+                sms_count: 1,
+            })
+            .await
+            .unwrap()
+    );
+    assert!(
+        !ledger2
+            .settle(BillingEvent {
+                parent_msg_id: failed_msg,
+                part_no: 1,
+                uid: uid_a.clone(),
+                amount: Money::from_micros(500_000),
+            })
+            .await
+            .unwrap()
+    );
+
+    // User B's uncheckpointed WAL early charge MUST NOT be skipped on recovery.
+    assert!(
+        report
+            .uncheckpointed_early_charges
+            .iter()
+            .any(|(_, tok)| tok.uid == uid_b),
+        "uid_b's uncheckpointed WAL early charge must be recovered"
+    );
+    let replayed = ledger2
+        .replay_early_charges(&report.uncheckpointed_early_charges)
+        .await
+        .unwrap();
+    assert_eq!(
+        replayed, 1,
+        "only uid_b's uncheckpointed charge should replay"
+    );
+    assert_eq!(
+        ledger2.get_quotas(&uid_b).unwrap().balance,
+        Some(Money::from_micros(1_000_000))
+    );
+    assert_eq!(ledger2.get_quotas(&uid_b).unwrap().submit_sm_count, Some(4));
+    assert_eq!(
+        ledger2.get_quotas(&uid_a).unwrap().balance,
+        Some(Money::from_micros(2_000_000))
+    );
+}
+
+#[tokio::test]
+async fn c5_abort_charge_after_midflight_checkpoint_persists_across_crash() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("c5_abort_crash.db");
+    let uid = Uid::new("c5_abort_user").unwrap();
+
+    {
+        let ledger = StandaloneLedger::open(&db_path).await.unwrap();
+        ledger
+            .ensure_user(
+                &uid,
+                &MtQuotas {
+                    balance: Some(Money::from_micros(2_000_000)),
+                    submit_sm_count: Some(5),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let spec = ChargeSpec {
+            required_balance: Money::from_micros(1_000_000),
+            early_charge: Money::from_micros(500_000),
+            late_charge: Money::from_micros(500_000),
+            sms_count: 1,
+            parts: 1,
+        };
+        let res = match ledger.try_charge_fast(&uid, &spec) {
+            FastCharge::Reserved(r) => r,
+            other => panic!("expected Reserved, got {other:?}"),
+        };
+
+        // Mid-flight checkpoint captures the reserved (deducted + escrowed) state at wal_seq = 5.
+        ledger.checkpoint_to_sqlite(5).await.unwrap();
+
+        // Ingress fails and calls abort_charge, then crashes before any subsequent periodic checkpoint.
+        ledger.abort_charge(res).await.unwrap();
+    }
+
+    let ledger2 = StandaloneLedger::open(&db_path).await.unwrap();
+    assert_eq!(
+        ledger2.get_quotas(&uid).unwrap().balance,
+        Some(Money::from_micros(2_000_000))
+    );
+    assert_eq!(ledger2.escrowed_balance(&uid), Some(Money::ZERO));
+    assert_eq!(ledger2.get_quotas(&uid).unwrap().submit_sm_count, Some(5));
+    assert_eq!(ledger2.user_checkpoint_watermarks()[&uid].wal_seq, 5);
+}
+
+#[tokio::test]
+async fn c5_persist_single_user_failure_restores_pending_settled() {
+    use crate::RefundEvent;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("c5_err_restore.db");
+    let ledger = StandaloneLedger::open(&db_path).await.unwrap();
+    let admin_pool = open_sqlite_pool(&db_path).await.unwrap();
+
+    let uid = Uid::new("c5_err_user").unwrap();
+    ledger
+        .ensure_user(
+            &uid,
+            &MtQuotas {
+                balance: Some(Money::from_micros(1_000_000)),
+                submit_sm_count: Some(3),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let msg_id = Uuid::now_v7();
+
+    // Force persist_single_user_locked inside refund_charge to fail by renaming `settled_bills`.
+    sqlx::query("ALTER TABLE settled_bills RENAME TO settled_bills_bak")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+
+    let err = ledger
+        .refund_charge(RefundEvent {
+            parent_msg_id: msg_id,
+            part_no: 1,
+            uid: uid.clone(),
+            early_refund: Money::from_micros(250_000),
+            late_escrow_release: Money::ZERO,
+            sms_count: 1,
+        })
+        .await
+        .expect_err("missing settled_bills table must fail refund_charge commit");
+    let _ = err;
+
+    // Restore `settled_bills` and run checkpoint: restored `pending_settled` key MUST be persisted.
+    sqlx::query("ALTER TABLE settled_bills_bak RENAME TO settled_bills")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    ledger.checkpoint_to_sqlite(1).await.unwrap();
+
+    let settled_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settled_bills")
+        .fetch_one(&admin_pool)
+        .await
+        .unwrap();
+    assert_eq!(settled_count, 1);
+}

@@ -36,14 +36,14 @@ Plan: [tasks/plan.md](plan.md) · Spec: [spec/SPEC-standalone-storage-durability
 **Description:** Add `persist_single_user_locked(&self, uid, atomics)` under `admin_lock` in `crates/smsg-store/src/standalone/ledger.rs` to atomically upsert `uid`'s `user_quotas` row (with `wal_seq = snap.persisted_wal_seq`, never advancing global `checkpoint_wal_seq` or touching other users) and insert `uid`'s `pending_settled` into `settled_bills` in one SQLite transaction, restoring `pending_settled` on commit error. Invoke it before returning from `StandaloneLedger::refund_charge` and `StandaloneLedger::abort_charge`.
 
 **Acceptance criteria:**
-- [ ] `refund_charge` followed by a simulated crash (drop without periodic checkpoint) + reopen preserves the refunded balance, released `escrowed_micros`, restored `sms_count`, and `settled_bills` dedup key (preventing double-refund on replay).
-- [ ] `abort_charge` after a mid-flight checkpoint followed by a simulated crash + reopen preserves the restored balance, `escrowed_micros`, and `sms_count`.
-- [ ] Persisting a single user via `refund_charge` or `abort_charge` does NOT advance global `checkpoint_wal_seq` or skip another user's uncheckpointed WAL early charges on recovery.
+- [x] `refund_charge` followed by a simulated crash (drop without periodic checkpoint) + reopen preserves the refunded balance, released `escrowed_micros`, restored `sms_count`, and `settled_bills` dedup key (preventing double-refund on replay).
+- [x] `abort_charge` after a mid-flight checkpoint followed by a simulated crash + reopen preserves the restored balance, `escrowed_micros`, and `sms_count`.
+- [x] Persisting a single user via `refund_charge` or `abort_charge` does NOT advance global `checkpoint_wal_seq` or skip another user's uncheckpointed WAL early charges on recovery.
 
 **Verification:**
-- [ ] Tests pass: `cargo nextest run -p smsg-store`
-- [ ] Lint clean: `cargo clippy -p smsg-store --all-targets -- -D warnings`
-- [ ] Task gate passes: `node scripts/verify.mjs task`
+- [x] Tests pass: `cargo nextest run -p smsg-store`
+- [x] Lint clean: `cargo clippy -p smsg-store --all-targets -- -D warnings`
+- [x] Task gate passes: `node scripts/verify.mjs task`
 
 **Dependencies:** Task 1
 
