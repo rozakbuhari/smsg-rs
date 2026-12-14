@@ -851,3 +851,190 @@ async fn client_tls_loads_native_certs_and_server_reloads_from_disk_files() {
     srv_task.await.unwrap().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn pre_bind_stalled_reader_enquire_link_flood_closes_and_releases_unauth_permit() {
+    use tokio::sync::Semaphore;
+
+    // Tiny 32-byte duplex buffer simulates TCP zero-window when client stops reading.
+    let (mut client, server) = tokio::io::duplex(32);
+    let sem = Arc::new(Semaphore::new(1));
+    let permit = sem.clone().try_acquire_owned().expect("1 permit");
+
+    let cfg = Arc::new(SmppServerConfig {
+        bind_timeout: Duration::from_millis(200),
+        write_timeout: Duration::from_millis(150),
+        ..Default::default()
+    });
+    let srv = tokio::spawn(serve_connection(
+        server,
+        test_peer(),
+        cfg,
+        Arc::new(AdvHandler::default()),
+        Arc::new(SmppServerRegistry::new()),
+        Arc::new(SmppServerStats::new()),
+        CancellationToken::new(),
+        Some(permit),
+    ));
+
+    // Flood pre-bind enquire_link PDUs without reading any responses back.
+    let mut codec = SmppCodec::default();
+    let mut wire = BytesMut::new();
+    for seq in 1..=10u32 {
+        codec.encode(&Pdu::enquire_link(seq), &mut wire).unwrap();
+    }
+    let _ = tokio::time::timeout(Duration::from_millis(300), client.write_all(&wire)).await;
+
+    // Server MUST NOT deadlock on write_all; it must disconnect and release the unauth permit.
+    tokio::time::timeout(Duration::from_secs(2), srv)
+        .await
+        .expect("serve_connection deadlocked on stalled pre-bind writer")
+        .unwrap();
+    assert_eq!(
+        sem.available_permits(),
+        1,
+        "unauth_permit must be released after disconnect"
+    );
+    drop(client);
+}
+
+#[tokio::test]
+async fn bound_session_stalled_reader_hits_write_timeout_and_closes() {
+    let (mut client, server) = tokio::io::duplex(64);
+    let registry = Arc::new(SmppServerRegistry::new());
+    let cfg = Arc::new(SmppServerConfig {
+        write_timeout: Duration::from_millis(150),
+        response_timeout: Duration::from_secs(10),
+        inactivity_timeout: Duration::from_secs(30),
+        enquire_link_interval: Duration::from_secs(30),
+        ..Default::default()
+    });
+    let srv = tokio::spawn(serve_connection(
+        server,
+        test_peer(),
+        cfg,
+        Arc::new(AdvHandler::default()),
+        registry.clone(),
+        Arc::new(SmppServerStats::new()),
+        CancellationToken::new(),
+        None,
+    ));
+
+    let mut rbuf = BytesMut::new();
+    write_pdu(
+        &mut client,
+        &bind_pdu(CommandId::BindReceiver, 1, "stalled"),
+    )
+    .await;
+    let br = read_pdu(&mut client, &mut rbuf).await.unwrap();
+    assert_eq!(br.command_status(), CommandStatus::EsmeRok);
+
+    // Stop reading on client and push deliver_sm PDUs larger than the 64-byte duplex buffer.
+    let reg = registry.clone();
+    let deliver_task = tokio::spawn(async move {
+        let mut last = Ok(CommandStatus::EsmeRok);
+        for _ in 0..4 {
+            last = reg
+                .deliver_to_user(
+                    "stalled",
+                    smsg_smpp::DeliverSm {
+                        short_message: bytes::Bytes::from(vec![b'X'; 128]),
+                        ..Default::default()
+                    },
+                    Duration::from_secs(2),
+                )
+                .await;
+            if last.is_err() {
+                break;
+            }
+        }
+        last
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), srv)
+        .await
+        .expect("bound session deadlocked on stalled outbound write")
+        .unwrap();
+    assert!(deliver_task.await.unwrap().is_err());
+    drop(client);
+}
+
+#[tokio::test]
+async fn pre_bind_enquire_link_allows_four_and_closes_on_fifth() {
+    let (mut client, server) = tokio::io::duplex(4096);
+    let cfg = Arc::new(SmppServerConfig::default());
+    let srv = tokio::spawn(serve_connection(
+        server,
+        test_peer(),
+        cfg,
+        Arc::new(AdvHandler::default()),
+        Arc::new(SmppServerRegistry::new()),
+        Arc::new(SmppServerStats::new()),
+        CancellationToken::new(),
+        None,
+    ));
+
+    let mut rbuf = BytesMut::new();
+    for seq in 1..=5u32 {
+        write_pdu(&mut client, &Pdu::enquire_link(seq)).await;
+        let resp = read_pdu(&mut client, &mut rbuf)
+            .await
+            .expect("enquire_link_resp");
+        assert_eq!(resp.command_id(), CommandId::EnquireLinkResp);
+        assert_eq!(resp.command_status(), CommandStatus::EsmeRinvbndsts);
+        assert_eq!(resp.sequence_number(), seq);
+    }
+
+    // After the 5th pre-bind enquire_link, the server closes the connection.
+    assert!(read_pdu(&mut client, &mut rbuf).await.is_none());
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn tls_stalled_reader_respects_bind_timeout_without_blocking_flush() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.key_pair.serialize_pem();
+    let server_tls =
+        smsg_smpp::build_server_tls_config_from_pem(cert_pem.as_bytes(), key_pem.as_bytes())
+            .expect("server tls");
+    let client_tls = build_client_tls_config_from_ca_pem(cert_pem.as_bytes()).expect("client tls");
+
+    let (client_io, server_io) = tokio::io::duplex(4096);
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_tls);
+    let connector = TlsConnector::from(client_tls);
+
+    let (tls_server, mut tls_client) =
+        tokio::try_join!(async { acceptor.accept(server_io).await }, async {
+            connector
+                .connect(parse_server_name("localhost").unwrap(), client_io)
+                .await
+        })
+        .expect("TLS handshake over duplex");
+
+    // bind_timeout (150ms) << write_timeout (10s): if TLS flush blocked synchronously, this would take 10s!
+    let cfg = Arc::new(SmppServerConfig {
+        bind_timeout: Duration::from_millis(150),
+        write_timeout: Duration::from_secs(10),
+        ..Default::default()
+    });
+    let srv = tokio::spawn(serve_connection(
+        tls_server,
+        test_peer(),
+        cfg,
+        Arc::new(AdvHandler::default()),
+        Arc::new(SmppServerRegistry::new()),
+        Arc::new(SmppServerStats::new()),
+        CancellationToken::new(),
+        None,
+    ));
+
+    // Send 1 pre-bind enquire_link and stop reading (TLS record buffered inside rustls/duplex).
+    write_pdu(&mut tls_client, &Pdu::enquire_link(1)).await;
+
+    tokio::time::timeout(Duration::from_secs(2), srv)
+        .await
+        .expect("TLS session froze in flush() instead of firing bind_timeout")
+        .unwrap();
+    drop(tls_client);
+}

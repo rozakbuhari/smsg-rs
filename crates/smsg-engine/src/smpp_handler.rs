@@ -22,6 +22,15 @@ impl EngineSmppServerHandler {
     pub fn new(engine: Arc<GatewayEngine>) -> Self {
         Self { engine }
     }
+
+    fn record_bind_failure(&self, ip: std::net::IpAddr) {
+        if self.engine.auth_cache.record_auth_failure(ip) {
+            self.engine
+                .telemetry
+                .auth_ip_lockouts_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl SmppServerHandler for EngineSmppServerHandler {
@@ -42,33 +51,32 @@ impl SmppServerHandler for EngineSmppServerHandler {
 
         let snapshot = self.engine.snapshots.load_full();
         let Some(user) = snapshot.user_by_username(req.system_id.as_str()) else {
-            if self.engine.auth_cache.record_auth_failure(peer_addr.ip()) {
-                self.engine
-                    .telemetry
-                    .auth_ip_lockouts_total
-                    .fetch_add(1, Ordering::Relaxed);
-            }
+            self.record_bind_failure(peer_addr.ip());
             debug!(system_id = %req.system_id, %peer_addr, "SMPP bind rejected: unknown system_id");
             return BindAuthResult::Rejected(CommandStatus::EsmeRinvsysid);
         };
 
         let group_enabled = snapshot.is_group_enabled(&user.gid);
         if !user.enabled || !group_enabled {
+            self.record_bind_failure(peer_addr.ip());
             warn!(uid = %user.uid, system_id = %req.system_id, "SMPP bind rejected: user or group disabled");
             return BindAuthResult::Rejected(CommandStatus::EsmeRbindfail);
         }
 
         if self.engine.smpp_registry.is_banned(user.uid.as_str()) {
+            self.record_bind_failure(peer_addr.ip());
             warn!(uid = %user.uid, system_id = %req.system_id, "SMPP bind rejected: user is banned");
             return BindAuthResult::Rejected(CommandStatus::EsmeRbindfail);
         }
 
         if !user.smpps.bind {
+            self.record_bind_failure(peer_addr.ip());
             warn!(uid = %user.uid, system_id = %req.system_id, "SMPP bind rejected: smpps.bind=false");
             return BindAuthResult::Rejected(CommandStatus::EsmeRbindfail);
         }
 
         if !user.smpps.is_ip_allowed(peer_addr.ip()) {
+            self.record_bind_failure(peer_addr.ip());
             warn!(uid = %user.uid, system_id = %req.system_id, %peer_addr, "SMPP bind rejected: IP not in allowlist");
             return BindAuthResult::Rejected(CommandStatus::EsmeRbindfail);
         }

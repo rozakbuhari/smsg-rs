@@ -108,6 +108,8 @@ pub struct SmppServerConfig {
     pub response_timeout: Duration,
     pub inactivity_timeout: Duration,
     pub drain_timeout: Duration,
+    /// Maximum duration an outbound write may stay stalled without forward progress before disconnecting.
+    pub write_timeout: Duration,
 }
 
 impl Default for SmppServerConfig {
@@ -124,6 +126,7 @@ impl Default for SmppServerConfig {
             response_timeout: Duration::from_secs(60),
             inactivity_timeout: Duration::from_secs(300),
             drain_timeout: Duration::from_secs(10),
+            write_timeout: Duration::from_secs(15),
         }
     }
 }

@@ -280,15 +280,24 @@ impl SmppServerRegistry {
             ordered
         };
 
+        let send_timeout = timeout.min(Duration::from_millis(500));
         let mut last_err = DeliverError::NoBoundReceiver(system_id.to_string());
         for candidate in candidates {
             let (tx, rx) = oneshot::channel();
             let cmd = make_cmd(tx);
-            if candidate.cmd_tx.send(cmd).await.is_err() {
-                last_err = DeliverError::SessionClosed;
-                continue;
+            match tokio::time::timeout(send_timeout, candidate.cmd_tx.send(cmd)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    last_err = DeliverError::SessionClosed;
+                    continue;
+                }
+                Err(_) => {
+                    last_err = DeliverError::Timeout;
+                    continue;
+                }
             }
-            match tokio::time::timeout(timeout + Duration::from_millis(250), rx).await {
+            match tokio::time::timeout(timeout.saturating_add(Duration::from_millis(250)), rx).await
+            {
                 Ok(Ok(Ok(status))) => return Ok(status),
                 Ok(Ok(Err(err @ DeliverError::EncodeFailed(_)))) => return Err(err),
                 Ok(Ok(Err(err))) => {
@@ -375,5 +384,54 @@ mod tests {
         assert_eq!(all[1].system_id, "bob");
         assert_eq!(all[1].bound_trx, 1);
         assert_eq!(all[1].submit_sm_count, 7);
+    }
+
+    #[tokio::test]
+    async fn deliver_with_failover_skips_full_cmd_channel_without_deadlocking() {
+        let reg = SmppServerRegistry::new();
+
+        // Session 1: 1-slot channel pre-filled with no reader -> cmd_tx.send would block forever.
+        let (stalled_tx, _stalled_rx) = mpsc::channel(1);
+        stalled_tx
+            .try_send(ServerSessionCmd::Unbind)
+            .expect("fill 1-slot channel");
+        reg.register_session(RegisteredSession {
+            session_id: reg.next_session_id(),
+            uid: CompactString::new("u1"),
+            system_id: CompactString::new("sys_full"),
+            bind_mode: BindMode::Receiver,
+            cmd_tx: stalled_tx,
+        });
+
+        // Session 2: healthy sibling receiver that immediately responds ESME_ROK.
+        let (healthy_tx, mut healthy_rx) = mpsc::channel(8);
+        reg.register_session(RegisteredSession {
+            session_id: reg.next_session_id(),
+            uid: CompactString::new("u1"),
+            system_id: CompactString::new("sys_full"),
+            bind_mode: BindMode::Receiver,
+            cmd_tx: healthy_tx,
+        });
+
+        let responder = tokio::spawn(async move {
+            while let Some(cmd) = healthy_rx.recv().await {
+                if let ServerSessionCmd::DeliverSm { reply, .. } = cmd {
+                    let _ = reply.send(Ok(CommandStatus::EsmeRok));
+                }
+            }
+        });
+
+        for _ in 0..3 {
+            let status = tokio::time::timeout(
+                Duration::from_secs(1),
+                reg.deliver_to_user("sys_full", DeliverSm::default(), Duration::from_millis(100)),
+            )
+            .await
+            .expect("deliver_to_user must not deadlock on full cmd_tx")
+            .expect("must fail over to healthy sibling");
+            assert_eq!(status, CommandStatus::EsmeRok);
+        }
+
+        responder.abort();
     }
 }

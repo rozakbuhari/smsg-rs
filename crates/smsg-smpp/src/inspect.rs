@@ -383,14 +383,14 @@ impl AnnotatedCursor<'_> {
     }
 
     fn read_tlvs(&mut self) -> Result<Vec<Tlv>, CodecError> {
+        // Precompute the end of non-zero bytes once (O(N) total) so trailing-zero check is O(1).
+        let non_zero_end = self.buf[self.pos..]
+            .iter()
+            .rposition(|&b| b != 0)
+            .map_or(self.pos, |idx| self.pos + idx + 1);
         let mut out = Vec::new();
         while self.remaining() >= 4 {
-            if self.buf[self.pos] == 0
-                && self.buf[self.pos + 1] == 0
-                && self.buf[self.pos + 2] == 0
-                && self.buf[self.pos + 3] == 0
-                && self.slice_remaining().iter().all(|&b| b == 0)
-            {
+            if self.pos >= non_zero_end {
                 let start = self.pos;
                 let end = self.buf.len();
                 self.fields.push(AnnotatedField {
@@ -406,6 +406,11 @@ impl AnnotatedCursor<'_> {
                 });
                 self.pos = end;
                 break;
+            }
+            if out.len() >= crate::codec::MAX_TLVS_PER_PDU {
+                return Err(CodecError::TooManyTlvs {
+                    max: crate::codec::MAX_TLVS_PER_PDU,
+                });
             }
             let tlv_start = self.pos;
             let tag = u16::from_be_bytes([self.buf[self.pos], self.buf[self.pos + 1]]);

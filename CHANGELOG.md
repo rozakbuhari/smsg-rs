@@ -10,6 +10,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.6.1] - 2026-12-14
+
+### Security
+- **Non-blocking, bounded SMPP server & client writes (`smsg-smpp`):** Multiplexed outbound writes and TLS flushes inside `tokio::select!` via `tokio::io::split` with a configurable `write_timeout` (`15s` default on server, `5–15s` on client), a `4 MiB` per-session outbound write buffer cap, bounded teardown flushes, and a cap of 4 pre-bind `enquire_link` PDUs in `SessionState::Open`. Eliminates unauthenticated pre-bind zero-window Slowloris slot exhaustion (`max_unauthenticated_conns`) and full-duplex TCP/TLS deadlocks.
+- **O(N) SMPP TLV decoding & count cap (`smsg-smpp`, `smsg-wasm`):** Precomputed trailing-zero boundaries once per PDU (`O(1)` per TLV) and enforced `MAX_TLVS_PER_PDU = 256` (`CodecError::TooManyTlvs`), eliminating quadratic CPU DoS and >10× heap amplification on crafted 64 KiB frames while preserving carrier trailing-zero padding leniency.
+- **Bounded DLR message-ID base conversion (`smsg-sms`, `smsg-wasm`):** Capped arbitrary-precision decimal↔hex conversion at `MAX_NUMERIC_ID_DIGITS = 256` with in-place long division, and enforced `MAX_DLR_INPUT_BYTES = 65_536` on `smsg-wasm::parse_dlr_text`, eliminating quadratic CPU/memory DoS on oversized `message_payload` DLRs.
+- **Hardened `AuthCache` & SMPP bind failure tracking (`smsg-core`, `smsg-engine`):**
+  - Enforced `is_ip_blocked` before credential cache lookups and re-checked lockout after acquiring Argon2id permits (with a `5s` permit wait timeout and `MAX_AUTH_PASSWORD_BYTES = 1024`), preventing locked-out cache hits and collapsing queued Argon2id stampedes.
+  - Normalized IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to IPv4 and non-mapped IPv6 addresses to `/64` prefixes for lockout/rate-limit bucketing.
+  - Replaced the unbounded keyed failure limiter with a bounded `moka` cache of per-IP limiters to prevent quadratic prune storms and unbounded memory growth under unique-IP floods.
+  - Recorded auth failures on SMPP bind rejections for disabled users/groups, banned users, `smpps.bind = false`, and `ip_allowlist` denials to throttle account enumeration.
+
+### Fixed
+- **SMPP multi-bind failover stall (`smsg-smpp`):** Bounded `SmppServerRegistry::deliver_with_failover` channel sends (`<= 500ms`) with saturating timeout arithmetic so a stalled RX/TRX session with a full command channel fails over promptly to healthy sibling binds.
+
+---
+
 ## [0.6.0] - 2026-12-08
 
 ### Added
