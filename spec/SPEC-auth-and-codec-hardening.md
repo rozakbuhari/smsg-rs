@@ -2,7 +2,7 @@
 
 - **Capability Map Module:** `auth-and-codec-hardening` ([capability-map.md](capability-map.md))
 - **Audit Findings Addressed:** `C1`, `H1`, `H2`, `H3`
-- **Status:** Proposed (awaiting human approval)
+- **Status:** Implemented (`v0.6.1`)
 
 ---
 
