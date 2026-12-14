@@ -143,12 +143,12 @@ Plan: [tasks/plan.md](plan.md) · Spec: [spec/SPEC-ingress-lifecycle-and-ci.md](
 **Description:** Switch `opentelemetry-otlp` in workspace `Cargo.toml` from `reqwest-client` to `reqwest-blocking-client` (with `reqwest-rustls`), ensure `TelemetryGuard` construction and `shutdown()` are safe when invoked from an async Tokio context (`crates/smsg/src/main.rs`), and add a regression test verifying real OTLP span export to a local loopback TCP listener with zero panics.
 
 **Acceptance criteria:**
-- [ ] Initializing OTLP tracing against a local loopback HTTP listener, recording a span, and shutting down succeeds inside a Tokio runtime with zero `no reactor running` panic and delivers a `POST /v1/traces` request.
-- [ ] `cargo deny check` and workspace clippy/tests pass cleanly.
+- [x] Initializing OTLP tracing against a local loopback HTTP listener, recording a span, and shutting down succeeds inside a Tokio runtime with zero `no reactor running` panic and delivers a `POST /v1/traces` request.
+- [x] `cargo deny check` and workspace clippy/tests pass cleanly.
 
 **Verification:**
-- [ ] Tests pass: `cargo nextest run -p smsg`
-- [ ] Audit clean: `cargo deny check`
+- [x] Tests pass: `cargo nextest run -p smsg`
+- [x] Audit clean: `cargo deny check`
 
 **Dependencies:** None
 
