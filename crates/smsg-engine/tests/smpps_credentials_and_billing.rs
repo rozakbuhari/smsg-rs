@@ -393,3 +393,50 @@ async fn smpps_two_phase_billing_ok_failure_and_insufficient_quotas() {
     engine.shutdown().await;
     smsc.shutdown();
 }
+
+#[tokio::test]
+async fn smpps_bind_rejections_record_auth_failures_and_trigger_ip_lockout() {
+    use smsg_smpp::{BindRequest, SmppServerHandler};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    let (_dir, engine) = common::open_test_engine(EngineConfig::default()).await;
+    common::upsert_group_and_user(&engine, "g_enum", "u_disabled", "esme_disabled", "pw", |u| {
+        u.enabled = false;
+    })
+    .await;
+    common::upsert_group_and_user(&engine, "g_enum", "u_nobind", "esme_nobind", "pw", |u| {
+        u.smpps.bind = false;
+    })
+    .await;
+    common::upsert_group_and_user(&engine, "g_enum", "u_ip", "esme_ip", "pw", |u| {
+        u.smpps.ip_allowlist = vec!["10.99.0.0/16".parse().unwrap()];
+    })
+    .await;
+    engine.reload_snapshot().await.expect("reload");
+
+    let handler = smsg_engine::EngineSmppServerHandler::new(engine.clone());
+
+    for (sys_id, ip_last_octet) in [("esme_disabled", 11u8), ("esme_nobind", 12), ("esme_ip", 13)] {
+        let peer_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, ip_last_octet));
+        let peer_addr = SocketAddr::new(peer_ip, 40000);
+        let req = BindRequest {
+            system_id: sys_id.into(),
+            password: "pw".into(),
+            ..Default::default()
+        };
+
+        // Default AuthCache quota is 20 failures/sec -> 21 rejected attempts must lock out the IP.
+        for _ in 0..25 {
+            let res = handler
+                .authenticate_bind(&req, smsg_core::BindMode::Transceiver, peer_addr)
+                .await;
+            assert!(matches!(res, smsg_smpp::BindAuthResult::Rejected(_)));
+        }
+        assert!(
+            engine.auth_cache.is_ip_blocked(peer_ip),
+            "repeated SMPP bind rejections for {sys_id} must trigger IP lockout"
+        );
+    }
+
+    engine.shutdown().await;
+}

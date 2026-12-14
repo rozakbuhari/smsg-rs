@@ -11,7 +11,10 @@ pub mod trace;
 pub mod user;
 
 #[cfg(feature = "runtime")]
-pub use auth::{AuthCache, AuthSuccess, DEFAULT_LOCKOUT_DURATION, MAX_LOCKOUT_MULTIPLIER};
+pub use auth::{
+    AuthCache, AuthSuccess, DEFAULT_ARGON_WAIT_TIMEOUT, DEFAULT_LOCKOUT_DURATION,
+    MAX_AUTH_PASSWORD_BYTES, MAX_LOCKOUT_MULTIPLIER, normalize_auth_ip,
+};
 pub use connector::{
     AddressValidationError, BindMode, CustomTlv, DlrMsgIdBase, HttpConnector, HttpMethod,
     MAX_ALPHANUMERIC_SENDER_SEPTETS, MAX_SMPP_ADDR_OCTETS, MoConnectorRef,
@@ -394,6 +397,157 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(25)).await;
         cache.prune_failure_limiter();
         assert_eq!(cache.failure_limiter_len(), 0);
+    }
+
+    #[cfg(feature = "runtime")]
+    #[tokio::test]
+    async fn auth_cache_blocks_locked_out_ip_even_on_cache_hit() {
+        use std::time::Duration;
+
+        let cache = AuthCache::with_lockout(100, 2, 1, Duration::from_secs(5));
+        let ip: IpAddr = "203.0.113.42".parse().unwrap();
+        let user = User::new(
+            Uid::new("u_hit").unwrap(),
+            Gid::new("g1").unwrap(),
+            "alice_hit",
+            PasswordHash::from_legacy_md5_plain("secret"),
+        );
+
+        // Warm the cache first.
+        assert!(cache.verify(&user, true, "secret", Some(ip)).await.is_some());
+        assert!(cache.try_verify_cached(&user, true, "secret").is_some());
+
+        // Trip lockout for this IP.
+        assert!(!cache.record_auth_failure(ip));
+        assert!(cache.record_auth_failure(ip));
+        assert!(cache.is_ip_blocked(ip));
+
+        // Locked-out IP MUST be rejected by verify() even though the password is cached.
+        assert!(
+            cache.verify(&user, true, "secret", Some(ip)).await.is_none(),
+            "locked-out IP must not bypass lockout via cache hit"
+        );
+    }
+
+    #[cfg(feature = "runtime")]
+    #[tokio::test]
+    async fn auth_cache_normalizes_ipv4_mapped_and_ipv6_slash64() {
+        use std::time::Duration;
+
+        let cache = AuthCache::with_lockout(100, 2, 1, Duration::from_secs(5));
+        let v4: IpAddr = "203.0.113.5".parse().unwrap();
+        let mapped: IpAddr = "::ffff:203.0.113.5".parse().unwrap();
+
+        assert_eq!(normalize_auth_ip(mapped), v4);
+        assert!(!cache.record_auth_failure(v4));
+        assert!(cache.record_auth_failure(mapped));
+        assert!(cache.is_ip_blocked(v4));
+        assert!(cache.is_ip_blocked(mapped));
+
+        // Two distinct hosts in the same IPv6 /64 share one lockout bucket.
+        let v6_a: IpAddr = "2001:db8:abcd:1234::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:abcd:1234:feed:beef:cafe:9999".parse().unwrap();
+        let v6_other: IpAddr = "2001:db8:abcd:5678::1".parse().unwrap();
+        assert_eq!(normalize_auth_ip(v6_a), normalize_auth_ip(v6_b));
+        assert_ne!(normalize_auth_ip(v6_a), normalize_auth_ip(v6_other));
+
+        assert!(!cache.record_auth_failure(v6_a));
+        assert!(cache.record_auth_failure(v6_b));
+        assert!(cache.is_ip_blocked(v6_a));
+        assert!(cache.is_ip_blocked(v6_b));
+        assert!(!cache.is_ip_blocked(v6_other));
+    }
+
+    #[cfg(feature = "runtime")]
+    #[tokio::test]
+    async fn auth_cache_rejects_oversized_password_and_rechecks_lockout_after_argon_permit() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        // 1 Argon2id permit, 1 failure/sec quota so the 2nd failure locks out the IP.
+        let cache = Arc::new(AuthCache::with_lockout(100, 1, 1, Duration::from_secs(5)));
+        let user = Arc::new(User::new(
+            Uid::new("u_argon").unwrap(),
+            Gid::new("g1").unwrap(),
+            "alice_argon",
+            PasswordHash::hash_argon2("correct-pw").unwrap(),
+        ));
+
+        // Oversized password (> MAX_AUTH_PASSWORD_BYTES) is rejected immediately and records failure.
+        let ip_big: IpAddr = "198.51.100.7".parse().unwrap();
+        let huge_pw = "A".repeat(MAX_AUTH_PASSWORD_BYTES + 1);
+        let t0 = Instant::now();
+        assert!(
+            cache
+                .verify(&user, true, &huge_pw, Some(ip_big))
+                .await
+                .is_none()
+        );
+        assert!(t0.elapsed().as_millis() < 50);
+        // Second oversized attempt trips lockout.
+        assert!(
+            cache
+                .verify(&user, true, &huge_pw, Some(ip_big))
+                .await
+                .is_none()
+        );
+        assert!(cache.is_ip_blocked(ip_big));
+
+        // Concurrent bad-password stampede: launch 20 bad logins concurrently from one IP.
+        // After the first 2 complete and lock out the IP, remaining queued waiters must bail out
+        // immediately on post-permit `is_ip_blocked` instead of hashing 18 more Argon2id digests.
+        let ip_stampede: IpAddr = "198.51.100.8".parse().unwrap();
+        let t_start = Instant::now();
+        let mut handles = Vec::new();
+        for i in 0..20 {
+            let c = Arc::clone(&cache);
+            let u = Arc::clone(&user);
+            handles.push(tokio::spawn(async move {
+                c.verify(&u, true, &format!("wrong-{i}"), Some(ip_stampede))
+                    .await
+            }));
+        }
+        for h in handles {
+            assert!(h.await.unwrap().is_none());
+        }
+        assert!(cache.is_ip_blocked(ip_stampede));
+        // 20 sequential Argon2id hashes would take ~2-4s+; with post-permit re-check only 2 run.
+        assert!(
+            t_start.elapsed() < Duration::from_millis(1200),
+            "Argon2id stampede was not collapsed after lockout: {:?}",
+            t_start.elapsed()
+        );
+    }
+
+    #[cfg(feature = "runtime")]
+    #[tokio::test]
+    async fn auth_cache_unique_ip_flood_stays_bounded_without_quadratic_prune_storm() {
+        use std::net::Ipv4Addr;
+        use std::time::{Duration, Instant};
+
+        // Small max_entries (1024 minimum cap) flooded with 4,000 distinct IPs in < 1s.
+        let cache = AuthCache::with_lockout(1024, 2, 10, Duration::from_secs(5));
+        let t0 = Instant::now();
+        for i in 0u32..4_000 {
+            let ip = IpAddr::V4(Ipv4Addr::new(
+                10,
+                ((i >> 16) & 0xff) as u8,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+            ));
+            cache.record_auth_failure(ip);
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "4k unique IP failures took too long ({elapsed:?}); quadratic prune storm regression"
+        );
+        cache.prune_failure_limiter();
+        assert!(
+            cache.failure_limiter_len() <= 1024,
+            "failure_limiter grew past max_failure_entries: {}",
+            cache.failure_limiter_len()
+        );
     }
 
     #[test]
