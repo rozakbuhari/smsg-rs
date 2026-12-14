@@ -1074,31 +1074,59 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
     info!("shutdown signal received; draining servers and engine");
     cancel.cancel();
 
-    if let Some(t) = sighup_task {
-        let _ = t.await;
+    let mut tasks = vec![
+        ("legacy", legacy_task),
+        ("rest", rest_task),
+        ("admin", admin_task),
+        ("smpp", smpp_task),
+    ];
+    for (name, task) in [
+        ("sighup", sighup_task),
+        ("tls_watcher", tls_watcher_task),
+        ("metrics", metrics_task),
+        ("smpp_tls", smpp_tls_task),
+        ("grpc", grpc_task),
+    ] {
+        if let Some(task) = task {
+            tasks.push((name, task));
+        }
     }
-    if let Some(t) = tls_watcher_task {
-        let _ = t.await;
+    let stragglers = drain_tasks_bounded(tasks, DEFAULT_SHUTDOWN_DRAIN_TIMEOUT).await;
+    if !stragglers.is_empty() {
+        warn!(
+            ?stragglers,
+            timeout_secs = DEFAULT_SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+            "listener drain timed out; aborted straggler tasks"
+        );
     }
 
-    let _ = legacy_task.await;
-    let _ = rest_task.await;
-    let _ = admin_task.await;
-    if let Some(t) = metrics_task {
-        let _ = t.await;
-    }
-    let _ = smpp_task.await;
-    if let Some(t) = smpp_tls_task {
-        let _ = t.await;
-    }
-    if let Some(t) = grpc_task {
-        let _ = t.await;
-    }
-
+    // Always reached: WAL flush, ledger checkpoint and HA lease release must run before SIGKILL.
     engine.shutdown().await;
     info!("smsg shutdown complete");
     telemetry_guard.shutdown();
     Ok(())
+}
+
+/// Upper bound on how long `smsg` waits for listener tasks to drain after a shutdown signal
+/// before aborting them and running `engine.shutdown()`.
+const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Awaits all `tasks` against one shared deadline (`timeout` from now), so total wait is the
+/// slowest task's completion time capped at `timeout`, not the sum. Tasks still running at the
+/// deadline are aborted; their names are returned.
+async fn drain_tasks_bounded<T>(
+    tasks: Vec<(&'static str, tokio::task::JoinHandle<T>)>,
+    timeout: Duration,
+) -> Vec<&'static str> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut stragglers = Vec::new();
+    for (name, mut task) in tasks {
+        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+            task.abort();
+            stragglers.push(name);
+        }
+    }
+    stragglers
 }
 
 async fn cmd_sim(sim: SimCommands) -> Result<()> {
@@ -1324,6 +1352,61 @@ async fn cmd_sim(sim: SimCommands) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_drain_timeout_default_is_15s() {
+        assert_eq!(DEFAULT_SHUTDOWN_DRAIN_TIMEOUT, Duration::from_secs(15));
+    }
+
+    #[tokio::test]
+    async fn drain_tasks_bounded_waits_concurrently_and_aborts_stragglers() {
+        let quick_a = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        });
+        let quick_b = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        });
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        let stuck_abort = stuck.abort_handle();
+
+        let started = tokio::time::Instant::now();
+        let stragglers = drain_tasks_bounded(
+            vec![("quick_a", quick_a), ("stuck", stuck), ("quick_b", quick_b)],
+            Duration::from_millis(400),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(stragglers, vec!["stuck"]);
+        assert!(
+            elapsed >= Duration::from_millis(400) && elapsed < Duration::from_secs(2),
+            "drain must be capped at the shared timeout, took {elapsed:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(stuck_abort.is_finished(), "straggler task must be aborted");
+    }
+
+    #[tokio::test]
+    async fn drain_tasks_bounded_returns_immediately_when_all_tasks_finish() {
+        let tasks: Vec<_> = (0..4)
+            .map(|_| {
+                (
+                    "listener",
+                    tokio::spawn(async {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }),
+                )
+            })
+            .collect();
+        let started = tokio::time::Instant::now();
+        let stragglers = drain_tasks_bounded(tasks, Duration::from_secs(5)).await;
+        let elapsed = started.elapsed();
+        assert!(stragglers.is_empty());
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "tasks must be drained concurrently, took {elapsed:?}"
+        );
+    }
 
     #[test]
     fn config_rejects_empty_admin_token_when_not_insecure_dev() {

@@ -12,7 +12,8 @@ pub mod service;
 
 pub use proto::FILE_DESCRIPTOR_SET;
 pub use service::{
-    ActiveAckStream, DEFAULT_BATCH_CONCURRENCY, DEFAULT_STREAM_MAX_IN_FLIGHT, MAX_GRPC_BATCH_SIZE,
+    ActiveAckStream, DEFAULT_BATCH_CONCURRENCY, DEFAULT_GRPC_MAX_CONCURRENT_STREAMS,
+    DEFAULT_STREAM_IDLE_TIMEOUT, DEFAULT_STREAM_MAX_IN_FLIGHT, MAX_GRPC_BATCH_SIZE,
     SmsgGatewayService, SmsgGatewayServiceConfig, extract_client_ip, gateway_error_to_status,
 };
 
@@ -53,6 +54,10 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 /// Default maximum decoded inbound gRPC message size (16 MiB).
 pub const DEFAULT_MAX_DECODING_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
+/// HTTP/2 PING interval used to detect dead or stalled gRPC peers.
+pub const DEFAULT_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Time to wait for an HTTP/2 PING ack before closing the connection.
+pub const DEFAULT_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
 
 const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 256;
@@ -326,6 +331,10 @@ pub struct GrpcServerConfig {
     pub max_decoding_message_size: usize,
     /// Maximum concurrent in-flight submissions per `StreamSubmit` stream.
     pub stream_max_in_flight: usize,
+    /// Maximum number of concurrently open `StreamSubmit` streams (server-wide).
+    pub max_concurrent_streams: usize,
+    /// Maximum time a `StreamSubmit` stream may wait for its next inbound item.
+    pub stream_idle_timeout: Duration,
 }
 
 impl Default for GrpcServerConfig {
@@ -340,6 +349,8 @@ impl Default for GrpcServerConfig {
             tcp_keepalive: Some(DEFAULT_TCP_KEEPALIVE),
             max_decoding_message_size: DEFAULT_MAX_DECODING_MESSAGE_SIZE,
             stream_max_in_flight: DEFAULT_STREAM_MAX_IN_FLIGHT,
+            max_concurrent_streams: DEFAULT_GRPC_MAX_CONCURRENT_STREAMS,
+            stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
         }
     }
 }
@@ -384,6 +395,8 @@ pub async fn serve_grpc_listener_with_config(
         .tcp_nodelay(true)
         .tcp_keepalive(cfg.tcp_keepalive)
         .http2_adaptive_window(Some(true))
+        .http2_keepalive_interval(Some(DEFAULT_HTTP2_KEEPALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(DEFAULT_HTTP2_KEEPALIVE_TIMEOUT))
         .concurrency_limit_per_connection(cfg.concurrency_limit_per_connection.max(1));
 
     if let Some(timeout) = cfg.request_timeout {
@@ -396,6 +409,8 @@ pub async fn serve_grpc_listener_with_config(
             trusted_proxies: cfg.trusted_proxies,
             max_batch_size: cfg.max_batch_size,
             stream_max_in_flight: cfg.stream_max_in_flight,
+            max_concurrent_streams: cfg.max_concurrent_streams,
+            stream_idle_timeout: cfg.stream_idle_timeout,
         },
     );
 

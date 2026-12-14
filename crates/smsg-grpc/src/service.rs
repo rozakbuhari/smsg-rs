@@ -3,6 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -16,7 +17,7 @@ use smsg_core::{
     TlvValueType as CoreTlvValueType, Uid, extract_forwarded_client_ip, smpp_status,
 };
 use smsg_engine::{GatewayEngine, GatewayTelemetry, MtSource, MtSubmitRequest, is_api_key_token};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Request, Response, Status, Streaming};
@@ -35,6 +36,10 @@ pub const MAX_GRPC_BATCH_SIZE: usize = 10_000;
 pub const DEFAULT_BATCH_CONCURRENCY: usize = 64;
 /// Default maximum concurrent in-flight submissions per `StreamSubmit` stream.
 pub const DEFAULT_STREAM_MAX_IN_FLIGHT: usize = 256;
+/// Default maximum number of concurrently open `StreamSubmit` streams per service.
+pub const DEFAULT_GRPC_MAX_CONCURRENT_STREAMS: usize = 512;
+/// Default time a `StreamSubmit` stream may stay open without receiving an inbound item.
+pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const STREAM_ACK_CHANNEL_CAP: usize = 512;
 
 /// Runtime options for [`SmsgGatewayService`].
@@ -47,6 +52,11 @@ pub struct SmsgGatewayServiceConfig {
     pub max_batch_size: usize,
     /// Maximum concurrent in-flight submissions per `StreamSubmit` stream.
     pub stream_max_in_flight: usize,
+    /// Maximum number of concurrently open `StreamSubmit` streams; extra streams are
+    /// rejected with `RESOURCE_EXHAUSTED`.
+    pub max_concurrent_streams: usize,
+    /// Maximum time a `StreamSubmit` stream may wait for its next inbound item.
+    pub stream_idle_timeout: Duration,
 }
 
 impl Default for SmsgGatewayServiceConfig {
@@ -55,6 +65,8 @@ impl Default for SmsgGatewayServiceConfig {
             trusted_proxies: Vec::new(),
             max_batch_size: MAX_GRPC_BATCH_SIZE,
             stream_max_in_flight: DEFAULT_STREAM_MAX_IN_FLIGHT,
+            max_concurrent_streams: DEFAULT_GRPC_MAX_CONCURRENT_STREAMS,
+            stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
         }
     }
 }
@@ -86,6 +98,7 @@ impl Drop for ActiveStreamGuard {
 pub struct ActiveAckStream {
     inner: ReceiverStream<Result<SubmitAck, Status>>,
     _guard: ActiveStreamGuard,
+    _stream_permit: OwnedSemaphorePermit,
 }
 
 impl Stream for ActiveAckStream {
@@ -110,6 +123,8 @@ pub struct SmsgGatewayService {
     trusted_proxies: Arc<[IpNet]>,
     max_batch_size: usize,
     stream_max_in_flight: usize,
+    stream_semaphore: Arc<Semaphore>,
+    stream_idle_timeout: Duration,
 }
 
 impl SmsgGatewayService {
@@ -123,6 +138,8 @@ impl SmsgGatewayService {
             trusted_proxies: Arc::from(cfg.trusted_proxies),
             max_batch_size: cfg.max_batch_size,
             stream_max_in_flight: cfg.stream_max_in_flight.max(1),
+            stream_semaphore: Arc::new(Semaphore::new(cfg.max_concurrent_streams.max(1))),
+            stream_idle_timeout: cfg.stream_idle_timeout,
         }
     }
 
@@ -835,6 +852,14 @@ impl SmsgGateway for SmsgGatewayService {
                 }
             }
 
+            // Server-wide cap on concurrently open streams; the permit lives inside the
+            // returned `ActiveAckStream` so it is released as soon as the stream is dropped.
+            let stream_permit = Arc::clone(&self.stream_semaphore)
+                .try_acquire_owned()
+                .map_err(|_| {
+                    Status::resource_exhausted("too many concurrent StreamSubmit streams")
+                })?;
+
             let mut inbound = request.into_inner();
             let (ack_tx, ack_rx) =
                 mpsc::channel::<Result<SubmitAck, Status>>(STREAM_ACK_CHANNEL_CAP);
@@ -842,13 +867,29 @@ impl SmsgGateway for SmsgGatewayService {
             let auth_arc = Arc::new(auth);
             let sem = Arc::new(Semaphore::new(self.stream_max_in_flight));
             let guard = ActiveStreamGuard::new(Arc::clone(&self.engine.telemetry));
+            let idle_timeout = self.stream_idle_timeout;
 
             tokio::spawn(async move {
                 loop {
                     let item = tokio::select! {
                         biased;
                         _ = ack_tx.closed() => break,
-                        item = inbound.next() => item,
+                        _ = engine.cancel.cancelled() => {
+                            // `try_send` so a client that stopped reading cannot stall shutdown.
+                            let _ = ack_tx.try_send(Err(Status::unavailable(
+                                "gateway is shutting down",
+                            )));
+                            break;
+                        }
+                        item = tokio::time::timeout(idle_timeout, inbound.next()) => match item {
+                            Ok(item) => item,
+                            Err(_) => {
+                                let _ = ack_tx.try_send(Err(Status::deadline_exceeded(
+                                    "StreamSubmit idle timeout elapsed",
+                                )));
+                                break;
+                            }
+                        },
                     };
                     let Some(item) = item else {
                         break;
@@ -858,6 +899,12 @@ impl SmsgGateway for SmsgGatewayService {
                             let permit = tokio::select! {
                                 biased;
                                 _ = ack_tx.closed() => break,
+                                _ = engine.cancel.cancelled() => {
+                                    let _ = ack_tx.try_send(Err(Status::unavailable(
+                                        "gateway is shutting down",
+                                    )));
+                                    break;
+                                }
                                 res = Arc::clone(&sem).acquire_owned() => match res {
                                     Ok(p) => p,
                                     Err(_) => break,
@@ -889,6 +936,7 @@ impl SmsgGateway for SmsgGatewayService {
             Ok(Response::new(ActiveAckStream {
                 inner: ReceiverStream::new(ack_rx),
                 _guard: guard,
+                _stream_permit: stream_permit,
             }))
         }
         .await;

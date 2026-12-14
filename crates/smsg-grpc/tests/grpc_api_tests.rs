@@ -2068,3 +2068,108 @@ async fn grpc_telemetry_counts_requests_errors_latency_and_active_streams() {
 
     harness.shutdown().await;
 }
+
+async fn open_idle_stream(
+    client: &mut SmsgGatewayClient<tonic::transport::Channel>,
+) -> Result<
+    (
+        mpsc::Sender<SubmitRequest>,
+        tonic::Streaming<smsg_grpc::proto::SubmitAck>,
+    ),
+    tonic::Status,
+> {
+    let (tx, rx) = mpsc::channel(4);
+    let stream = client
+        .stream_submit(with_basic_auth(
+            ReceiverStream::new(rx),
+            "alice",
+            "secret123",
+        ))
+        .await?
+        .into_inner();
+    Ok((tx, stream))
+}
+
+#[tokio::test]
+async fn grpc_stream_submit_over_max_concurrent_streams_is_resource_exhausted_and_permit_released()
+{
+    let harness = TestHarness::start_with_grpc_config(GrpcServerConfig {
+        max_concurrent_streams: 2,
+        ..GrpcServerConfig::default()
+    })
+    .await;
+    let mut client = harness.client().await;
+
+    let (tx1, mut s1) = open_idle_stream(&mut client).await.expect("stream 1");
+    let (_tx2, _s2) = open_idle_stream(&mut client).await.expect("stream 2");
+
+    let err = open_idle_stream(&mut client)
+        .await
+        .expect_err("third concurrent stream must be rejected");
+    assert_eq!(err.code(), Code::ResourceExhausted);
+
+    // Closing stream 1 releases its permit so a new stream can be opened.
+    drop(tx1);
+    while s1.message().await.unwrap().is_some() {}
+    drop(s1);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match open_idle_stream(&mut client).await {
+            Ok(_) => break,
+            Err(status) => {
+                assert_eq!(status.code(), Code::ResourceExhausted);
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "stream permit was not released after stream close"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_idle_stream_submit_terminates_promptly_on_engine_cancel() {
+    let harness = TestHarness::start().await;
+    let mut client = harness.client().await;
+
+    let (_tx, mut stream) = open_idle_stream(&mut client).await.expect("stream");
+    harness.engine.cancel.cancel();
+
+    let res = tokio::time::timeout(Duration::from_secs(2), stream.message())
+        .await
+        .expect("idle StreamSubmit must terminate promptly after engine.cancel");
+    match res {
+        Ok(None) => {}
+        Ok(Some(ack)) => panic!("unexpected ack after cancel: {ack:?}"),
+        Err(status) => assert_eq!(status.code(), Code::Unavailable),
+    }
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_idle_stream_submit_terminates_after_stream_idle_timeout() {
+    let harness = TestHarness::start_with_grpc_config(GrpcServerConfig {
+        stream_idle_timeout: Duration::from_millis(200),
+        ..GrpcServerConfig::default()
+    })
+    .await;
+    let mut client = harness.client().await;
+
+    let (_tx, mut stream) = open_idle_stream(&mut client).await.expect("stream");
+
+    let res = tokio::time::timeout(Duration::from_secs(3), stream.message())
+        .await
+        .expect("idle StreamSubmit must terminate after stream_idle_timeout");
+    match res {
+        Ok(None) => {}
+        Ok(Some(ack)) => panic!("unexpected ack on idle stream: {ack:?}"),
+        Err(status) => assert_eq!(status.code(), Code::DeadlineExceeded),
+    }
+
+    harness.shutdown().await;
+}

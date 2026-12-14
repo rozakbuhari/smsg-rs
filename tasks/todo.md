@@ -118,13 +118,13 @@ Plan: [tasks/plan.md](plan.md) · Spec: [spec/SPEC-ingress-lifecycle-and-ci.md](
 **Description:** Configure HTTP/2 keep-alives (`30s`/`15s`) in `crates/smsg-grpc/src/lib.rs`, add `max_concurrent_streams` (`512` default) and `stream_idle_timeout` (`300s` default) to `GrpcServerConfig`/`SmsgGatewayServiceConfig`, enforce the concurrency permit, idle timeout, and `engine.cancel.cancelled()` termination inside `stream_submit` (`crates/smsg-grpc/src/service.rs`), and drain all listener tasks concurrently under a `15s` cap before `engine.shutdown().await` in `crates/smsg/src/main.rs`.
 
 **Acceptance criteria:**
-- [ ] Opening more than `max_concurrent_streams` concurrent `StreamSubmit` streams returns `Status::resource_exhausted`, and closing a stream releases its permit.
-- [ ] An open idle `StreamSubmit` stream terminates immediately when `engine.cancel.cancel()` fires (and when `stream_idle_timeout` elapses).
-- [ ] `smsg` shutdown drains all listener tasks concurrently within `15s` and aborts stragglers so `engine.shutdown().await` always executes.
+- [x] Opening more than `max_concurrent_streams` concurrent `StreamSubmit` streams returns `Status::resource_exhausted`, and closing a stream releases its permit.
+- [x] An open idle `StreamSubmit` stream terminates immediately when `engine.cancel.cancel()` fires (and when `stream_idle_timeout` elapses).
+- [x] `smsg` shutdown drains all listener tasks concurrently within `15s` and aborts stragglers so `engine.shutdown().await` always executes.
 
 **Verification:**
-- [ ] Tests pass: `cargo nextest run -p smsg-grpc -p smsg`
-- [ ] Lint clean: `cargo clippy -p smsg-grpc -p smsg --all-targets -- -D warnings`
+- [x] Tests pass: `cargo nextest run -p smsg-grpc -p smsg`
+- [x] Lint clean: `cargo clippy -p smsg-grpc -p smsg --all-targets -- -D warnings`
 
 **Dependencies:** Task 4
 
