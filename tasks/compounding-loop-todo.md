@@ -91,14 +91,14 @@ Plan: [tasks/compounding-loop-plan.md](compounding-loop-plan.md) · Spec: [spec/
 **Description:** Implement `workflows/task-loop.py` for Antigravity's `run_workflow` tool with 6 phases: (1) Discover pending tasks via `scripts/parse-todo.mjs` and retrieve relevant learnings via `scripts/learnings.mjs search`, (2) Sequential fresh-context `agent()` per pending task (TDD + `verify.mjs task` + atomic commit + `parse-todo.mjs mark-done`), halting immediately on `blocked_human_gate` or `failed`, (3) Run `node scripts/verify.mjs pr` (+ at most 1 fresh-context fixer round if red), (4) Fresh-context adversarial reviewer on `<base_ref>..HEAD` (max 2 fix/re-review rounds), (5) Fresh-context compounder capturing 0–2 non-obvious lessons into `docs/learnings/` and committing directly onto the feature branch, and (6) Push branch and open a ready-for-review PR (`gh pr create`) — hard-stopping before any merge or release tag. Support `dry_run: true` for non-mutating verification.
 
 **Acceptance criteria:**
-- [ ] `python3 -m py_compile workflows/task-loop.py` passes cleanly.
-- [ ] Enforces fresh `agent()` context per task, per adversarial review, and per compound pass with strict JSON `schema` outputs.
-- [ ] Halts cleanly on `blocked_human_gate` or unrecovered failure; never merges to `main` or creates/pushes tags.
-- [ ] Supports `Args`: `spec_path`, `todo_path` (default `tasks/todo.md`), `plan_path` (default `tasks/plan.md`), `base_ref` (default `origin/main`), `max_tasks` (optional), `open_pr` (default `true`), `dry_run` (default `false`).
+- [x] `python3 -m py_compile workflows/task-loop.py` passes cleanly.
+- [x] Enforces fresh `agent()` context per task, per adversarial review, and per compound pass with strict JSON `schema` outputs.
+- [x] Halts cleanly on `blocked_human_gate` or unrecovered failure; never merges to `main` or creates/pushes tags.
+- [x] Supports `Args`: `spec_path`, `todo_path` (default `tasks/todo.md`), `plan_path` (default `tasks/plan.md`), `base_ref` (default `origin/main`), `max_tasks` (optional), `open_pr` (default `true`), `dry_run` (default `false`).
 
 **Verification:**
-- [ ] Syntax check: `python3 -m py_compile workflows/task-loop.py`
-- [ ] Guard check: `node scripts/floor-guard.mjs && node scripts/boundary-guard.mjs`
+- [x] Syntax check: `python3 -m py_compile workflows/task-loop.py`
+- [x] Guard check: `node scripts/floor-guard.mjs && node scripts/boundary-guard.mjs`
 
 **Dependencies:** Tasks 1, 2, 3
 
