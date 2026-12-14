@@ -62,12 +62,11 @@ let ranLlvmCov = false;
 
 const cleanupWorkspaceArtifacts = () => {
   if (env.VERIFY_KEEP_ARTIFACTS === '1') return;
-  if (!ranCargo && !ranLlvmCov) return;
   if (ranLlvmCov) {
     console.log('==> [cleanup] cargo llvm-cov clean --workspace');
     runBestEffort('cargo', ['llvm-cov', 'clean', '--workspace']);
   }
-  if (ranCargo) {
+  if (ranCargo && env.VERIFY_CLEAN_TARGET === '1') {
     console.log('==> [cleanup] cargo clean --workspace');
     runBestEffort('cargo', ['clean', '--workspace']);
   }
