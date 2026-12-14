@@ -1516,3 +1516,68 @@ async fn server_encode_error_never_desyncs_stream_and_deliver_data_sm_plus_cmdid
     assert!(read_pdu(&mut c_rx, &mut rbuf).await.is_none());
     srv.await.unwrap();
 }
+
+#[tokio::test]
+async fn client_stalled_peer_write_never_deadlocks_cancel_and_fails_window() {
+    use smsg_core::{Cid, SmppClientConfig};
+
+    let (client_stream, mut smsc_stream) = tokio::io::duplex(64);
+    let mut cfg = SmppClientConfig::new(Cid::new("stalled_smsc").unwrap(), "127.0.0.1", 2775);
+    cfg.max_window = 16;
+    cfg.response_timeout_secs = 1;
+    cfg.inactivity_timeout_secs = 30;
+    cfg.enquire_link_interval_secs = 30;
+
+    let (mut session, mut handle, _inbound_rx) = SmppClientSession::new(cfg, 64);
+    let sess_task = tokio::spawn(async move { session.run_on_stream(client_stream).await });
+
+    // Complete initial bind handshake on the mock SMSC side.
+    let mut rbuf = BytesMut::new();
+    let bind = read_pdu(&mut smsc_stream, &mut rbuf).await.unwrap();
+    assert_eq!(bind.command_id(), CommandId::BindTransceiver);
+    write_pdu(
+        &mut smsc_stream,
+        &Pdu::bind_resp(
+            CommandId::BindTransceiverResp,
+            CommandStatus::EsmeRok,
+            bind.sequence_number(),
+            "mock",
+        ),
+    )
+    .await;
+
+    // Wait until client reports bound.
+    handle.wait_until_bound().await.unwrap();
+
+    // Mock SMSC now stops reading completely (TCP zero-window). Submit large PDUs (> 64 bytes).
+    let h1 = handle.clone();
+    let sub1 = tokio::spawn(async move {
+        h1.submit_sm(SubmitSm {
+            short_message: Bytes::from(vec![b'A'; 200]),
+            ..Default::default()
+        })
+        .await
+    });
+    let h2 = handle.clone();
+    let sub2 = tokio::spawn(async move {
+        h2.submit_sm(SubmitSm {
+            short_message: Bytes::from(vec![b'B'; 200]),
+            ..Default::default()
+        })
+        .await
+    });
+
+    // Give client loop time to enqueue and hit duplex backpressure.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Cancel MUST break out promptly even while outbound write is stalled!
+    handle.shutdown();
+    let res = tokio::time::timeout(Duration::from_secs(2), sess_task)
+        .await
+        .expect("SmppClientSession::run_on_stream deadlocked on stalled write_all")
+        .unwrap();
+    assert!(res.is_ok());
+    assert!(sub1.await.unwrap().is_err());
+    assert!(sub2.await.unwrap().is_err());
+    drop(smsc_stream);
+}

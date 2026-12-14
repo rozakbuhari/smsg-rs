@@ -3,7 +3,7 @@ use crate::pdu::{BindRequest, DataSm, DeliverSm, Pdu, PduBody, SubmitSm};
 use crate::session::tls::{build_client_tls_config, parse_server_name};
 use crate::session::window::Window;
 use crate::status::{CommandId, CommandStatus};
-use bytes::BytesMut;
+use bytes::{Buf as _, BytesMut};
 use governor::clock::{Clock, DefaultClock};
 use governor::state::{InMemoryState, NotKeyed};
 use governor::{Quota, RateLimiter};
@@ -30,6 +30,27 @@ const WRITE_COALESCE_BATCH: usize = 128;
 const MAX_RECONNECT_BACKOFF_SECS: u64 = 300;
 const AUTH_ERROR_MIN_BACKOFF_SECS: u64 = 60;
 const UNBIND_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_OUTBOUND_WRITE_BUF_BYTES: usize = 4 * 1024 * 1024;
+const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
+
+async fn flush_client_bounded<W: AsyncWrite + Unpin>(
+    write_half: &mut W,
+    write_buf: &mut BytesMut,
+    stats: &SmppClientStats,
+    timeout: Duration,
+) {
+    if write_buf.is_empty() {
+        return;
+    }
+    stats.touch_sent();
+    let _ = tokio::time::timeout(timeout, async {
+        if write_half.write_all(write_buf).await.is_ok() {
+            let _ = write_half.flush().await;
+        }
+    })
+    .await;
+    write_buf.clear();
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -655,15 +676,22 @@ impl SmppClientSession {
                 address_range: self.config.addr_range.clone().unwrap_or_default(),
             },
         );
-        codec.encode(&bind_pdu, &mut write_buf)?;
-        stream.write_all(&write_buf).await?;
-        stream.flush().await?;
-        self.stats.touch_sent();
-        write_buf.clear();
-
         let bind_timeout = Duration::from_secs(self.config.bind_timeout_secs.max(1));
         let bind_deadline = tokio::time::sleep(bind_timeout);
         tokio::pin!(bind_deadline);
+
+        codec.encode(&bind_pdu, &mut write_buf)?;
+        tokio::select! {
+            _ = self.cancel.cancelled() => return Ok(true),
+            _ = self.unbind_notify.notified() => return Ok(true),
+            _ = &mut bind_deadline => return Err(SmppClientError::BindTimeout),
+            res = async {
+                stream.write_all(&write_buf).await?;
+                stream.flush().await
+            } => res?,
+        }
+        self.stats.touch_sent();
+        write_buf.clear();
 
         loop {
             let maybe_pdu = tokio::select! {
@@ -736,7 +764,7 @@ impl SmppClientSession {
         let mut pending_cmds: VecDeque<ClientCmd> = VecDeque::with_capacity(WRITE_COALESCE_BATCH);
         let res = self
             .run_bound_loop(
-                &mut stream,
+                stream,
                 &mut codec,
                 &mut read_buf,
                 &mut write_buf,
@@ -753,7 +781,7 @@ impl SmppClientSession {
     #[allow(clippy::too_many_arguments)]
     async fn run_bound_loop<S>(
         &mut self,
-        stream: &mut S,
+        stream: S,
         codec: &mut SmppCodec,
         read_buf: &mut BytesMut,
         write_buf: &mut BytesMut,
@@ -764,6 +792,7 @@ impl SmppClientSession {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let (mut read_half, mut write_half) = tokio::io::split(stream);
         let elink_period = Duration::from_secs(self.config.enquire_link_interval_secs.max(1));
         let mut elink_interval = tokio::time::interval(elink_period);
         elink_interval.reset();
@@ -771,6 +800,8 @@ impl SmppClientSession {
         let inactivity_dur = Duration::from_secs(self.config.inactivity_timeout_secs.max(1));
         let response_timeout = Duration::from_secs(self.config.response_timeout_secs.max(1));
         let pdu_read_timeout = Duration::from_secs(self.config.pdu_read_timeout_secs.max(1));
+        let write_timeout = Duration::from_secs(self.config.response_timeout_secs.clamp(5, 15));
+        let close_flush_timeout = write_timeout.min(CLOSE_FLUSH_TIMEOUT);
 
         let inactivity_sleep = tokio::time::sleep(inactivity_dur);
         tokio::pin!(inactivity_sleep);
@@ -779,6 +810,7 @@ impl SmppClientSession {
         let mut unbind_sent = false;
         let mut unbind_seq: Option<u32> = None;
         let mut unbind_deadline: Option<Instant> = None;
+        let mut write_deadline: Option<Instant> = None;
         let mut graceful = false;
         let mut read_scratch = [0u8; 8192];
         let mut partial_read_deadline: Option<Instant> = None;
@@ -803,12 +835,13 @@ impl SmppClientSession {
                     write_buf,
                     unbind_seq,
                 )? {
-                    if !write_buf.is_empty() {
-                        let _ = stream.write_all(write_buf).await;
-                        let _ = stream.flush().await;
-                        self.stats.touch_sent();
-                        write_buf.clear();
-                    }
+                    flush_client_bounded(
+                        &mut write_half,
+                        write_buf,
+                        &self.stats,
+                        close_flush_timeout,
+                    )
+                    .await;
                     graceful = unbind_sent;
                     return Ok(graceful);
                 }
@@ -857,12 +890,17 @@ impl SmppClientSession {
                 )?;
             }
 
-            // 4. Flush any encoded outbound frames BEFORE entering `select!` (and before any pacing wait).
-            if !write_buf.is_empty() {
-                stream.write_all(write_buf).await?;
-                stream.flush().await?;
-                self.stats.touch_sent();
-                write_buf.clear();
+            // 4. Enforce outbound write buffer cap and arm write stall deadline.
+            if write_buf.len() > MAX_OUTBOUND_WRITE_BUF_BYTES {
+                warn!(
+                    cid = %self.config.cid,
+                    queued = write_buf.len(),
+                    "SMPP client outbound write buffer exceeded limit; dropping session"
+                );
+                return Ok(false);
+            }
+            if !write_buf.is_empty() && write_deadline.is_none() {
+                write_deadline = Some(Instant::now() + write_timeout);
             }
 
             let avail = aimd.current_limit().saturating_sub(window.len());
@@ -890,6 +928,12 @@ impl SmppClientSession {
                     None => std::future::pending().await,
                 }
             };
+            let write_timeout_fut = async {
+                match write_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
 
             tokio::select! {
                 biased;
@@ -897,12 +941,20 @@ impl SmppClientSession {
                 _ = self.cancel.cancelled() => {
                     if !unbind_sent {
                         self.set_state(SmppClientState::Unbinding);
-                        let seq = window.next_sequence();
-                        let _ = codec.encode(&Pdu::unbind(seq), write_buf);
-                        let _ = stream.write_all(write_buf).await;
-                        let _ = stream.flush().await;
-                        self.stats.touch_sent();
-                        write_buf.clear();
+                        // Only attempt graceful unbind flush if the outbound socket is not already stalled.
+                        if write_buf.is_empty() {
+                            let seq = window.next_sequence();
+                            let _ = codec.encode(&Pdu::unbind(seq), write_buf);
+                            flush_client_bounded(
+                                &mut write_half,
+                                write_buf,
+                                &self.stats,
+                                close_flush_timeout,
+                            )
+                            .await;
+                        } else {
+                            write_buf.clear();
+                        }
                     }
                     return Ok(true);
                 }
@@ -922,7 +974,32 @@ impl SmppClientSession {
                     )?;
                 }
 
-                read_res = stream.read(&mut read_scratch) => {
+                // Non-blocking outbound writes multiplexed with reads, timers, and cancellation.
+                write_res = write_half.write(write_buf), if !write_buf.is_empty() => {
+                    match write_res {
+                        Ok(0) => return Err(SmppClientError::Closed),
+                        Ok(n) => {
+                            write_buf.advance(n);
+                            self.stats.touch_sent();
+                            if write_buf.is_empty() {
+                                write_deadline = None;
+                                match tokio::time::timeout(write_timeout, write_half.flush()).await {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(err)) => return Err(SmppClientError::Io(err)),
+                                    Err(_) => {
+                                        warn!(cid = %self.config.cid, "SMPP client flush timed out");
+                                        return Ok(false);
+                                    }
+                                }
+                            } else {
+                                write_deadline = Some(Instant::now() + write_timeout);
+                            }
+                        }
+                        Err(err) => return Err(SmppClientError::Io(err)),
+                    }
+                }
+
+                read_res = read_half.read(&mut read_scratch) => {
                     match read_res {
                         Ok(0) => {
                             return Ok(graceful);
@@ -937,6 +1014,15 @@ impl SmppClientSession {
                             return Err(SmppClientError::Io(err));
                         }
                     }
+                }
+
+                _ = write_timeout_fut => {
+                    warn!(
+                        cid = %self.config.cid,
+                        queued = write_buf.len(),
+                        "SMPP client outbound write timeout; dropping session"
+                    );
+                    return Ok(false);
                 }
 
                 _ = partial_timeout_fut => {
@@ -973,12 +1059,19 @@ impl SmppClientSession {
                 count = self.cmd_rx.recv_many(&mut batch, max_batch), if can_accept_cmds => {
                     if count == 0 {
                         // All handles dropped -> graceful unbind.
-                        let seq = window.next_sequence();
-                        let _ = codec.encode(&Pdu::unbind(seq), write_buf);
-                        let _ = stream.write_all(write_buf).await;
-                        let _ = stream.flush().await;
-                        self.stats.touch_sent();
-                        write_buf.clear();
+                        if write_buf.is_empty() {
+                            let seq = window.next_sequence();
+                            let _ = codec.encode(&Pdu::unbind(seq), write_buf);
+                            flush_client_bounded(
+                                &mut write_half,
+                                write_buf,
+                                &self.stats,
+                                close_flush_timeout,
+                            )
+                            .await;
+                        } else {
+                            write_buf.clear();
+                        }
                         return Ok(true);
                     }
                     pending_cmds.extend(batch.drain(..));
