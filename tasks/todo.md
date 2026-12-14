@@ -9,16 +9,16 @@ Plan: [tasks/plan.md](plan.md) · Spec: [spec/SPEC-ingress-lifecycle-and-ci.md](
 **Description:** Add canonical byte-safe `extract_forwarded_client_ip` and `parse_forwarded_ip_token` helpers in `crates/smsg-core/src/proxy.rs` (scanning `X-Forwarded-For` raw bytes right-to-left, tolerating `[IPv6]` and `:port`, never falling back to `X-Real-IP` when any `X-Forwarded-For` header is present, reading rightmost `X-Real-IP` when XFF is absent, and matching both raw and canonical IPv4 against `trusted_proxies`). Delegate `crates/smsg-http/src/proxy.rs` and `crates/smsg-grpc/src/service.rs` to it.
 
 **Acceptance criteria:**
-- [ ] `X-Forwarded-For: \x80, 198.51.100.7` alongside `X-Real-IP: 10.0.0.99` extracts `198.51.100.7` in both HTTP and gRPC.
-- [ ] A fully malformed `X-Forwarded-For` header with `X-Real-IP` present falls back to canonical `peer_ip`, never `X-Real-IP`.
-- [ ] `[2001:db8::1]:443`, `[2001:db8::1]`, and `203.0.113.5:54321` parse cleanly.
-- [ ] When no `X-Forwarded-For` header exists and multiple `X-Real-IP` headers exist, the rightmost `X-Real-IP` is used.
-- [ ] IPv4-mapped IPv6 CIDRs (`::ffff:10.0.0.0/104`) in `trusted_proxies` match in both HTTP and gRPC.
+- [x] `X-Forwarded-For: \x80, 198.51.100.7` alongside `X-Real-IP: 10.0.0.99` extracts `198.51.100.7` in both HTTP and gRPC.
+- [x] A fully malformed `X-Forwarded-For` header with `X-Real-IP` present falls back to canonical `peer_ip`, never `X-Real-IP`.
+- [x] `[2001:db8::1]:443`, `[2001:db8::1]`, and `203.0.113.5:54321` parse cleanly.
+- [x] When no `X-Forwarded-For` header exists and multiple `X-Real-IP` headers exist, the rightmost `X-Real-IP` is used.
+- [x] IPv4-mapped IPv6 CIDRs (`::ffff:10.0.0.0/104`) in `trusted_proxies` match in both HTTP and gRPC.
 
 **Verification:**
-- [ ] Tests pass: `cargo nextest run -p smsg-core -p smsg-http -p smsg-grpc`
-- [ ] WASM check: `cargo check -p smsg-wasm --target wasm32-unknown-unknown`
-- [ ] Lint clean: `cargo clippy -p smsg-core -p smsg-http -p smsg-grpc --all-targets -- -D warnings`
+- [x] Tests pass: `cargo nextest run -p smsg-core -p smsg-http -p smsg-grpc`
+- [x] WASM check: `cargo check -p smsg-wasm --target wasm32-unknown-unknown`
+- [x] Lint clean: `cargo clippy -p smsg-core -p smsg-http -p smsg-grpc --all-targets -- -D warnings`
 
 **Dependencies:** None
 

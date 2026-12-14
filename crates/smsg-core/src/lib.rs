@@ -5,6 +5,7 @@ pub mod error;
 pub mod group;
 pub mod ids;
 pub mod money;
+pub mod proxy;
 pub mod routable;
 #[cfg(feature = "runtime")]
 pub mod trace;
@@ -28,6 +29,9 @@ pub use error::{GatewayError, smpp_status};
 pub use group::Group;
 pub use ids::{Cid, Fid, Gid, IdError, Uid, validate_username};
 pub use money::{BillingPolicy, Money, default_refund_on_permanent_failure};
+pub use proxy::{
+    canonical_ip, extract_forwarded_client_ip, is_trusted_proxy, parse_forwarded_ip_token,
+};
 pub use routable::{DlrLevel, PduParamLocks, RoutableMo, RoutableMt};
 #[cfg(feature = "runtime")]
 pub use trace::{TRACEPARENT_HEADER, TraceContext};
