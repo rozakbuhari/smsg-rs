@@ -480,3 +480,122 @@ async fn multipart_sar_udh8_udh16_message_payload_vendor_tlvs_and_data_sm_preser
     drop(client);
     srv.await.unwrap();
 }
+
+#[tokio::test]
+async fn deliver_to_user_fails_over_from_stalled_rx_to_healthy_sibling() {
+    let cfg = Arc::new(SmppServerConfig {
+        write_timeout: Duration::from_millis(200),
+        response_timeout: Duration::from_millis(250),
+        ..Default::default()
+    });
+    let handler = Arc::new(CaptureHandler::default());
+    let registry = Arc::new(SmppServerRegistry::new());
+    let stats = Arc::new(SmppServerStats::new());
+    let cancel = CancellationToken::new();
+
+    // RX-1: tiny 64-byte duplex buffer whose client stops reading right after bind.
+    let (mut stalled_client, stalled_srv) = tokio::io::duplex(64);
+    let srv_stalled = tokio::spawn(serve_connection(
+        stalled_srv,
+        test_peer(),
+        cfg.clone(),
+        handler.clone(),
+        registry.clone(),
+        stats.clone(),
+        cancel.clone(),
+        None,
+    ));
+    let mut rbuf1 = BytesMut::new();
+    write_pdu(
+        &mut stalled_client,
+        &bind_pdu(CommandId::BindReceiver, 1, "failover_sys"),
+    )
+    .await;
+    assert_eq!(
+        read_pdu(&mut stalled_client, &mut rbuf1)
+            .await
+            .unwrap()
+            .command_status(),
+        CommandStatus::EsmeRok
+    );
+
+    // RX-2: healthy sibling receiver that ACKs every deliver_sm.
+    let (mut healthy_client, healthy_srv) = tokio::io::duplex(16 * 1024);
+    let srv_healthy = tokio::spawn(serve_connection(
+        healthy_srv,
+        test_peer(),
+        cfg.clone(),
+        handler.clone(),
+        registry.clone(),
+        stats.clone(),
+        cancel.clone(),
+        None,
+    ));
+    let mut rbuf2 = BytesMut::new();
+    write_pdu(
+        &mut healthy_client,
+        &bind_pdu(CommandId::BindReceiver, 2, "failover_sys"),
+    )
+    .await;
+    assert_eq!(
+        read_pdu(&mut healthy_client, &mut rbuf2)
+            .await
+            .unwrap()
+            .command_status(),
+        CommandStatus::EsmeRok
+    );
+
+    let healthy_count = Arc::new(AtomicUsize::new(0));
+    let healthy_count_bg = healthy_count.clone();
+    let responder = tokio::spawn(async move {
+        let mut buf = BytesMut::new();
+        while let Some(pdu) = read_pdu(&mut healthy_client, &mut buf).await {
+            match pdu.command_id() {
+                CommandId::DeliverSm => {
+                    healthy_count_bg.fetch_add(1, Ordering::Relaxed);
+                    write_pdu(
+                        &mut healthy_client,
+                        &Pdu::deliver_sm_resp(CommandStatus::EsmeRok, pdu.sequence_number(), ""),
+                    )
+                    .await;
+                }
+                CommandId::Unbind => {
+                    write_pdu(
+                        &mut healthy_client,
+                        &Pdu::unbind_resp(CommandStatus::EsmeRok, pdu.sequence_number()),
+                    )
+                    .await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // Deliver 4 messages with payloads > 64 bytes: any message routed first to stalled RX-1
+    // MUST fail over cleanly to healthy RX-2 without deadlocking.
+    for i in 0..4u32 {
+        let st = tokio::time::timeout(
+            Duration::from_secs(2),
+            registry.deliver_to_user(
+                "failover_sys",
+                DeliverSm {
+                    short_message: Bytes::from(vec![b'A' + (i as u8); 128]),
+                    ..Default::default()
+                },
+                Duration::from_millis(400),
+            ),
+        )
+        .await
+        .expect("deliver_to_user deadlocked instead of failing over")
+        .expect("deliver_to_user must succeed on healthy sibling");
+        assert_eq!(st, CommandStatus::EsmeRok);
+    }
+    assert_eq!(healthy_count.load(Ordering::Relaxed), 4);
+
+    cancel.cancel();
+    drop(stalled_client);
+    let _ = responder.await;
+    srv_stalled.await.unwrap();
+    srv_healthy.await.unwrap();
+}
