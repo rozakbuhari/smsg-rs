@@ -1354,7 +1354,7 @@
     },
     "summary": "High-performance SMS gateway modern REST v2 and Admin Management APIs",
     "title": "smsg-rs HTTP & Admin API",
-    "version": "0.6.1"
+    "version": "0.6.2"
   },
   "openapi": "3.1.0",
   "paths": {

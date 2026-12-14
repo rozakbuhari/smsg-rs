@@ -414,10 +414,25 @@ struct TelemetryGuard {
     tracer_provider: Option<SdkTracerProvider>,
 }
 
+/// Flushes and shuts down `provider` on a dedicated OS thread.
+///
+/// `SdkTracerProvider::shutdown` blocks until the batch processor finishes its final
+/// export (and drops the blocking reqwest client, which owns an internal runtime).
+/// Running it off the caller's thread keeps it safe when invoked from inside a Tokio
+/// runtime (including `current_thread`), where blocking or dropping a runtime panics.
+fn shutdown_tracer_provider(provider: SdkTracerProvider) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("smsg-otel-shutdown".to_owned())
+        .spawn(move || provider.shutdown().map_err(|err| err.to_string()))
+        .map_err(|err| format!("failed to spawn shutdown thread: {err}"))?
+        .join()
+        .map_err(|_| "tracer provider shutdown thread panicked".to_owned())?
+}
+
 impl TelemetryGuard {
     fn shutdown(mut self) {
         if let Some(provider) = self.tracer_provider.take()
-            && let Err(err) = provider.shutdown()
+            && let Err(err) = shutdown_tracer_provider(provider)
         {
             eprintln!("warning: failed to shut down OpenTelemetry tracer provider: {err}");
         }
@@ -427,7 +442,7 @@ impl TelemetryGuard {
 impl Drop for TelemetryGuard {
     fn drop(&mut self) {
         if let Some(provider) = self.tracer_provider.take() {
-            let _ = provider.shutdown();
+            let _ = shutdown_tracer_provider(provider);
         }
     }
 }
@@ -441,6 +456,29 @@ fn init_plain_tracing(filter: EnvFilter, json: bool) {
     } else {
         let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
     }
+}
+
+/// Builds the OTLP/HTTP batch tracer provider for `endpoint`.
+///
+/// The batch span processor exports from its own dedicated OS thread (outside any
+/// Tokio runtime), so the exporter must use the blocking reqwest client; an async
+/// client there panics with "no reactor running".
+fn build_otlp_tracer_provider(
+    endpoint: &str,
+    tel: &config::TelemetryConfig,
+) -> Result<SdkTracerProvider, opentelemetry_otlp::ExporterBuildError> {
+    let exporter = opentelemetry_otlp::SpanExporter::builder()
+        .with_http()
+        .with_endpoint(endpoint)
+        .build()?;
+    let resource = Resource::builder()
+        .with_service_name(tel.service_name.clone())
+        .build();
+    Ok(SdkTracerProvider::builder()
+        .with_batch_exporter(exporter)
+        .with_sampler(Sampler::TraceIdRatioBased(tel.sample_ratio))
+        .with_resource(resource)
+        .build())
 }
 
 fn init_tracing(
@@ -469,12 +507,8 @@ fn init_tracing(
         };
     };
 
-    let exporter = match opentelemetry_otlp::SpanExporter::builder()
-        .with_http()
-        .with_endpoint(endpoint)
-        .build()
-    {
-        Ok(exp) => exp,
+    let provider = match build_otlp_tracer_provider(endpoint, tel) {
+        Ok(provider) => provider,
         Err(err) => {
             eprintln!(
                 "warning: failed to initialize OTLP span exporter ({endpoint}): {err}; falling back to plain tracing"
@@ -487,15 +521,6 @@ fn init_tracing(
     };
 
     opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
-
-    let resource = Resource::builder()
-        .with_service_name(tel.service_name.clone())
-        .build();
-    let provider = SdkTracerProvider::builder()
-        .with_batch_exporter(exporter)
-        .with_sampler(Sampler::TraceIdRatioBased(tel.sample_ratio))
-        .with_resource(resource)
-        .build();
     opentelemetry::global::set_tracer_provider(provider.clone());
 
     let otel_layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("smsg-rs"));
@@ -783,7 +808,7 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
 
     app_cfg.apply_bootstrap(&engine).await?;
 
-    let cancel = CancellationToken::new();
+    let cancel = derive_listener_cancel_token(&engine);
     let trusted_proxies = app_cfg.parsed_trusted_proxies()?;
     let tls_registry = Arc::new(TlsReloadRegistry::new());
     let base_http_opts = app_cfg.http.to_server_options(trusted_proxies.clone());
@@ -1072,33 +1097,74 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
 
     wait_for_shutdown_signal().await;
     info!("shutdown signal received; draining servers and engine");
-    cancel.cancel();
+    trigger_graceful_shutdown(&engine, &cancel);
 
-    if let Some(t) = sighup_task {
-        let _ = t.await;
+    let mut tasks = vec![
+        ("legacy", legacy_task),
+        ("rest", rest_task),
+        ("admin", admin_task),
+        ("smpp", smpp_task),
+    ];
+    for (name, task) in [
+        ("sighup", sighup_task),
+        ("tls_watcher", tls_watcher_task),
+        ("metrics", metrics_task),
+        ("smpp_tls", smpp_tls_task),
+        ("grpc", grpc_task),
+    ] {
+        if let Some(task) = task {
+            tasks.push((name, task));
+        }
     }
-    if let Some(t) = tls_watcher_task {
-        let _ = t.await;
+    let stragglers = drain_tasks_bounded(tasks, DEFAULT_SHUTDOWN_DRAIN_TIMEOUT).await;
+    if !stragglers.is_empty() {
+        warn!(
+            ?stragglers,
+            timeout_secs = DEFAULT_SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+            "listener drain timed out; aborted straggler tasks"
+        );
     }
 
-    let _ = legacy_task.await;
-    let _ = rest_task.await;
-    let _ = admin_task.await;
-    if let Some(t) = metrics_task {
-        let _ = t.await;
-    }
-    let _ = smpp_task.await;
-    if let Some(t) = smpp_tls_task {
-        let _ = t.await;
-    }
-    if let Some(t) = grpc_task {
-        let _ = t.await;
-    }
-
+    // Always reached: WAL flush, ledger checkpoint and HA lease release must run before SIGKILL.
     engine.shutdown().await;
     info!("smsg shutdown complete");
     telemetry_guard.shutdown();
     Ok(())
+}
+
+/// Derives the listener shutdown token from `engine.cancel` so listener drain, `/readyz`,
+/// `/secure/sendbatch`, and gRPC `StreamSubmit` share one shutdown signal.
+fn derive_listener_cancel_token(engine: &GatewayEngine) -> CancellationToken {
+    engine.cancel.child_token()
+}
+
+/// Cancels both `engine.cancel` and `listener_cancel` at the start of graceful listener drain
+/// so `/readyz` flips to `503` and in-flight batch/stream tasks exit immediately.
+fn trigger_graceful_shutdown(engine: &GatewayEngine, listener_cancel: &CancellationToken) {
+    engine.cancel.cancel();
+    listener_cancel.cancel();
+}
+
+/// Upper bound on how long `smsg` waits for listener tasks to drain after a shutdown signal
+/// before aborting them and running `engine.shutdown()`.
+const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Awaits all `tasks` against one shared deadline (`timeout` from now), so total wait is the
+/// slowest task's completion time capped at `timeout`, not the sum. Tasks still running at the
+/// deadline are aborted; their names are returned.
+async fn drain_tasks_bounded<T>(
+    tasks: Vec<(&'static str, tokio::task::JoinHandle<T>)>,
+    timeout: Duration,
+) -> Vec<&'static str> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut stragglers = Vec::new();
+    for (name, mut task) in tasks {
+        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+            task.abort();
+            stragglers.push(name);
+        }
+    }
+    stragglers
 }
 
 async fn cmd_sim(sim: SimCommands) -> Result<()> {
@@ -1324,6 +1390,191 @@ async fn cmd_sim(sim: SimCommands) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Minimal loopback OTLP/HTTP collector: accepts one request, records its
+    /// request line, and replies `200 OK`.
+    fn spawn_loopback_otlp_collector() -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                return;
+            }
+            let mut content_length = 0usize;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            let _ = reader.read_exact(&mut body);
+            let mut stream = stream;
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            let _ = tx.send(format!("{} body={}", request_line.trim_end(), body.len()));
+        });
+        (format!("http://{addr}/v1/traces"), rx)
+    }
+
+    #[tokio::test]
+    async fn otlp_tracing_exports_span_to_loopback_inside_tokio_without_panic() {
+        use opentelemetry::trace::{Tracer as _, TracerProvider as _};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let panics = Arc::new(AtomicUsize::new(0));
+        let hook_panics = Arc::clone(&panics);
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            hook_panics.fetch_add(1, Ordering::SeqCst);
+            previous_hook(info);
+        }));
+
+        let (endpoint, received) = spawn_loopback_otlp_collector();
+        let tel = config::TelemetryConfig {
+            otlp_endpoint: Some(endpoint.clone()),
+            service_name: "smsg-otlp-test".to_owned(),
+            sample_ratio: 1.0,
+        };
+        let provider = build_otlp_tracer_provider(&endpoint, &tel).expect("build OTLP provider");
+        provider
+            .tracer("smsg-rs")
+            .in_span("otlp-loopback-span", |_cx| {});
+
+        let guard = TelemetryGuard {
+            tracer_provider: Some(provider),
+        };
+        guard.shutdown();
+
+        let request = received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("loopback collector must receive an OTLP export request");
+        assert!(
+            request.starts_with("POST /v1/traces "),
+            "unexpected request: {request}"
+        );
+        assert!(
+            !request.ends_with("body=0"),
+            "export body must not be empty"
+        );
+        assert_eq!(panics.load(Ordering::SeqCst), 0, "no panics allowed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn otlp_telemetry_guard_drop_flushes_spans_inside_multi_thread_runtime() {
+        use opentelemetry::trace::{Tracer as _, TracerProvider as _};
+
+        let (endpoint, received) = spawn_loopback_otlp_collector();
+        let tel = config::TelemetryConfig::default();
+        let provider = build_otlp_tracer_provider(&endpoint, &tel).expect("build OTLP provider");
+        provider
+            .tracer("smsg-rs")
+            .in_span("otlp-drop-span", |_cx| {});
+
+        drop(TelemetryGuard {
+            tracer_provider: Some(provider),
+        });
+
+        let request = received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("dropping the guard must flush spans to the collector");
+        assert!(
+            request.starts_with("POST /v1/traces "),
+            "unexpected request: {request}"
+        );
+    }
+
+    #[test]
+    fn shutdown_drain_timeout_default_is_15s() {
+        assert_eq!(DEFAULT_SHUTDOWN_DRAIN_TIMEOUT, Duration::from_secs(15));
+    }
+
+    #[tokio::test]
+    async fn drain_tasks_bounded_waits_concurrently_and_aborts_stragglers() {
+        let quick_a = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        });
+        let quick_b = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        });
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        let stuck_abort = stuck.abort_handle();
+
+        let started = tokio::time::Instant::now();
+        let stragglers = drain_tasks_bounded(
+            vec![("quick_a", quick_a), ("stuck", stuck), ("quick_b", quick_b)],
+            Duration::from_millis(400),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(stragglers, vec!["stuck"]);
+        assert!(
+            elapsed >= Duration::from_millis(400) && elapsed < Duration::from_secs(2),
+            "drain must be capped at the shared timeout, took {elapsed:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(stuck_abort.is_finished(), "straggler task must be aborted");
+    }
+
+    #[tokio::test]
+    async fn drain_tasks_bounded_returns_immediately_when_all_tasks_finish() {
+        let tasks: Vec<_> = (0..4)
+            .map(|_| {
+                (
+                    "listener",
+                    tokio::spawn(async {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }),
+                )
+            })
+            .collect();
+        let started = tokio::time::Instant::now();
+        let stragglers = drain_tasks_bounded(tasks, Duration::from_secs(5)).await;
+        let elapsed = started.elapsed();
+        assert!(stragglers.is_empty());
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "tasks must be drained concurrently, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_cancels_engine_and_listener_tokens_together() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let engine = GatewayEngine::open(dir.path(), EngineConfig::default())
+            .await
+            .expect("open engine");
+        let listener_cancel = derive_listener_cancel_token(&engine);
+
+        assert!(engine.readiness_check().await.is_ok());
+        assert!(!engine.cancel.is_cancelled());
+        assert!(!listener_cancel.is_cancelled());
+
+        trigger_graceful_shutdown(&engine, &listener_cancel);
+
+        assert!(engine.cancel.is_cancelled());
+        assert!(listener_cancel.is_cancelled());
+        assert!(
+            engine.readiness_check().await.is_err(),
+            "/readyz must fail immediately when graceful shutdown begins"
+        );
+
+        engine.shutdown().await;
+    }
 
     #[test]
     fn config_rejects_empty_admin_token_when_not_insecure_dev() {

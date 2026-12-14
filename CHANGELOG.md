@@ -10,6 +10,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.6.2] - 2026-12-14
+
+### Security
+- **Eliminate `/secure/sendbatch` memory-amplification OOM (`smsg-http`, `smsg-engine`):** Replaced per-recipient `MtSubmitRequest` pre-cloning with an `Arc`-shared lazy template and acquired the batch concurrency permit before parsing/expanding recipients, capping memory overhead and making active/sleeping batch workers cancel-aware on shutdown (`C2`).
+- **Unified byte-safe trusted-proxy client IP extraction (`smsg-core`, `smsg-http`, `smsg-grpc`):** Replaced lossy UTF-8 header handling with a shared byte-level `X-Forwarded-For` / `X-Real-IP` parser that handles RFC 7230 `obs-text`, `[IPv6]` / `host:port` tokens, rightmost `X-Real-IP`, and stops unsafe fallback to `X-Real-IP` when `X-Forwarded-For` is present (`H6`).
+- **HTTP/gRPC Slowloris & stream hardening with bounded shutdown drain (`smsg-http`, `smsg-grpc`, `smsg`):** Added a 10s HTTP/1 header-read timeout, HTTP/2 keep-alives, a 4,096 concurrent HTTP connection cap, gRPC `StreamSubmit` concurrency/idle/cancellation guards, and a concurrent bounded shutdown drain that cancels `engine.cancel` and `StreamSubmit` together so WAL flush, ledger checkpoint, and HA lease release always run before `SIGKILL` (`H7`).
+- **GitHub Actions workflow hardening (`.github/workflows/release.yml`, `ci.yml`):** Eliminated shell interpolation of `${{ inputs.tag }}` / `${{ steps.tag.outputs.name }}`, added strict semver tag validation, and scoped `GITHUB_TOKEN` permissions minimally per job (`H8`).
+
+### Fixed
+- **OTLP distributed tracing Tokio-reactor panic (`smsg`):** Switched `opentelemetry-otlp` to `reqwest-blocking-client` and moved tracer provider shutdown off the Tokio worker thread, preventing `there is no reactor running` panics during span export and graceful shutdown (`H13`).
+
+---
+
 ## [0.6.1] - 2026-12-14
 
 ### Security

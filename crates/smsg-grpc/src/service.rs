@@ -3,6 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -13,11 +14,12 @@ use futures_util::stream::{self, StreamExt};
 use ipnet::IpNet;
 use smsg_core::{
     CustomTlv, GatewayError, HttpMethod, Money, TRACEPARENT_HEADER,
-    TlvValueType as CoreTlvValueType, Uid, smpp_status,
+    TlvValueType as CoreTlvValueType, Uid, extract_forwarded_client_ip, smpp_status,
 };
 use smsg_engine::{GatewayEngine, GatewayTelemetry, MtSource, MtSubmitRequest, is_api_key_token};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Request, Response, Status, Streaming};
 
@@ -35,6 +37,10 @@ pub const MAX_GRPC_BATCH_SIZE: usize = 10_000;
 pub const DEFAULT_BATCH_CONCURRENCY: usize = 64;
 /// Default maximum concurrent in-flight submissions per `StreamSubmit` stream.
 pub const DEFAULT_STREAM_MAX_IN_FLIGHT: usize = 256;
+/// Default maximum number of concurrently open `StreamSubmit` streams per service.
+pub const DEFAULT_GRPC_MAX_CONCURRENT_STREAMS: usize = 512;
+/// Default time a `StreamSubmit` stream may stay open without receiving an inbound item.
+pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const STREAM_ACK_CHANNEL_CAP: usize = 512;
 
 /// Runtime options for [`SmsgGatewayService`].
@@ -47,6 +53,11 @@ pub struct SmsgGatewayServiceConfig {
     pub max_batch_size: usize,
     /// Maximum concurrent in-flight submissions per `StreamSubmit` stream.
     pub stream_max_in_flight: usize,
+    /// Maximum number of concurrently open `StreamSubmit` streams; extra streams are
+    /// rejected with `RESOURCE_EXHAUSTED`.
+    pub max_concurrent_streams: usize,
+    /// Maximum time a `StreamSubmit` stream may wait for its next inbound item.
+    pub stream_idle_timeout: Duration,
 }
 
 impl Default for SmsgGatewayServiceConfig {
@@ -55,6 +66,8 @@ impl Default for SmsgGatewayServiceConfig {
             trusted_proxies: Vec::new(),
             max_batch_size: MAX_GRPC_BATCH_SIZE,
             stream_max_in_flight: DEFAULT_STREAM_MAX_IN_FLIGHT,
+            max_concurrent_streams: DEFAULT_GRPC_MAX_CONCURRENT_STREAMS,
+            stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
         }
     }
 }
@@ -86,6 +99,7 @@ impl Drop for ActiveStreamGuard {
 pub struct ActiveAckStream {
     inner: ReceiverStream<Result<SubmitAck, Status>>,
     _guard: ActiveStreamGuard,
+    _stream_permit: OwnedSemaphorePermit,
 }
 
 impl Stream for ActiveAckStream {
@@ -110,6 +124,9 @@ pub struct SmsgGatewayService {
     trusted_proxies: Arc<[IpNet]>,
     max_batch_size: usize,
     stream_max_in_flight: usize,
+    stream_semaphore: Arc<Semaphore>,
+    stream_idle_timeout: Duration,
+    shutdown_token: CancellationToken,
 }
 
 impl SmsgGatewayService {
@@ -118,12 +135,23 @@ impl SmsgGatewayService {
     }
 
     pub fn with_config(engine: Arc<GatewayEngine>, cfg: SmsgGatewayServiceConfig) -> Self {
+        let shutdown_token = engine.cancel.clone();
         Self {
             engine,
             trusted_proxies: Arc::from(cfg.trusted_proxies),
             max_batch_size: cfg.max_batch_size,
             stream_max_in_flight: cfg.stream_max_in_flight.max(1),
+            stream_semaphore: Arc::new(Semaphore::new(cfg.max_concurrent_streams.max(1))),
+            stream_idle_timeout: cfg.stream_idle_timeout,
+            shutdown_token,
         }
+    }
+
+    /// Attaches a listener/server shutdown token so open `StreamSubmit` streams terminate
+    /// promptly when either `engine.cancel` or `shutdown_token` is cancelled.
+    pub fn with_shutdown_token(mut self, shutdown_token: CancellationToken) -> Self {
+        self.shutdown_token = shutdown_token;
+        self
     }
 
     #[inline]
@@ -228,82 +256,27 @@ impl SmsgGatewayService {
     }
 }
 
-fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(v6)),
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-    }
-}
-
-fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[IpNet]) -> bool {
-    let canonical = canonical_ip(ip);
-    trusted_proxies
-        .iter()
-        .any(|net| net.contains(&ip) || net.contains(&canonical))
-}
-
 /// Extracts the effective client IP for a gRPC request.
 ///
-/// Only honors `x-forwarded-for` (rightmost untrusted hop) and `x-real-ip` metadata when
-/// `remote_addr` belongs to one of `trusted_proxies`; otherwise returns `remote_addr`'s IP.
+/// Only honors `x-forwarded-for` (rightmost untrusted hop, scanned byte-safely
+/// right-to-left) and rightmost `x-real-ip` (only when `x-forwarded-for` is
+/// absent) when `remote_addr` belongs to one of `trusted_proxies`; otherwise
+/// returns `remote_addr`'s canonical IP.
 pub fn extract_client_ip(
     remote_addr: Option<SocketAddr>,
     metadata: &MetadataMap,
     trusted_proxies: &[IpNet],
 ) -> Option<IpAddr> {
     let peer = remote_addr?.ip();
-    let canonical_peer = canonical_ip(peer);
-
-    if trusted_proxies.is_empty() || !is_trusted_proxy(peer, trusted_proxies) {
-        return Some(canonical_peer);
-    }
-
-    // Collect `x-forwarded-for` entries across potentially repeated headers in wire order.
-    let mut xff_tokens: Vec<&str> = Vec::new();
-    let mut xff_malformed = false;
-    for val in metadata.get_all("x-forwarded-for") {
-        let Ok(raw) = val.to_str() else {
-            xff_malformed = true;
-            break;
-        };
-        for part in raw.split(',') {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                xff_tokens.push(trimmed);
-            }
-        }
-    }
-
-    if !xff_malformed && !xff_tokens.is_empty() {
-        let mut last_valid: Option<IpAddr> = None;
-        let mut hit_invalid = false;
-        for token in xff_tokens.into_iter().rev() {
-            let Ok(ip) = token.parse::<IpAddr>() else {
-                hit_invalid = true;
-                break;
-            };
-            let cip = canonical_ip(ip);
-            last_valid = Some(cip);
-            if !is_trusted_proxy(ip, trusted_proxies) {
-                return Some(cip);
-            }
-        }
-        if !hit_invalid && let Some(ip) = last_valid {
-            return Some(ip);
-        }
-    }
-
-    if let Some(real_ip_val) = metadata.get("x-real-ip")
-        && let Ok(raw) = real_ip_val.to_str()
-        && let Ok(ip) = raw.trim().parse::<IpAddr>()
-    {
-        return Some(canonical_ip(ip));
-    }
-
-    Some(canonical_peer)
+    Some(extract_forwarded_client_ip(
+        peer,
+        trusted_proxies,
+        metadata
+            .get_all("x-forwarded-for")
+            .iter()
+            .map(|v| v.as_bytes()),
+        metadata.get_all("x-real-ip").iter().map(|v| v.as_bytes()),
+    ))
 }
 
 /// Extracts caller credentials from:
@@ -890,20 +863,45 @@ impl SmsgGateway for SmsgGatewayService {
                 }
             }
 
+            // Server-wide cap on concurrently open streams; the permit lives inside the
+            // returned `ActiveAckStream` so it is released as soon as the stream is dropped.
+            let stream_permit = Arc::clone(&self.stream_semaphore)
+                .try_acquire_owned()
+                .map_err(|_| {
+                    Status::resource_exhausted("too many concurrent StreamSubmit streams")
+                })?;
+
             let mut inbound = request.into_inner();
             let (ack_tx, ack_rx) =
                 mpsc::channel::<Result<SubmitAck, Status>>(STREAM_ACK_CHANNEL_CAP);
             let engine = Arc::clone(&self.engine);
+            let shutdown_token = self.shutdown_token.clone();
             let auth_arc = Arc::new(auth);
             let sem = Arc::new(Semaphore::new(self.stream_max_in_flight));
             let guard = ActiveStreamGuard::new(Arc::clone(&self.engine.telemetry));
+            let idle_timeout = self.stream_idle_timeout;
 
             tokio::spawn(async move {
                 loop {
                     let item = tokio::select! {
                         biased;
                         _ = ack_tx.closed() => break,
-                        item = inbound.next() => item,
+                        () = wait_stream_shutdown(&engine.cancel, &shutdown_token) => {
+                            // `try_send` so a client that stopped reading cannot stall shutdown.
+                            let _ = ack_tx.try_send(Err(Status::unavailable(
+                                "gateway is shutting down",
+                            )));
+                            break;
+                        }
+                        item = tokio::time::timeout(idle_timeout, inbound.next()) => match item {
+                            Ok(item) => item,
+                            Err(_) => {
+                                let _ = ack_tx.try_send(Err(Status::deadline_exceeded(
+                                    "StreamSubmit idle timeout elapsed",
+                                )));
+                                break;
+                            }
+                        },
                     };
                     let Some(item) = item else {
                         break;
@@ -913,6 +911,12 @@ impl SmsgGateway for SmsgGatewayService {
                             let permit = tokio::select! {
                                 biased;
                                 _ = ack_tx.closed() => break,
+                                () = wait_stream_shutdown(&engine.cancel, &shutdown_token) => {
+                                    let _ = ack_tx.try_send(Err(Status::unavailable(
+                                        "gateway is shutting down",
+                                    )));
+                                    break;
+                                }
                                 res = Arc::clone(&sem).acquire_owned() => match res {
                                     Ok(p) => p,
                                     Err(_) => break,
@@ -944,6 +948,7 @@ impl SmsgGateway for SmsgGatewayService {
             Ok(Response::new(ActiveAckStream {
                 inner: ReceiverStream::new(ack_rx),
                 _guard: guard,
+                _stream_permit: stream_permit,
             }))
         }
         .await;
@@ -1001,6 +1006,17 @@ impl SmsgGateway for SmsgGatewayService {
         }
         .await;
         self.record_rpc(res)
+    }
+}
+
+/// Resolves when either `engine_cancel` or the server's `shutdown_token` is cancelled.
+async fn wait_stream_shutdown(
+    engine_cancel: &CancellationToken,
+    shutdown_token: &CancellationToken,
+) {
+    tokio::select! {
+        () = engine_cancel.cancelled() => {}
+        () = shutdown_token.cancelled() => {}
     }
 }
 
@@ -1075,18 +1091,18 @@ mod tests {
     }
 
     #[test]
-    fn extract_client_ip_falls_back_to_x_real_ip_and_rejects_malformed_xff() {
+    fn extract_client_ip_rejects_malformed_xff_without_falling_back_to_x_real_ip() {
         let trusted: Vec<IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
         let peer = Some(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 5), 50000)));
 
-        // Malformed rightmost XFF must NOT skip left to spoofed 1.2.3.4; falls back to x-real-ip.
+        // Malformed rightmost XFF must NOT skip left to spoofed 1.2.3.4 and must NOT fall back to x-real-ip.
         let meta = meta_with(&[
             ("x-forwarded-for", "1.2.3.4, not-an-ip"),
             ("x-real-ip", "198.51.100.88"),
         ]);
         assert_eq!(
             extract_client_ip(peer, &meta, &trusted),
-            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88)))
+            Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)))
         );
 
         // Malformed both -> falls back to proxy peer IP.
@@ -1097,6 +1113,71 @@ mod tests {
         assert_eq!(
             extract_client_ip(peer, &meta_bad, &trusted),
             Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)))
+        );
+    }
+
+    #[test]
+    fn extract_client_ip_handles_obs_text_xff_ports_rightmost_real_ip_and_mapped_cidrs() {
+        let trusted: Vec<IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
+        let peer = Some(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 5), 50000)));
+
+        // 1. Non-ASCII obs-text on the left of XFF must not drop proxy-appended IP or fall back to X-Real-IP.
+        let mut raw_headers = tonic::codegen::http::HeaderMap::new();
+        raw_headers.append(
+            "x-forwarded-for",
+            tonic::codegen::http::HeaderValue::from_bytes(b"\x80, 198.51.100.7").unwrap(),
+        );
+        raw_headers.append(
+            "x-real-ip",
+            tonic::codegen::http::HeaderValue::from_static("10.0.0.99"),
+        );
+        let obs_meta = MetadataMap::from_headers(raw_headers);
+        assert_eq!(
+            extract_client_ip(peer, &obs_meta, &trusted),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))
+        );
+
+        // 2. Bracketed IPv6 and :port suffixes parse cleanly.
+        for (raw, expected) in [
+            (
+                "[2001:db8::1]:443",
+                "2001:db8::1".parse::<IpAddr>().unwrap(),
+            ),
+            ("[2001:db8::1]", "2001:db8::1".parse::<IpAddr>().unwrap()),
+            (
+                "203.0.113.5:54321",
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)),
+            ),
+        ] {
+            let meta = meta_with(&[("x-forwarded-for", raw)]);
+            assert_eq!(
+                extract_client_ip(peer, &meta, &trusted),
+                Some(expected),
+                "failed to parse XFF token {raw}"
+            );
+        }
+
+        // 3. Multiple X-Real-IP headers with no XFF -> rightmost X-Real-IP wins.
+        let multi_real = meta_with(&[("x-real-ip", "1.2.3.4"), ("x-real-ip", "198.51.100.77")]);
+        assert_eq!(
+            extract_client_ip(peer, &multi_real, &trusted),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)))
+        );
+
+        // 4. IPv4-mapped IPv6 CIDR in trusted_proxies matches both mapped and IPv4 peers/hops.
+        let mapped_trusted: Vec<IpNet> = vec!["::ffff:10.0.0.0/104".parse().unwrap()];
+        let mapped_peer = Some(SocketAddr::from((
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x0a00, 0x0005),
+            50000,
+        )));
+        let mapped_meta = meta_with(&[("x-forwarded-for", "198.51.100.42, 10.0.0.9")]);
+        assert_eq!(
+            extract_client_ip(mapped_peer, &mapped_meta, &mapped_trusted),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)))
+        );
+        assert_eq!(
+            extract_client_ip(peer, &mapped_meta, &mapped_trusted),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)))
         );
     }
 

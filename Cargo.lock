@@ -2183,7 +2183,6 @@ dependencies = [
  "prost",
  "reqwest 0.13.5",
  "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -2933,7 +2932,9 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -3460,7 +3461,7 @@ dependencies = [
 
 [[package]]
 name = "smsg"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -3501,7 +3502,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-core"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "argon2",
  "bitflags",
@@ -3530,7 +3531,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-engine"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "arc-swap",
  "async-nats",
@@ -3577,7 +3578,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-grpc"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -3612,7 +3613,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-http"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "arc-swap",
  "axum",
@@ -3623,6 +3624,8 @@ dependencies = [
  "governor",
  "hex",
  "http",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "rcgen",
  "reqwest 0.12.28",
@@ -3652,7 +3655,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-router"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -3674,7 +3677,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-sim"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "axum",
  "bytes",
@@ -3704,7 +3707,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-smpp"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -3740,7 +3743,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-sms"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "bytes",
  "compact_str",
@@ -3755,7 +3758,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-store"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "async-nats",
  "blake3",
@@ -3784,7 +3787,7 @@ dependencies = [
 
 [[package]]
 name = "smsg-wasm"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "bytes",
  "serde",

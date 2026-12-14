@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -166,6 +166,7 @@ struct TestHarness {
     addr: SocketAddr,
     grpc_cancel: CancellationToken,
     smsc_cancel: CancellationToken,
+    server_task: tokio::task::JoinHandle<()>,
     captured_submits: Arc<Mutex<Vec<CapturedSubmitSm>>>,
 }
 
@@ -279,7 +280,7 @@ impl TestHarness {
         let grpc_cancel = CancellationToken::new();
         let srv_engine = Arc::clone(&engine);
         let srv_cancel = grpc_cancel.clone();
-        tokio::spawn(async move {
+        let server_task = tokio::spawn(async move {
             let res = match grpc_cfg {
                 Some(cfg) => {
                     serve_grpc_listener_with_config(listener, srv_engine, cfg, srv_cancel).await
@@ -297,6 +298,7 @@ impl TestHarness {
             addr,
             grpc_cancel,
             smsc_cancel,
+            server_task,
             captured_submits,
         }
     }
@@ -1076,6 +1078,39 @@ async fn grpc_native_rustls_tls_handshake_and_rpc_succeeds() {
     harness.shutdown().await;
 }
 
+async fn ensure_grpc_ip_locked_out(
+    client: &SmsgGatewayClient<tonic::transport::Channel>,
+    engine: &GatewayEngine,
+    expected_locked_ip: IpAddr,
+    xff_header: &'static str,
+) {
+    // Sequential RPCs over TCP/HTTP2 under parallel coverage runs can take >250ms and let
+    // AuthCache's 20/sec failure bucket replenish; send concurrent HTTP/2 bursts if needed.
+    for _ in 0..5 {
+        if engine.auth_cache.is_ip_blocked(expected_locked_ip) {
+            return;
+        }
+        let burst = (0..30).map(|_| {
+            let mut c = client.clone();
+            async move {
+                let mut req = with_header_auth(BalanceRequest {}, "ghost-probe", "badpw");
+                req.metadata_mut()
+                    .insert("x-forwarded-for", MetadataValue::from_static(xff_header));
+                let err = c
+                    .get_balance(req)
+                    .await
+                    .expect_err("unknown user must fail");
+                assert_eq!(err.code(), Code::Unauthenticated);
+            }
+        });
+        futures_util::future::join_all(burst).await;
+    }
+    assert!(
+        engine.auth_cache.is_ip_blocked(expected_locked_ip),
+        "expected {expected_locked_ip} to be locked out after auth failure bursts"
+    );
+}
+
 #[tokio::test]
 async fn grpc_trusted_proxy_xff_isolation_vs_untrusted_spoofing_ignored() {
     // Part A: Untrusted proxy (default trusted_proxies = []).
@@ -1095,6 +1130,13 @@ async fn grpc_trusted_proxy_xff_isolation_vs_untrusted_spoofing_ignored() {
             .expect_err("unknown user must fail");
         assert_eq!(err.code(), Code::Unauthenticated);
     }
+    ensure_grpc_ip_locked_out(
+        &untrusted_client,
+        &untrusted_harness.engine,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        "198.51.100.10",
+    )
+    .await;
 
     // Even with a DIFFERENT spoofed x-forwarded-for and valid credentials, 127.0.0.1 is locked out.
     let mut spoofed_valid = with_header_auth(BalanceRequest {}, "alice", "secret123");
@@ -1130,6 +1172,13 @@ async fn grpc_trusted_proxy_xff_isolation_vs_untrusted_spoofing_ignored() {
             .expect_err("unknown user must fail");
         assert_eq!(err.code(), Code::Unauthenticated);
     }
+    ensure_grpc_ip_locked_out(
+        &trusted_client,
+        &trusted_harness.engine,
+        "198.51.100.10".parse().unwrap(),
+        "198.51.100.10",
+    )
+    .await;
 
     // 198.51.100.10 itself is locked out even with valid credentials.
     let mut locked_client_req = with_header_auth(BalanceRequest {}, "alice", "secret123");
@@ -2065,6 +2114,143 @@ async fn grpc_telemetry_counts_requests_errors_latency_and_active_streams() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(telemetry.grpc_active_streams.load(Ordering::Relaxed), 0);
+
+    harness.shutdown().await;
+}
+
+async fn open_idle_stream(
+    client: &mut SmsgGatewayClient<tonic::transport::Channel>,
+) -> Result<
+    (
+        mpsc::Sender<SubmitRequest>,
+        tonic::Streaming<smsg_grpc::proto::SubmitAck>,
+    ),
+    tonic::Status,
+> {
+    let (tx, rx) = mpsc::channel(4);
+    let stream = client
+        .stream_submit(with_basic_auth(
+            ReceiverStream::new(rx),
+            "alice",
+            "secret123",
+        ))
+        .await?
+        .into_inner();
+    Ok((tx, stream))
+}
+
+#[tokio::test]
+async fn grpc_stream_submit_over_max_concurrent_streams_is_resource_exhausted_and_permit_released()
+{
+    let harness = TestHarness::start_with_grpc_config(GrpcServerConfig {
+        max_concurrent_streams: 2,
+        ..GrpcServerConfig::default()
+    })
+    .await;
+    let mut client = harness.client().await;
+
+    let (tx1, mut s1) = open_idle_stream(&mut client).await.expect("stream 1");
+    let (_tx2, _s2) = open_idle_stream(&mut client).await.expect("stream 2");
+
+    let err = open_idle_stream(&mut client)
+        .await
+        .expect_err("third concurrent stream must be rejected");
+    assert_eq!(err.code(), Code::ResourceExhausted);
+
+    // Closing stream 1 releases its permit so a new stream can be opened.
+    drop(tx1);
+    while s1.message().await.unwrap().is_some() {}
+    drop(s1);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match open_idle_stream(&mut client).await {
+            Ok(_) => break,
+            Err(status) => {
+                assert_eq!(status.code(), Code::ResourceExhausted);
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "stream permit was not released after stream close"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_idle_stream_submit_terminates_promptly_on_engine_cancel() {
+    let harness = TestHarness::start().await;
+    let mut client = harness.client().await;
+
+    let (_tx, mut stream) = open_idle_stream(&mut client).await.expect("stream");
+    harness.engine.cancel.cancel();
+
+    let res = tokio::time::timeout(Duration::from_secs(2), stream.message())
+        .await
+        .expect("idle StreamSubmit must terminate promptly after engine.cancel");
+    match res {
+        Ok(None) => {}
+        Ok(Some(ack)) => panic!("unexpected ack after cancel: {ack:?}"),
+        Err(status) => assert_eq!(status.code(), Code::Unavailable),
+    }
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_idle_stream_submit_terminates_promptly_on_server_cancel() {
+    let mut harness = TestHarness::start_with_grpc_config(GrpcServerConfig::default()).await;
+    let mut client = harness.client().await;
+
+    let (_tx, mut stream) = open_idle_stream(&mut client).await.expect("stream");
+    // Cancel ONLY the gRPC server's `cancel` token without cancelling `engine.cancel`.
+    harness.grpc_cancel.cancel();
+
+    let res = tokio::time::timeout(Duration::from_secs(2), stream.message())
+        .await
+        .expect("idle StreamSubmit must terminate promptly after server cancel");
+    match res {
+        Ok(None) => {}
+        Ok(Some(ack)) => panic!("unexpected ack after server cancel: {ack:?}"),
+        Err(status) => assert_eq!(status.code(), Code::Unavailable),
+    }
+
+    // Even with the client and request sender still alive, `serve_grpc_listener_with_config`
+    // must drain and return promptly once the stream closes.
+    tokio::time::timeout(Duration::from_secs(2), &mut harness.server_task)
+        .await
+        .expect("serve_grpc_listener_with_config must return promptly after server cancel")
+        .expect("gRPC server task must finish cleanly");
+    assert!(
+        !harness.engine.cancel.is_cancelled(),
+        "test invariant: engine.cancel was not cancelled"
+    );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_idle_stream_submit_terminates_after_stream_idle_timeout() {
+    let harness = TestHarness::start_with_grpc_config(GrpcServerConfig {
+        stream_idle_timeout: Duration::from_millis(200),
+        ..GrpcServerConfig::default()
+    })
+    .await;
+    let mut client = harness.client().await;
+
+    let (_tx, mut stream) = open_idle_stream(&mut client).await.expect("stream");
+
+    let res = tokio::time::timeout(Duration::from_secs(3), stream.message())
+        .await
+        .expect("idle StreamSubmit must terminate after stream_idle_timeout");
+    match res {
+        Ok(None) => {}
+        Ok(Some(ack)) => panic!("unexpected ack on idle stream: {ack:?}"),
+        Err(status) => assert_eq!(status.code(), Code::DeadlineExceeded),
+    }
 
     harness.shutdown().await;
 }

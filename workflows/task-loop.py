@@ -14,9 +14,14 @@ Args (passed via Antigravity run_workflow Args dict):
   plan_path: str   — Path to implementation plan (default: "tasks/plan.md")
   base_ref: str    — Base git ref for diffs/PR (default: "origin/main")
   repo_dir: str    — Optional explicit repository/worktree directory (default: current CWD)
-  max_tasks: int   — Optional positive cap on pending tasks this run (skips PR if truncated)
-  open_pr: bool    — Push branch and open ready-for-review PR when green (default: True)
-  dry_run: bool    — Discover tasks & learnings without spawning mutating agents (default: False)
+  max_tasks: int        — Optional positive cap on pending tasks this run (skips PR if truncated)
+  max_review_rounds: int — Max adversarial review+fix rounds before final check (default: 1)
+  task_model: str       — Model tier for task workers: inherit|flash_lite|flash|pro (default: "flash")
+  fixer_model: str      — Model tier for gate/review fixers (default: "flash")
+  review_model: str     — Model tier for adversarial reviewers (default: "inherit")
+  compound_model: str   — Model tier for compounding learnings (default: "flash")
+  open_pr: bool         — Push branch and open ready-for-review PR when green (default: True)
+  dry_run: bool         — Discover tasks & learnings without spawning mutating agents (default: False)
 """
 
 import asyncio
@@ -116,14 +121,30 @@ async def search_learnings(crates, repo_dir, limit=6):
     return stdout.strip() or "(no matching learnings)"
 
 
-def build_task_prompt(task, spec_path, plan_path, todo_path, base_ref, learnings_md):
+VALID_MODEL_TIERS = {"inherit", "flash_lite", "flash", "pro"}
+
+
+def resolve_model_tier(name, default):
+    val = args.get(name)
+    if val is None or val == "":
+        return default
+    if val not in VALID_MODEL_TIERS:
+        raise RuntimeError(f"Args[{name!r}] must be one of {sorted(VALID_MODEL_TIERS)}, got {val!r}")
+    return val
+
+
+def build_task_prompt(task, spec_path, plan_path, todo_path, base_ref, learnings_md, repo_dir):
     return f"""Execute Task {task['id']}: {task['title']} in a fresh, focused session.
 
-## Context Files (read these first)
-- Quality contract: `CONSTRAINTS.md` and `AGENTS.md`
-- Spec: `{spec_path}`
-- Plan: `{plan_path}`
-- Todo checklist: `{todo_path}`
+## Working Directory (CRITICAL)
+- Repository / linked worktree root: `{repo_dir}`
+- Run ALL shell commands inside `{repo_dir}` (`cd {repo_dir} && ...`) and read/edit files ONLY under `{repo_dir}` (never touch any sibling checkout).
+
+## Reference Files (read ONLY what Task {task['id']} needs — keep context lean)
+- Quality contract: `{repo_dir}/CONSTRAINTS.md`
+- Spec (read only the section(s) for Task {task['id']}): `{repo_dir}/{spec_path}`
+- Plan (optional, only if implementation details are needed): `{repo_dir}/{plan_path}`
+- Do NOT read `{repo_dir}/{todo_path}` or unrelated tasks; Task {task['id']} is fully specified below.
 
 ## Relevant Past Learnings
 {learnings_md}
@@ -132,14 +153,14 @@ def build_task_prompt(task, spec_path, plan_path, todo_path, base_ref, learnings
 {task['body']}
 
 ## Mandatory Rules
-1. Follow strict TDD: write a failing test first, verify it fails, implement the minimal clean fix, and confirm green.
+1. Follow strict TDD: write a failing test first, verify it fails (use targeted `cargo nextest run -p <crate> <test> --status-level fail --final-status-level fail`), implement the minimal clean fix, and confirm green.
 2. Stay strictly scoped to Task {task['id']}. Do NOT start other tasks.
-3. Run `node scripts/verify.mjs task --base {base_ref}` and fix any failures before committing.
+3. Run `cd {repo_dir} && node scripts/verify.mjs task --base {base_ref}` and fix any failures before committing.
 4. NEVER weaken `CONSTRAINTS.md`, `deny.toml`, or `.gitleaks.toml`.
 5. HUMAN STOP-GATE: If completing this task requires editing `LICENSE-*`, `NOTICE`, `ROADMAP.md`, `CONTRIBUTING.md`, `SECURITY.md`, making breaking `proto/smsg/v2` / `smsg.toml` changes, or adding licensing claims, DO NOT bypass `boundary-guard.mjs` — return `status: "blocked_human_gate"` with a clear explanation.
 6. When `verify.mjs task` passes:
-   - Run `node scripts/parse-todo.mjs mark-done {task['id']} --todo {todo_path}`
-   - Stage and create one clean atomic commit for Task {task['id']} (leave working tree clean).
+   - Run `cd {repo_dir} && node scripts/parse-todo.mjs mark-done {task['id']} --todo {todo_path}`
+   - Stage and create one clean atomic commit for Task {task['id']} inside `{repo_dir}` (leave working tree clean).
 7. Return your structured result via `finish`, including any non-obvious `lessons` discovered (or `[]` if none).
 """
 
@@ -151,6 +172,11 @@ async def main():
     base_ref = args.get("base_ref") or "origin/main"
     raw_repo_dir = args.get("repo_dir") or os.getcwd()
     max_tasks = args.get("max_tasks")
+    max_review_rounds = int(args.get("max_review_rounds", 1))
+    task_model = resolve_model_tier("task_model", "flash")
+    fixer_model = resolve_model_tier("fixer_model", "flash")
+    review_model = resolve_model_tier("review_model", "inherit")
+    compound_model = resolve_model_tier("compound_model", "flash")
     open_pr = bool(args.get("open_pr", True))
     dry_run = bool(args.get("dry_run", False))
 
@@ -158,6 +184,8 @@ async def main():
         max_tasks = int(max_tasks)
         if max_tasks < 1:
             raise RuntimeError(f"Args['max_tasks'] must be >= 1, got {max_tasks}")
+    if max_review_rounds < 1:
+        raise RuntimeError(f"Args['max_review_rounds'] must be >= 1, got {max_review_rounds}")
 
     phase("Discover & Load Learnings")
     _, repo_root_out, _ = await run_cmd(["git", "rev-parse", "--show-toplevel"], cwd=raw_repo_dir, check=True)
@@ -208,10 +236,11 @@ async def main():
         phase(f"Task {t['id']}: {t['title']}")
         head_before = await get_head_sha(repo_dir)
         res = await agent(
-            prompt=build_task_prompt(t, spec_path, plan_path, todo_path, base_ref, task_learnings[t["id"]]),
+            prompt=build_task_prompt(t, spec_path, plan_path, todo_path, base_ref, task_learnings[t["id"]], repo_dir),
             schema=TASK_RESULT_SCHEMA,
             role=f"Task {t['id']}: {t['title'][:36]}",
             workspace="inherit",
+            model=task_model,
         )
         log(f"Task {t['id']} -> {res['status']}: {res['summary']}")
         if res.get("lessons"):
@@ -240,11 +269,12 @@ async def main():
         err_tail = "\n".join(part.strip() for part in (pr_out, pr_err) if part.strip())[-4000:]
         log("verify.mjs pr failed; launching bounded fresh-context fixer (1 attempt).")
         fix_res = await agent(
-            prompt=f"""`node scripts/verify.mjs pr --base {base_ref}` failed on branch `{branch}`.
+            prompt=f"""`node scripts/verify.mjs pr --base {base_ref}` failed on branch `{branch}` in worktree `{repo_dir}`.
 
-Read `CONSTRAINTS.md` and fix the root cause without weakening any constraint or skipping tests.
+Run ALL shell commands inside `{repo_dir}` (`cd {repo_dir} && ...`) and edit files ONLY under `{repo_dir}`.
+Read `{repo_dir}/CONSTRAINTS.md` and fix the root cause without weakening any constraint or skipping tests.
 HUMAN STOP-GATE: If fixing this requires editing protected licensing/roadmap/product files or breaking frozen contracts, DO NOT bypass `boundary-guard.mjs` — return `status: "blocked_human_gate"`.
-Commit the fix atomically (leaving working tree clean) when `node scripts/verify.mjs pr --base {base_ref}` passes.
+Commit the fix atomically inside `{repo_dir}` (leaving working tree clean) when `cd {repo_dir} && node scripts/verify.mjs pr --base {base_ref}` passes.
 
 Failure output (tail):
 ```
@@ -253,6 +283,7 @@ Failure output (tail):
             schema=FIX_SCHEMA,
             role="Pre-PR Gate Fixer",
             workspace="inherit",
+            model=fixer_model,
         )
         if fix_res.get("lessons"):
             accumulated_lessons.extend(fix_res["lessons"])
@@ -262,17 +293,17 @@ Failure output (tail):
         await run_cmd(["node", "scripts/verify.mjs", "pr", "--base", base_ref], cwd=repo_dir, check=True)
     log("verify.mjs pr passed cleanly.")
 
-    # Phase 4: Fresh-context adversarial code review (max 2 fix rounds + deterministic verify.mjs pr)
+    # Phase 4: Fresh-context adversarial code review (bounded fix rounds + deterministic verify.mjs pr)
     review_summary = "No review findings."
     review_findings_log = []
-    for round_num in range(1, 3):
+    for round_num in range(1, max_review_rounds + 1):
         phase(f"Adversarial Review (Round {round_num})")
         rev = await agent(
-            prompt=f"""Perform an independent adversarial code review of `git diff {base_ref}..HEAD`.
+            prompt=f"""Perform an independent adversarial code review of `git -C {repo_dir} diff {base_ref}..HEAD` inside worktree `{repo_dir}`.
 
 Check against:
-- Spec: `{spec_path}`
-- Quality bar: `CONSTRAINTS.md`
+- Spec: `{repo_dir}/{spec_path}`
+- Quality bar: `{repo_dir}/CONSTRAINTS.md`
 - Correctness, security/DoS bounds, concurrency/deadlocks, error handling, missing edge-case tests, and regressions.
 
 Classify each real defect as `blocking` (must fix before PR) or `non_blocking` (minor/follow-up).
@@ -280,6 +311,7 @@ Set `approved: true` only when `blocking` is empty. Do NOT modify files during r
             schema=REVIEW_SCHEMA,
             role=f"Adversarial Reviewer R{round_num}",
             workspace="inherit",
+            model=review_model,
         )
         review_summary = rev["summary"]
         blocking = rev.get("blocking") or []
@@ -292,18 +324,20 @@ Set `approved: true` only when `blocking` is empty. Do NOT modify files during r
         review_findings_log.extend([f"{b['location']}: {b['issue']}" for b in blocking])
         phase(f"Review Fixer (Round {round_num})")
         fix = await agent(
-            prompt=f"""Address these blocking adversarial review findings on branch `{branch}`:
+            prompt=f"""Address these blocking adversarial review findings on branch `{branch}` inside worktree `{repo_dir}`:
 
 {json.dumps(blocking, indent=2)}
 
 Rules:
+0. Run ALL shell commands inside `{repo_dir}` (`cd {repo_dir} && ...`) and edit files ONLY under `{repo_dir}`.
 1. Verify each finding against the actual code; fix every valid defect with a failing-first test.
-2. Run `node scripts/verify.mjs pr --base {base_ref}` before committing.
+2. Run `cd {repo_dir} && node scripts/verify.mjs pr --base {base_ref}` before committing.
 3. Never weaken `CONSTRAINTS.md` or bypass human stop-gates (return `blocked_human_gate` if triggered).
-4. Commit fixes atomically and leave the working tree clean.""",
+4. Commit fixes atomically inside `{repo_dir}` and leave the working tree clean.""",
             schema=FIX_SCHEMA,
             role=f"Review Fixer R{round_num}",
             workspace="inherit",
+            model=fixer_model,
         )
         if fix.get("lessons"):
             accumulated_lessons.extend(fix["lessons"])
@@ -314,25 +348,29 @@ Rules:
     else:
         phase("Adversarial Review (Final Check)")
         final_rev = await agent(
-            prompt=f"""Verify that all previous blocking findings in `git diff {base_ref}..HEAD` are resolved and no new blocking issues were introduced against `{spec_path}` and `CONSTRAINTS.md`. Do NOT edit files.
+            prompt=f"""Verify that all previous blocking findings in `git -C {repo_dir} diff {base_ref}..HEAD` (worktree `{repo_dir}`) are resolved and no new blocking issues were introduced against `{repo_dir}/{spec_path}` and `{repo_dir}/CONSTRAINTS.md`. Do NOT edit files.
 
 Previous blocking findings:
 {json.dumps(review_findings_log, indent=2)}""",
             schema=REVIEW_SCHEMA,
             role="Adversarial Reviewer Final",
             workspace="inherit",
+            model=review_model,
         )
         review_summary = final_rev["summary"]
         if final_rev["approved"] is not True or final_rev.get("blocking"):
             raise RuntimeError(
-                f"Blocking review findings remain after 2 fix rounds: approved={final_rev['approved']}, blocking={json.dumps(final_rev.get('blocking', []))}"
+                f"Blocking review findings remain after {max_review_rounds} fix round(s): approved={final_rev['approved']}, blocking={json.dumps(final_rev.get('blocking', []))}"
             )
 
     # Phase 5: Compound learnings directly onto the feature branch
     phase("Compound Learnings")
     _, commit_log, _ = await run_cmd(["git", "log", "--oneline", f"{base_ref}..HEAD"], cwd=repo_dir, check=True)
     compound = await agent(
-        prompt=f"""Review what was learned during this module run on branch `{branch}` and record 0 to 2 genuinely non-obvious, reusable engineering lessons into `docs/learnings/`.
+        prompt=f"""Review what was learned during this module run on branch `{branch}` inside worktree `{repo_dir}` and record 0 to 2 genuinely non-obvious, reusable engineering lessons into `{repo_dir}/docs/learnings/`.
+
+## Working Directory
+Run ALL shell commands inside `{repo_dir}` (`cd {repo_dir} && ...`) and edit files ONLY under `{repo_dir}`.
 
 ## Commits
 {commit_log.strip()}
@@ -345,12 +383,13 @@ Previous blocking findings:
 
 ## Rules
 1. Only add a learning if it prevents a real future mistake (0 entries is completely valid if nothing non-obvious surfaced).
-2. Check existing learnings first via `node scripts/learnings.mjs list` to avoid duplicates.
-3. Scaffold each new entry with `node scripts/learnings.mjs add ...`, fill all 4 sections concisely, run `node scripts/learnings.mjs validate` and `node scripts/verify.mjs fast --base {base_ref}`, and commit directly onto `{branch}` (leaving working tree clean).
+2. Check existing learnings first via `cd {repo_dir} && node scripts/learnings.mjs list` to avoid duplicates.
+3. Scaffold each new entry with `cd {repo_dir} && node scripts/learnings.mjs add ...`, fill all 4 sections concisely, run `cd {repo_dir} && node scripts/learnings.mjs validate && node scripts/verify.mjs fast --base {base_ref}`, and commit directly onto `{branch}` inside `{repo_dir}` (leaving working tree clean).
 4. Never include secrets or unrelated personal project names.""",
         schema=COMPOUND_SCHEMA,
         role="Compounder",
         workspace="inherit",
+        model=compound_model,
     )
     await assert_clean_tree("after Compounder", repo_dir)
     await run_cmd(["node", "scripts/learnings.mjs", "validate"], cwd=repo_dir, check=True)
