@@ -1,0 +1,46 @@
+# Gitleaks configuration for smsg-rs.
+# Extends the built-in default ruleset and only excludes build artifacts
+# plus explicitly documented synthetic test/doc fixtures.
+# Adding new allowlists here is monitored by scripts/floor-guard.mjs.
+
+title = "smsg-rs gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Exclude Rust/Node/VCS build directories"
+paths = [
+  '''^target/''',
+  '''^site/node_modules/''',
+  '''^site/dist/''',
+  '''^site/\.astro/''',
+  '''^\.git/''',
+]
+
+[[allowlists]]
+description = "Documented synthetic placeholder credentials in docs and unit tests"
+regexTarget = "line"
+regexes = [
+  '''smsg_live_0123456789ab''',
+  '''smsg_live_abcd1234''',
+  '''adm_super_secret_token_987''',
+  '''wrong_leaked_bearer_456''',
+  '''dev-secret-token''',
+  '''demo:secret''',
+  '''demo:change-me''',
+  '''otp-req-9f4c2a1b''',
+  '''098f6bcd4621d373cade4e832627b4f6''',
+  '''5f4dcc3b5aa765d61d8327deb882cf99''',
+  '''"key_hash":\s*"blake3:deadbeef"''',
+  '''key_hash:\s*"blake3:deadbeef"''',
+]
+
+[[allowlists]]
+description = "Synthetic TestUser NATS JWT fixture in smsg-store unit tests"
+paths = [
+  '''^crates/smsg-store/src/tests\.rs$''',
+]
+regexes = [
+  '''eyJ0eXAiOiJKV1QiLCJhbGciOiJlZDI1NTE5LW5rZXkifQ\.eyJqdGkiOiJMN1dBT1hJU0tPSUZNM1QyNEhMQ09ENzJRT1czQkNVWEdETjRKVU1SSUtHTlQ3RzdZVFRRIiw''',
+]
