@@ -1,151 +1,172 @@
-# Tasks: `auth-and-codec-hardening`
+# Tasks: `ingress-lifecycle-and-ci`
 
-Plan: [tasks/plan.md](plan.md) · Spec: [spec/SPEC-auth-and-codec-hardening.md](../spec/SPEC-auth-and-codec-hardening.md)
+Plan: [tasks/plan.md](plan.md) · Spec: [spec/SPEC-ingress-lifecycle-and-ci.md](../spec/SPEC-ingress-lifecycle-and-ci.md)
 
 ---
 
-## Task 1: Fix O(N²) TLV decoder scan and enforce `MAX_TLVS_PER_PDU` (`H1`)
+## Task 1: Unify byte-safe trusted-proxy client IP extraction across `smsg-core`, `smsg-http`, and `smsg-grpc` (`H6`)
 
-**Description:** Replace the per-iteration `.all(|&b| b == 0)` scan in `smsg-smpp`'s `codec.rs::read_tlvs` and `inspect.rs::read_tlvs` with a single precomputed `non_zero_end` index (`O(1)` per iteration), add `pub const MAX_TLVS_PER_PDU: usize = 256` and `CodecError::TooManyTlvs { max: usize }`, and verify with failing-first TDD tests.
+**Description:** Add canonical byte-safe `extract_forwarded_client_ip` and `parse_forwarded_ip_token` helpers in `crates/smsg-core/src/proxy.rs` (scanning `X-Forwarded-For` raw bytes right-to-left, tolerating `[IPv6]` and `:port`, never falling back to `X-Real-IP` when any `X-Forwarded-For` header is present, reading rightmost `X-Real-IP` when XFF is absent, and matching both raw and canonical IPv4 against `trusted_proxies`). Delegate `crates/smsg-http/src/proxy.rs` and `crates/smsg-grpc/src/service.rs` to it.
 
 **Acceptance criteria:**
-- [x] `SmppCodec::decode` and `decode_frame_annotated` reject a 64 KiB PDU with `> 256` zero-length TLVs followed by `0x01` with `CodecError::TooManyTlvs { max: 256 }` in `< 5 ms`.
-- [x] Trailing all-zero padding (`>= 4` bytes of `0x00`) and `< 4` trailing padding bytes continue to decode cleanly per carrier leniency rule #1.
-- [x] Valid PDUs with `<= 256` TLVs decode and round-trip identically to before.
+- [ ] `X-Forwarded-For: \x80, 198.51.100.7` alongside `X-Real-IP: 10.0.0.99` extracts `198.51.100.7` in both HTTP and gRPC.
+- [ ] A fully malformed `X-Forwarded-For` header with `X-Real-IP` present falls back to canonical `peer_ip`, never `X-Real-IP`.
+- [ ] `[2001:db8::1]:443`, `[2001:db8::1]`, and `203.0.113.5:54321` parse cleanly.
+- [ ] When no `X-Forwarded-For` header exists and multiple `X-Real-IP` headers exist, the rightmost `X-Real-IP` is used.
+- [ ] IPv4-mapped IPv6 CIDRs (`::ffff:10.0.0.0/104`) in `trusted_proxies` match in both HTTP and gRPC.
 
 **Verification:**
-- [x] Tests pass: `cargo nextest run -p smsg-smpp -p smsg-wasm`
-- [x] Build succeeds: `cargo check -p smsg-wasm --target wasm32-unknown-unknown`
-- [x] Lint clean: `cargo clippy -p smsg-smpp -p smsg-wasm --all-targets -- -D warnings`
+- [ ] Tests pass: `cargo nextest run -p smsg-core -p smsg-http -p smsg-grpc`
+- [ ] WASM check: `cargo check -p smsg-wasm --target wasm32-unknown-unknown`
+- [ ] Lint clean: `cargo clippy -p smsg-core -p smsg-http -p smsg-grpc --all-targets -- -D warnings`
 
 **Dependencies:** None
 
 **Files likely touched:**
-- `crates/smsg-smpp/src/codec.rs`
-- `crates/smsg-smpp/src/inspect.rs`
-- `crates/smsg-smpp/src/lib.rs` (re-export `MAX_TLVS_PER_PDU` if appropriate)
-- `crates/smsg-smpp/tests/codec_tests.rs`
+- `crates/smsg-core/src/proxy.rs`
+- `crates/smsg-core/src/lib.rs`
+- `crates/smsg-http/src/proxy.rs`
+- `crates/smsg-grpc/src/service.rs`
 
-**Estimated scope:** Small (3–4 files)
+**Estimated scope:** Medium (4 files)
 
 ---
 
-## Task 2: Bound DLR ID base conversion in `smsg-sms` and input size in `smsg-wasm` (`H2`)
+## Task 2: Eliminate `/secure/sendbatch` memory amplification OOM and make batch workers cancel-aware (`C2`)
 
-**Description:** Add `pub const MAX_NUMERIC_ID_DIGITS: usize = 256` in `crates/smsg-sms/src/receipt.rs` to bound `decimal_str_to_upper_hex` and `hex_str_to_decimal` (returning `None` above the cap so callers preserve the raw ID), refactor `decimal_str_to_upper_hex` to divide in-place without per-iteration `Vec` allocations, and add `pub const MAX_DLR_INPUT_BYTES: usize = 65_536` in `crates/smsg-wasm/src/smpp_decoder.rs::parse_dlr_text`.
+**Description:** Harden `handle_secure_sendbatch` in `crates/smsg-http/src/rest.rs` to acquire `batch_semaphore` before parsing/storing recipients, cap `content` (`64 KiB`) and `hex_content` (`128 KiB`), replace eager `Vec<MtSubmitRequest>` cloning with `Arc`-shared `BatchGroup` templates + lazy per-recipient expansion (capped at `16 MiB` estimated bytes), and honor `engine.cancel.cancelled()` in `schedule_at` sleep and the dispatch loop.
 
 **Acceptance criteria:**
-- [x] Passing a 64 KiB decimal or hex ID to `normalize_smsc_id` completes in `< 5 ms` and preserves the raw ID without base conversion.
-- [x] Valid multi-word numeric IDs (`39..=256` digits) still round-trip accurately between decimal and uppercase hex.
-- [x] `smsg-wasm::parse_dlr_text` rejects inputs `> 65_536` bytes with `valid == false` and a clear error message.
+- [ ] A `/secure/sendbatch` request with `globals.content` > `64 KiB` (or `hex_content` > `128 KiB`) is rejected with `400 Bad Request` before expansion.
+- [ ] When `batch_semaphore` is saturated, `/secure/sendbatch` returns `429 Too Many Requests` before parsing/expanding `payload.messages`.
+- [ ] A 10,000-recipient batch with `Arc`-shared template succeeds cleanly without multiplying template memory by 10,000×.
+- [ ] Triggering `engine.cancel.cancel()` exits a sleeping `schedule_at` batch task immediately and releases its `batch_semaphore` permit.
 
 **Verification:**
-- [x] Tests pass: `cargo nextest run -p smsg-sms -p smsg-wasm`
-- [x] Build succeeds: `cargo check -p smsg-wasm --target wasm32-unknown-unknown`
-- [x] Lint clean: `cargo clippy -p smsg-sms -p smsg-wasm --all-targets -- -D warnings`
+- [ ] Tests pass: `cargo nextest run -p smsg-http`
+- [ ] Lint clean: `cargo clippy -p smsg-http --all-targets -- -D warnings`
 
 **Dependencies:** None
 
 **Files likely touched:**
-- `crates/smsg-sms/src/receipt.rs`
-- `crates/smsg-wasm/src/smpp_decoder.rs`
+- `crates/smsg-http/src/rest.rs`
+- `crates/smsg-http/tests/wave3_http_fixes.rs` (or `crates/smsg-http/src/lib.rs` tests)
 
 **Estimated scope:** Small (2 files)
 
 ---
 
-## Task 3: Harden `AuthCache` lockout/stampede/pruning/IP bucketing and SMPP failure tracking (`H3`)
+## Task 3: Fix GitHub Actions command injection in `release.yml` and scope workflow permissions (`H8`)
 
-**Description:** Update `AuthCache` in `crates/smsg-core/src/auth.rs` to normalize IPv4-mapped IPv6 → IPv4 and IPv6 → `/64` via `normalize_auth_ip`, check `is_ip_blocked` before `try_verify_cached` AND after acquiring `argon_permits` (bounded by a 5s wait timeout and `MAX_AUTH_PASSWORD_BYTES = 1024`), replace unbounded `DefaultKeyedRateLimiter` with a bounded `moka` cache of per-IP rate limiters, and record auth failures in `crates/smsg-engine/src/smpp_handler.rs` for disabled/banned/`smpps.bind=false`/IP-denied binds.
+**Description:** Replace all direct `${{ inputs.* }}` and `${{ steps.*.outputs.* }}` bash interpolations in `.github/workflows/release.yml` with `env:` variables, enforce strict semver tag validation (`^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$`), scope write permissions down to per-job minimal sets in `release.yml`, and add top-level `permissions: { contents: read }` to `.github/workflows/ci.yml`.
 
 **Acceptance criteria:**
-- [x] A locked-out IP is rejected by `AuthCache::verify` even when valid credentials are already cached.
-- [x] A concurrent bad-password burst from one IP stops running Argon2id hashes once lockout engages (re-checked after permit acquire), and passwords `> 1024` bytes are rejected immediately.
-- [x] Flooding `record_auth_failure` with unique IPs beyond `max_failure_entries` stays bounded in size and completes without O(N²) prune stalls.
-- [x] `::ffff:203.0.113.5` shares lockout state with `203.0.113.5`, and two hosts in the same IPv6 `/64` share lockout state.
-- [x] Repeated SMPP binds against disabled, banned, `smpps.bind=false`, or IP-disallowed accounts record failures and trigger IP lockout.
+- [ ] Zero `${{ inputs.` or `${{ steps.` interpolations remain inside `run:` blocks in `.github/workflows/release.yml`.
+- [ ] Invalid `inputs.tag` values (shell metacharacters or non-semver) fail fast during tag resolution.
+- [ ] `release.yml` top-level permissions are `contents: read`, with `packages: write` only on Docker jobs and `contents: write` only on `publish-release`.
+- [ ] `ci.yml` defines top-level `permissions: { contents: read }`.
 
 **Verification:**
-- [x] Tests pass: `cargo nextest run -p smsg-core`
-- [x] Integration tests pass: `cargo nextest run -p smsg-engine --test smpps_credentials_and_billing`
-- [x] Lint clean: `cargo clippy -p smsg-core -p smsg-engine --all-targets -- -D warnings`
+- [ ] Static check: YAML parse validation (`python3 -c 'import yaml; ...'`) and grep confirming zero `${{ inputs.`/`${{ steps.` inside `run:` blocks.
 
 **Dependencies:** None
 
 **Files likely touched:**
-- `crates/smsg-core/src/auth.rs`
-- `crates/smsg-core/src/lib.rs`
-- `crates/smsg-engine/src/smpp_handler.rs`
-- `crates/smsg-engine/tests/smpps_credentials_and_billing.rs`
+- `.github/workflows/release.yml`
+- `.github/workflows/ci.yml`
 
-**Estimated scope:** Medium (3–4 files)
+**Estimated scope:** Small (2 files)
 
 ---
 
 ## Checkpoint: After Tasks 1–3
-- [x] `cargo nextest run -p smsg-core -p smsg-sms -p smsg-smpp -p smsg-wasm` passes
-- [x] `cargo nextest run -p smsg-engine --test smpps_credentials_and_billing` passes
-- [x] `cargo check -p smsg-wasm --target wasm32-unknown-unknown` passes
+- [ ] `cargo nextest run -p smsg-core -p smsg-http -p smsg-grpc` passes
+- [ ] `cargo check -p smsg-wasm --target wasm32-unknown-unknown` passes
+- [ ] `cargo clippy -p smsg-core -p smsg-http -p smsg-grpc --all-targets -- -D warnings` passes
 
 ---
 
-## Task 4: Multiplexed non-blocking writes, pre-bind `EnquireLink` cap, and failover timeout in SMPP server (`C1` server)
+## Task 4: Add Hyper HTTP/1 header-read timeout, HTTP/2 keep-alive, connection cap, and bounded graceful drain in `smsg-http` (`H7` HTTP)
 
-**Description:** Refactor `serve_connection_io` in `crates/smsg-smpp/src/session/server/session.rs` to split the stream with `tokio::io::split` and drive `write_half.write(&write_buf[..])` inside the main `tokio::select!` with `SmppServerConfig::write_timeout` (default `15s`), `MAX_OUTBOUND_WRITE_BUF_BYTES = 4 MiB`, bounded `2s` close flush, and `MAX_PRE_BIND_ENQUIRE_LINKS = 4`. Bound `candidate.cmd_tx.send(cmd)` in `SmppServerRegistry::deliver_with_failover` (`registry.rs`) to `timeout.min(Duration::from_millis(500))`.
+**Description:** Promote already-locked `hyper` and `hyper-util` (MIT) to direct dependencies of `smsg-http` and replace bare `axum::serve` in `crates/smsg-http/src/tls.rs` with a unified `serve_listener_hardened` driver using `hyper_util::server::conn::auto::Builder` + `TokioTimer` + `GracefulShutdown` (`10s` header-read timeout, `30s`/`15s` HTTP/2 keep-alive, `4096` connection semaphore, `10s` bounded drain timeout) while preserving `ConnectInfo<SocketAddr>` and TLS hot-reload.
 
 **Acceptance criteria:**
-- [x] An unauthenticated peer that stops reading and floods `enquire_link` PDUs is disconnected by `write_timeout`/`bind_timeout` or pre-bind cap and releases its `unauth_permit`.
-- [x] A stalled bound RX/TRX session with a full `cmd_tx` fails over to a healthy sibling bind within `< 1s` instead of deadlocking `deliver_with_failover`.
-- [x] Stalled writes do not prevent `inactivity_timeout`, `unbind_deadline`, `cancel`, or `ServerSessionCmd::Unbind` from firing.
-- [x] `crates/smsg-smpp/src/session/server/` LCOV line coverage remains `>= 92.0%`.
+- [ ] A Slowloris TCP peer sending incomplete HTTP/1 headers (`GET /ping HTTP/1.1\r\n`) is disconnected automatically when `header_read_timeout` expires.
+- [ ] An open stalled HTTP connection does not hang `serve_http*` shutdown past `drain_timeout`.
+- [ ] `ConnectInfo<SocketAddr>` and reloadable TLS continue working identically across all existing `smsg-http` tests.
+- [ ] `cargo deny check` passes with zero new external crates added to `Cargo.lock`.
 
 **Verification:**
-- [x] Tests pass: `cargo nextest run -p smsg-smpp`
-- [x] Coverage gate: `cargo llvm-cov nextest -p smsg-smpp -p smsg-engine -E 'not binary(cluster_ha_and_chaos)' --lcov --output-path cov.lcov` (`>= 92.0%` on `crates/smsg-smpp/src/session/server/`)
-- [x] Lint clean: `cargo clippy -p smsg-smpp --all-targets -- -D warnings`
+- [ ] Tests pass: `cargo nextest run -p smsg-http`
+- [ ] Audit clean: `cargo deny check`
+- [ ] Lint clean: `cargo clippy -p smsg-http --all-targets -- -D warnings`
 
-**Dependencies:** None (isolated to `smsg-smpp` server)
+**Dependencies:** None
 
 **Files likely touched:**
-- `crates/smsg-smpp/src/session/server/mod.rs`
-- `crates/smsg-smpp/src/session/server/session.rs`
-- `crates/smsg-smpp/src/session/server/registry.rs`
-- `crates/smsg-smpp/tests/smpps_adversarial_and_tls.rs`
-- `crates/smsg-smpp/tests/smpps_multibind_and_multipart.rs`
+- `Cargo.toml`
+- `crates/smsg-http/Cargo.toml`
+- `crates/smsg-http/src/tls.rs`
+- `crates/smsg-http/src/lib.rs`
 
-**Estimated scope:** Medium (4–5 files)
+**Estimated scope:** Medium (4 files)
 
 ---
 
-## Task 5: Multiplexed non-blocking writes and bounded bind/teardown flush in SMPP client (`C1` client)
+## Task 5: Add gRPC `StreamSubmit` concurrency/idle/cancel guards and bounded concurrent shutdown drain in `smsg` (`H7` gRPC & main)
 
-**Description:** Refactor `SmppClientSession::run_on_stream` and `run_bound_loop` in `crates/smsg-smpp/src/session/client.rs` to bound the initial bind write by `bind_timeout`/`cancel`/`unbind_notify`, split the stream with `tokio::io::split` inside `run_bound_loop` to multiplex `read_half.read` and `write_half.write(&write_buf[..])` in `tokio::select!`, enforce `write_timeout` (`response_timeout_secs.clamp(5, 15)`s) and `MAX_OUTBOUND_WRITE_BUF_BYTES = 4 MiB`, and bound disconnect/cancel flushes to `2s`.
+**Description:** Configure HTTP/2 keep-alives (`30s`/`15s`) in `crates/smsg-grpc/src/lib.rs`, add `max_concurrent_streams` (`512` default) and `stream_idle_timeout` (`300s` default) to `GrpcServerConfig`/`SmsgGatewayServiceConfig`, enforce the concurrency permit, idle timeout, and `engine.cancel.cancelled()` termination inside `stream_submit` (`crates/smsg-grpc/src/service.rs`), and drain all listener tasks concurrently under a `15s` cap before `engine.shutdown().await` in `crates/smsg/src/main.rs`.
 
 **Acceptance criteria:**
-- [x] A blackholed/zero-window upstream SMSC does not hang `SmppClientSession` writes: `write_timeout`, `response_timeout`, `cancel`, and `unbind` continue making progress and cleanly fail pending window entries.
-- [x] Full-duplex concurrent submit + deliver traffic completes without deadlock even when both peer buffers are small.
-- [x] All existing SMPP client & interop tests pass unchanged.
+- [ ] Opening more than `max_concurrent_streams` concurrent `StreamSubmit` streams returns `Status::resource_exhausted`, and closing a stream releases its permit.
+- [ ] An open idle `StreamSubmit` stream terminates immediately when `engine.cancel.cancel()` fires (and when `stream_idle_timeout` elapses).
+- [ ] `smsg` shutdown drains all listener tasks concurrently within `15s` and aborts stragglers so `engine.shutdown().await` always executes.
 
 **Verification:**
-- [x] Tests pass: `cargo nextest run -p smsg-smpp -p smsg-engine -E 'not binary(cluster_ha_and_chaos)'`
-- [x] Lint clean: `cargo clippy --workspace --all-targets -- -D warnings`
+- [ ] Tests pass: `cargo nextest run -p smsg-grpc -p smsg`
+- [ ] Lint clean: `cargo clippy -p smsg-grpc -p smsg --all-targets -- -D warnings`
 
-**Dependencies:** Task 4 (mirrors server write-loop pattern for consistency)
+**Dependencies:** Task 4
 
 **Files likely touched:**
-- `crates/smsg-smpp/src/session/client.rs`
-- `crates/smsg-smpp/tests/session_tests.rs`
+- `crates/smsg-grpc/src/lib.rs`
+- `crates/smsg-grpc/src/service.rs`
+- `crates/smsg-grpc/tests/grpc_api_tests.rs`
+- `crates/smsg/src/main.rs`
 
-**Estimated scope:** Small (2 files)
+**Estimated scope:** Medium (4 files)
 
 ---
 
-## Checkpoint: Complete (`auth-and-codec-hardening`)
-- [x] All Tasks 1–5 checked off with TDD regression tests
-- [x] `cargo nextest run -p smsg-core -p smsg-sms -p smsg-smpp -p smsg-wasm -p smsg-engine -E 'not binary(cluster_ha_and_chaos)'` passes
-- [x] `cargo check -p smsg-wasm --target wasm32-unknown-unknown` passes
-- [x] `cargo fmt --all --check` passes
-- [x] `cargo clippy --workspace --all-targets -- -D warnings` passes
-- [x] `cargo deny check` passes
-- [x] `crates/smsg-smpp/src/session/server/` LCOV line coverage `>= 92.0%` (`92.89%`)
-- [ ] Human review before moving to module 2 (`ingress-lifecycle-and-ci`)
+## Task 6: Fix OTLP distributed tracing Tokio-reactor panic (`reqwest-blocking-client`) and verify loopback export (`H13`)
+
+**Description:** Switch `opentelemetry-otlp` in workspace `Cargo.toml` from `reqwest-client` to `reqwest-blocking-client` (with `reqwest-rustls`), ensure `TelemetryGuard` construction and `shutdown()` are safe when invoked from an async Tokio context (`crates/smsg/src/main.rs`), and add a regression test verifying real OTLP span export to a local loopback TCP listener with zero panics.
+
+**Acceptance criteria:**
+- [ ] Initializing OTLP tracing against a local loopback HTTP listener, recording a span, and shutting down succeeds inside a Tokio runtime with zero `no reactor running` panic and delivers a `POST /v1/traces` request.
+- [ ] `cargo deny check` and workspace clippy/tests pass cleanly.
+
+**Verification:**
+- [ ] Tests pass: `cargo nextest run -p smsg`
+- [ ] Audit clean: `cargo deny check`
+
+**Dependencies:** None
+
+**Files likely touched:**
+- `Cargo.toml`
+- `Cargo.lock`
+- `crates/smsg/src/main.rs`
+
+**Estimated scope:** Small (3 files)
+
+---
+
+## Checkpoint: Complete (`ingress-lifecycle-and-ci`)
+- [ ] All Tasks 1–6 checked off with TDD regression tests
+- [ ] `cargo nextest run --workspace -E 'not binary(cluster_ha_and_chaos)'` passes
+- [ ] `cargo check -p smsg-wasm --target wasm32-unknown-unknown` passes
+- [ ] `cargo fmt --all --check` passes
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes
+- [ ] `cargo deny check` passes
+- [ ] Fresh-context 5-axis adversarial code review of `main..HEAD` completed with all Critical/Required issues resolved
+- [ ] Ready for patch release **`v0.6.2`**
