@@ -1794,3 +1794,533 @@ async fn admin_smpp_connector_interface_version_crud_and_patch() {
 
     engine.shutdown().await;
 }
+
+// ── C2: /secure/sendbatch memory cap, permit-first, lazy Arc templates & cancel-aware worker ──
+
+#[tokio::test]
+async fn sendbatch_rejects_oversized_content_hex_content_and_memory_cap() {
+    let (_dir, engine, smsc_h) = setup_engine(None, false, true).await;
+    let opts = HttpServerOptions {
+        max_concurrent_batches: 4,
+        ..HttpServerOptions::default()
+    };
+    let app = build_rest_router_with_options(engine.clone(), opts);
+    let auth = basic_auth("alice", "secret");
+
+    // 1. globals.content > 64 KiB (65_537 bytes) -> 400 Bad Request before expansion.
+    let over_content = "A".repeat(65_537);
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/secure/sendbatch")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    serde_json::json!({
+                        "globals": { "content": over_content },
+                        "messages": [{ "to": ["6281", "6282"] }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        StatusCode::BAD_REQUEST,
+        "globals.content > 64 KiB must be rejected with 400"
+    );
+
+    // 2. globals.hex_content > 128 KiB (131_073 bytes) -> 400 Bad Request before expansion.
+    let over_hex = "41".repeat(65_536) + "4";
+    assert_eq!(over_hex.len(), 131_073);
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/secure/sendbatch")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    serde_json::json!({
+                        "globals": { "hex_content": over_hex },
+                        "messages": [{ "to": "6281" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        StatusCode::BAD_REQUEST,
+        "globals.hex_content > 128 KiB must be rejected with 400"
+    );
+
+    // 3. Per-message content > 64 KiB -> 400 Bad Request.
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/secure/sendbatch")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    serde_json::json!({
+                        "messages": [{ "to": "6281", "content": over_content }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        StatusCode::BAD_REQUEST,
+        "per-message content > 64 KiB must be rejected with 400"
+    );
+
+    // 4. Per-message hex-content > 128 KiB -> 400 Bad Request.
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/secure/sendbatch")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    serde_json::json!({
+                        "messages": [{ "to": "6281", "hex-content": over_hex }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        StatusCode::BAD_REQUEST,
+        "per-message hex-content > 128 KiB must be rejected with 400"
+    );
+
+    // 5. Memory amplification via many per-message overrides cloning a 64 KiB global template
+    // (300 * 64 KiB ~= 19.2 MiB > 16 MiB cap) -> 400 Bad Request.
+    let max_content = "B".repeat(65_536);
+    let override_msgs: Vec<_> = (0..300)
+        .map(|i| serde_json::json!({ "to": format!("6280000{i:04}"), "priority": 1 }))
+        .collect();
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/secure/sendbatch")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    serde_json::json!({
+                        "globals": { "content": max_content },
+                        "messages": override_msgs
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        StatusCode::BAD_REQUEST,
+        "estimated batch memory > 16 MiB must be rejected with 400"
+    );
+
+    // 6. Exact boundary: globals.content == 64 KiB and globals.hex_content == 128 KiB succeed.
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/secure/sendbatch")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    serde_json::json!({
+                        "batch_config": { "schedule_at": "60" },
+                        "globals": { "content": max_content },
+                        "messages": [{ "to": "6281" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        StatusCode::OK,
+        "exact 64 KiB globals.content should be accepted"
+    );
+
+    let max_hex = "41".repeat(65_536);
+    assert_eq!(max_hex.len(), 131_072);
+    let r = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/secure/sendbatch")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    serde_json::json!({
+                        "batch_config": { "schedule_at": "60" },
+                        "globals": { "hex_content": max_hex },
+                        "messages": [{ "to": "6281" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        StatusCode::OK,
+        "exact 128 KiB globals.hex_content should be accepted"
+    );
+
+    engine.shutdown().await;
+    if let Some(h) = smsc_h {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn sendbatch_returns_429_before_parsing_messages_when_semaphore_saturated() {
+    let (_dir, engine, smsc_h) = setup_engine(None, false, true).await;
+    let opts = HttpServerOptions {
+        max_concurrent_batches: 1,
+        ..HttpServerOptions::default()
+    };
+    let app = build_rest_router_with_options(engine.clone(), opts);
+    let auth = basic_auth("alice", "secret");
+
+    // Hold the single batch permit via a scheduled batch.
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/secure/sendbatch")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    serde_json::json!({
+                        "batch_config": { "schedule_at": "30" },
+                        "messages": [{ "to": "628111", "content": "holder" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+
+    // Even malformed JSON or invalid empty messages must return 429 (not 400),
+    // proving batch_semaphore is acquired BEFORE parsing/expanding payload.messages.
+    for body in [
+        "{not-even-valid-json",
+        r#"{"messages": []}"#,
+        r#"{"batch_config": {"schedule_at": "invalid"}, "messages": [{"to": "6282"}]}"#,
+    ] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/secure/sendbatch")
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "saturated batch_semaphore must return 429 before parsing payload: {body}"
+        );
+    }
+
+    engine.shutdown().await;
+    if let Some(h) = smsc_h {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn sendbatch_10000_recipients_arc_shared_template_succeeds_and_dispatches() {
+    let (_dir, engine, smsc_h) = setup_engine(None, true, true).await;
+    let opts = HttpServerOptions {
+        max_batch_recipients: 10_000,
+        max_concurrent_batches: 4,
+        ..HttpServerOptions::default()
+    };
+    let app = build_rest_router_with_options(engine.clone(), opts);
+    let auth = basic_auth("alice", "secret");
+
+    // 1. 10,000 recipients in a single `to` array sharing a 64 KiB global template.
+    // Without Arc sharing this would eagerly allocate ~640 MiB.
+    let shared_content = "X".repeat(65_536);
+    let recipients: Vec<String> = (0..10_000).map(|i| format!("628100{i:05}")).collect();
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/secure/sendbatch")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    serde_json::json!({
+                        "batch_config": { "schedule_at": "60" },
+                        "globals": { "from": "Brand", "content": shared_content },
+                        "messages": [{ "to": recipients }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+    assert_eq!(v["data"]["messageCount"], 10_000);
+
+    // 2. 10,000 separate message objects with no per-message overrides reuse the shared Arc<MtSubmitRequest>.
+    let single_msgs: Vec<_> = (0..10_000)
+        .map(|i| serde_json::json!({ "to": format!("628200{i:05}") }))
+        .collect();
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/secure/sendbatch")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    serde_json::json!({
+                        "batch_config": { "schedule_at": "60" },
+                        "globals": { "from": "Brand", "content": shared_content },
+                        "messages": single_msgs
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+    assert_eq!(v["data"]["messageCount"], 10_000);
+
+    // 3. Live dispatch with lazy materialization: 40 shared-template recipients + 10 overridden recipients.
+    let live_shared: Vec<String> = (0..40).map(|i| format!("628300{i:05}")).collect();
+    let live_overridden: Vec<String> = (0..10).map(|i| format!("628400{i:05}")).collect();
+    let r = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/secure/sendbatch")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    serde_json::json!({
+                        "globals": { "from": "Brand", "content": "hello shared" },
+                        "messages": [
+                            { "to": live_shared },
+                            { "to": live_overridden, "content": "hello custom" }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+    assert_eq!(v["data"]["messageCount"], 50);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while engine
+        .http_stats
+        .send_success_count
+        .load(std::sync::atomic::Ordering::Relaxed)
+        < 50
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for lazy batch dispatch (succeeded={})",
+            engine
+                .http_stats
+                .send_success_count
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        engine
+            .http_stats
+            .send_success_count
+            .load(std::sync::atomic::Ordering::Relaxed),
+        50
+    );
+
+    engine.shutdown().await;
+    if let Some(h) = smsc_h {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn sendbatch_cancel_exits_sleeping_schedule_at_and_releases_permit() {
+    let (_dir, engine, smsc_h) = setup_engine(None, false, true).await;
+    let opts = HttpServerOptions {
+        max_concurrent_batches: 1,
+        ..HttpServerOptions::default()
+    };
+    let app = build_rest_router_with_options(engine.clone(), opts);
+    let auth = basic_auth("alice", "secret");
+
+    // Submit a batch sleeping for 1 hour holding the sole semaphore permit.
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/secure/sendbatch")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    serde_json::json!({
+                        "batch_config": { "schedule_at": "3600" },
+                        "messages": [{ "to": "628111", "content": "sleeping" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+
+    // Confirm permit is currently saturated (returns 429).
+    let probe_before = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/secure/sendbatch")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(r#"{"messages": []}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(probe_before.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Trigger gateway cancellation: sleeping schedule_at task must exit immediately and release permit.
+    engine.cancel.cancel();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut released = false;
+    while tokio::time::Instant::now() < deadline {
+        let probe_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/secure/sendbatch")
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::from(r#"{"messages": []}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if probe_after.status() == StatusCode::BAD_REQUEST {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        released,
+        "engine.cancel.cancel() must immediately exit sleeping schedule_at batch and release batch_semaphore permit"
+    );
+    assert_eq!(
+        engine
+            .http_stats
+            .send_count
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "cancelled sleeping batch must not submit any messages"
+    );
+
+    // Also verify immediate (non-scheduled) batch respects already-cancelled engine token in dispatch loop.
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/secure/sendbatch")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::from(
+                    serde_json::json!({
+                        "messages": [{ "to": ["6281", "6282", "6283"], "content": "cancelled-dispatch" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut dispatch_released = false;
+    while tokio::time::Instant::now() < deadline {
+        let probe = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/secure/sendbatch")
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::from(r#"{"messages": []}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if probe.status() == StatusCode::BAD_REQUEST {
+            dispatch_released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        dispatch_released,
+        "cancelled dispatch loop must exit immediately and release batch_semaphore permit"
+    );
+    assert_eq!(
+        engine
+            .http_stats
+            .send_count
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "cancelled dispatch loop must not submit any messages"
+    );
+
+    engine.shutdown().await;
+    if let Some(h) = smsc_h {
+        h.abort();
+    }
+}

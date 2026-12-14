@@ -37,14 +37,14 @@ Plan: [tasks/plan.md](plan.md) · Spec: [spec/SPEC-ingress-lifecycle-and-ci.md](
 **Description:** Harden `handle_secure_sendbatch` in `crates/smsg-http/src/rest.rs` to acquire `batch_semaphore` before parsing/storing recipients, cap `content` (`64 KiB`) and `hex_content` (`128 KiB`), replace eager `Vec<MtSubmitRequest>` cloning with `Arc`-shared `BatchGroup` templates + lazy per-recipient expansion (capped at `16 MiB` estimated bytes), and honor `engine.cancel.cancelled()` in `schedule_at` sleep and the dispatch loop.
 
 **Acceptance criteria:**
-- [ ] A `/secure/sendbatch` request with `globals.content` > `64 KiB` (or `hex_content` > `128 KiB`) is rejected with `400 Bad Request` before expansion.
-- [ ] When `batch_semaphore` is saturated, `/secure/sendbatch` returns `429 Too Many Requests` before parsing/expanding `payload.messages`.
-- [ ] A 10,000-recipient batch with `Arc`-shared template succeeds cleanly without multiplying template memory by 10,000×.
-- [ ] Triggering `engine.cancel.cancel()` exits a sleeping `schedule_at` batch task immediately and releases its `batch_semaphore` permit.
+- [x] A `/secure/sendbatch` request with `globals.content` > `64 KiB` (or `hex_content` > `128 KiB`) is rejected with `400 Bad Request` before expansion.
+- [x] When `batch_semaphore` is saturated, `/secure/sendbatch` returns `429 Too Many Requests` before parsing/expanding `payload.messages`.
+- [x] A 10,000-recipient batch with `Arc`-shared template succeeds cleanly without multiplying template memory by 10,000×.
+- [x] Triggering `engine.cancel.cancel()` exits a sleeping `schedule_at` batch task immediately and releases its `batch_semaphore` permit.
 
 **Verification:**
-- [ ] Tests pass: `cargo nextest run -p smsg-http`
-- [ ] Lint clean: `cargo clippy -p smsg-http --all-targets -- -D warnings`
+- [x] Tests pass: `cargo nextest run -p smsg-http`
+- [x] Lint clean: `cargo clippy -p smsg-http --all-targets -- -D warnings`
 
 **Dependencies:** None
 

@@ -146,7 +146,8 @@ pub struct GatewayEngine {
     rate_limiters: Arc<UserRateLimiters>,
     api_key_debouncer: ApiKeyTouchDebouncer,
     live_dlr_cache: LiveDlrCache,
-    cancel: CancellationToken,
+    /// Cooperative cancellation token triggered on [`GatewayEngine::shutdown`] and [`Drop`].
+    pub cancel: CancellationToken,
 }
 
 impl GatewayEngine {
