@@ -3,7 +3,7 @@
 - **Capability Map Module:** `ingress-lifecycle-and-ci` ([capability-map.md](capability-map.md))
 - **Audit Findings Addressed:** `C2`, `H6`, `H7`, `H8`, `H13`
 - **Target Patch Release:** `v0.6.2`
-- **Status:** Approved
+- **Status:** Shipped (`v0.6.2`)
 
 ---
 
