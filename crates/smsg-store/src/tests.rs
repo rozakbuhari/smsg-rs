@@ -3838,3 +3838,329 @@ async fn h21_extend_lease_preserves_generation_for_settle() {
 
     log.shutdown().await.unwrap();
 }
+
+#[test]
+fn h22_concurrent_eviction_reads_writes_no_deleted_keyspace_errors_or_deadlocks() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempdir().unwrap();
+    let db = fjall::Database::builder(dir.path()).open().unwrap();
+    let store = Arc::new(
+        StandaloneDlrStore::open_with_db(
+            db.clone(),
+            DlrConfig {
+                moka_max_capacity: 10_000,
+                ..DlrConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let cid = Cid::new("smpp_01").unwrap();
+    let base_hour: i64 = 1_000;
+    let max_hour: i64 = 1_120;
+    let final_cutoff: i64 = max_hour + 10;
+    let frontier = Arc::new(AtomicI64::new(base_hour));
+    let done = Arc::new(AtomicBool::new(false));
+    let worker_threads = 6usize;
+    let evictor_threads = 1usize;
+    let barrier = Arc::new(Barrier::new(worker_threads + evictor_threads));
+
+    let mut handles = Vec::with_capacity(worker_threads + evictor_threads);
+
+    for tid in 0..worker_threads {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let frontier = Arc::clone(&frontier);
+        let done = Arc::clone(&done);
+        let cid = cid.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let mut iter = 0i64;
+            while !done.load(Ordering::Acquire) {
+                let f = frontier.load(Ordering::Acquire);
+                let hour = (f + (iter % 10)).min(max_hour);
+                let msg_id_str = format!("H22-W{tid}-{}", iter % 40);
+                let key = DlrKey::new(cid.clone(), &msg_id_str);
+                let reg = DlrRegistration {
+                    parent_msg_id: Uuid::now_v7(),
+                    origin: sample_dlr_origin("smpp_01"),
+                    expiry_secs: 3600,
+                    cdr_meta: None,
+                };
+                store
+                    .on_submit_resp_at_hour(key.clone(), reg, hour)
+                    .unwrap();
+
+                // Exercise `load_entry` scanning across multiple hours and `moka` cache hits.
+                let receipt_ts = hour * 3600 + 30;
+                store
+                    .on_receipt_at_time(
+                        key,
+                        sample_receipt(&msg_id_str, "DELIVRD", iter % 2 == 0),
+                        receipt_ts,
+                    )
+                    .unwrap();
+                iter += 1;
+            }
+        }));
+    }
+
+    {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let frontier = Arc::clone(&frontier);
+        let done = Arc::clone(&done);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            // Advance in multi-bucket sweeps so workers actively read/write across
+            // the full range of buckets while `evict_hours_before` deletes them.
+            for sweep_end in (base_hour + 10..=max_hour).step_by(10) {
+                std::thread::sleep(Duration::from_millis(5));
+                store.evict_hours_before(sweep_end).unwrap();
+                frontier.store(sweep_end, Ordering::Release);
+            }
+            done.store(true, Ordering::Release);
+        }));
+    }
+
+    for handle in handles {
+        handle.join().expect("worker/evictor thread must not panic");
+    }
+
+    // Final eviction sweeps all buckets < final_cutoff.
+    store.evict_hours_before(final_cutoff).unwrap();
+    assert_eq!(store.active_hour_keyspace_count(), 0);
+
+    for name in db.list_keyspace_names() {
+        let s: &str = name.as_ref();
+        if let Some(suffix) = s.strip_prefix("dlr_")
+            && let Ok(hour) = suffix.parse::<i64>()
+        {
+            assert!(
+                hour >= final_cutoff,
+                "evicted hour keyspace {s} must not exist or be resurrected in fjall"
+            );
+        }
+    }
+
+    // Post-eviction lookups must never return stale cached entries from < final_cutoff.
+    let post_evict_ts = final_cutoff * 3600 + 60;
+    for tid in 0..worker_threads {
+        for slot in 0..40i64 {
+            let msg_id_str = format!("H22-W{tid}-{slot}");
+            let key = DlrKey::new(cid.clone(), &msg_id_str);
+            let matched = store
+                .on_receipt_at_time(
+                    key,
+                    sample_receipt(&msg_id_str, "DELIVRD", true),
+                    post_evict_ts,
+                )
+                .unwrap();
+            assert!(
+                matched.is_none(),
+                "post-eviction lookup for {msg_id_str} must not match stale entry from < {final_cutoff}"
+            );
+        }
+    }
+}
+
+#[test]
+fn h22_evicted_hour_keyspaces_never_recreated_by_stale_writes() {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempdir().unwrap();
+    let db = fjall::Database::builder(dir.path()).open().unwrap();
+    let store =
+        Arc::new(StandaloneDlrStore::open_with_db(db.clone(), DlrConfig::default()).unwrap());
+    let cid = Cid::new("smpp_01").unwrap();
+    let current_hour = Arc::new(AtomicI64::new(500));
+    let active_ops = Arc::new(AtomicUsize::new(0));
+
+    let writer_threads = 4usize;
+    let total_rounds = 150i64;
+    let barrier = Arc::new(Barrier::new(writer_threads + 1));
+
+    let mut handles = Vec::with_capacity(writer_threads + 1);
+    for tid in 0..writer_threads {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let current_hour = Arc::clone(&current_hour);
+        let active_ops = Arc::clone(&active_ops);
+        let cid = cid.clone();
+        handles.push(std::thread::spawn(move || {
+            for round in 0..total_rounds {
+                barrier.wait();
+                let h = current_hour.load(Ordering::Acquire);
+                for iter in 0..30 {
+                    active_ops.fetch_add(1, Ordering::Release);
+                    let key = DlrKey::new(cid.clone(), format!("STALE-{round}-{tid}-{iter}"));
+                    let reg = DlrRegistration {
+                        parent_msg_id: Uuid::now_v7(),
+                        origin: sample_dlr_origin("smpp_01"),
+                        expiry_secs: 3600,
+                        cdr_meta: None,
+                    };
+                    store.on_submit_resp_at_hour(key, reg, h).unwrap();
+
+                    let r_key = DlrKey::new(cid.clone(), format!("STALE-R-{round}-{tid}-{iter}"));
+                    store
+                        .on_receipt_at_time(
+                            r_key,
+                            sample_receipt(
+                                &format!("STALE-R-{round}-{tid}-{iter}"),
+                                "DELIVRD",
+                                true,
+                            ),
+                            h * 3600 + 10,
+                        )
+                        .unwrap();
+                }
+                barrier.wait();
+            }
+        }));
+    }
+
+    {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let current_hour = Arc::clone(&current_hour);
+        let active_ops = Arc::clone(&active_ops);
+        let db = db.clone();
+        let cid = cid.clone();
+        handles.push(std::thread::spawn(move || {
+            for round in 0..total_rounds {
+                let h = 500 + round;
+                // Pre-create `dlr_<h>` so writers immediately hit the fast path in `write_entry`.
+                let seed_key = DlrKey::new(cid.clone(), format!("SEED-{round}"));
+                let seed_reg = DlrRegistration {
+                    parent_msg_id: Uuid::now_v7(),
+                    origin: sample_dlr_origin("smpp_01"),
+                    expiry_secs: 3600,
+                    cdr_meta: None,
+                };
+                store.on_submit_resp_at_hour(seed_key, seed_reg, h).unwrap();
+
+                current_hour.store(h, Ordering::Release);
+                let target_ops = active_ops.load(Ordering::Acquire) + 8;
+                barrier.wait();
+                while active_ops.load(Ordering::Acquire) < target_ops {
+                    std::hint::spin_loop();
+                }
+                store.evict_hours_before(h + 1).unwrap();
+                barrier.wait();
+
+                // After all writers and evictor finish round `h`, `dlr_<=h` must never exist.
+                for name in db.list_keyspace_names() {
+                    let s: &str = name.as_ref();
+                    if let Some(suffix) = s.strip_prefix("dlr_")
+                        && let Ok(hour) = suffix.parse::<i64>()
+                    {
+                        assert!(
+                            hour > h,
+                            "round {round}: stale hour keyspace {s} (<= {h}) must not exist or be resurrected after eviction"
+                        );
+                    }
+                }
+            }
+        }));
+    }
+
+    for handle in handles {
+        handle.join().expect("thread must not panic");
+    }
+
+    // Post-eviction write to an already-evicted hour must never recreate `dlr_500`.
+    let post_key = DlrKey::new(cid, "POST-EVICT-500");
+    let post_reg = DlrRegistration {
+        parent_msg_id: Uuid::now_v7(),
+        origin: sample_dlr_origin("smpp_01"),
+        expiry_secs: 3600,
+        cdr_meta: None,
+    };
+    store
+        .on_submit_resp_at_hour(post_key, post_reg, 500)
+        .unwrap();
+    for name in db.list_keyspace_names() {
+        let s: &str = name.as_ref();
+        if let Some(suffix) = s.strip_prefix("dlr_")
+            && let Ok(hour) = suffix.parse::<i64>()
+        {
+            assert!(
+                hour >= 500 + total_rounds,
+                "post-eviction write must never recreate stale hour keyspace {s}"
+            );
+        }
+    }
+}
+
+#[test]
+fn h22_eviction_leaves_no_stale_cache_entries() {
+    use std::sync::{Arc, Barrier};
+
+    let cid = Cid::new("smpp_01").unwrap();
+    for round in 0..20i64 {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(StandaloneDlrStore::open(dir.path(), DlrConfig::default()).unwrap());
+
+        let target_key = DlrKey::new(cid.clone(), format!("CACHE-RACE-{round}"));
+        let reg = DlrRegistration {
+            parent_msg_id: Uuid::now_v7(),
+            origin: sample_dlr_origin("smpp_01"),
+            expiry_secs: 3600,
+            cdr_meta: None,
+        };
+        store
+            .on_submit_resp_at_hour(target_key.clone(), reg, 1000)
+            .unwrap();
+
+        // Populate 40 newer buckets and clear `moka` so `load_entry` must scan keyspaces
+        // `1040..=1000` on disk.
+        for h in 1001..=1040 {
+            let dummy = DlrKey::new(cid.clone(), format!("DUMMY-{round}-{h}"));
+            let dummy_reg = DlrRegistration {
+                parent_msg_id: Uuid::now_v7(),
+                origin: sample_dlr_origin("smpp_01"),
+                expiry_secs: 3600,
+                cdr_meta: None,
+            };
+            store.on_submit_resp_at_hour(dummy, dummy_reg, h).unwrap();
+        }
+        store.clear_cache_for_test();
+        assert!(store.min_cached_hour_bucket().is_none());
+
+        let barrier = Arc::new(Barrier::new(2));
+        let s1 = Arc::clone(&store);
+        let b1 = Arc::clone(&barrier);
+        let k1 = target_key.clone();
+        let reader = std::thread::spawn(move || {
+            b1.wait();
+            s1.on_receipt_at_time(
+                k1,
+                sample_receipt("CACHE-RACE", "ACCEPTD", false),
+                1040 * 3600 + 10,
+            )
+            .unwrap();
+        });
+
+        let s2 = Arc::clone(&store);
+        let b2 = Arc::clone(&barrier);
+        let evictor = std::thread::spawn(move || {
+            b2.wait();
+            std::thread::sleep(Duration::from_micros(30));
+            s2.evict_hours_before(1041).unwrap();
+        });
+
+        reader.join().unwrap();
+        evictor.join().unwrap();
+
+        if let Some(min_cached) = store.min_cached_hour_bucket() {
+            assert!(
+                min_cached >= 1041,
+                "round {round}: stale cache entry from hour {min_cached} (< 1041) survived eviction"
+            );
+        }
+    }
+}

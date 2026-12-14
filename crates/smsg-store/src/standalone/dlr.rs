@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use fjall::config::{BloomConstructionPolicy, FilterPolicy, FilterPolicyEntry};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions};
 use moka::sync::Cache;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use smallvec::{SmallVec, smallvec};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
@@ -136,6 +136,12 @@ struct PendingOrigin {
     expires_at: DateTime<Utc>,
 }
 
+struct LockedHourKeyspace<'a> {
+    _guard: RwLockReadGuard<'a, BTreeMap<i64, Keyspace>>,
+    target_hour: i64,
+    ks: Keyspace,
+}
+
 /// Hourly Bloom-filtered `fjall` keyspace + `moka` cache DLR correlation store.
 pub struct StandaloneDlrStore {
     db: Database,
@@ -192,36 +198,42 @@ impl StandaloneDlrStore {
     /// Drops all `dlr_<epoch_hour>` keyspaces with `epoch_hour < cutoff_hour` in O(1) each
     /// and invalidates matching `moka` cache entries so dropped buckets cannot be resurrected.
     pub fn evict_hours_before(&self, cutoff_hour: i64) -> StoreResult<usize> {
-        self.min_valid_hour.fetch_max(cutoff_hour, Ordering::AcqRel);
-        let _ = self
-            .cache
-            .invalidate_entries_if(move |_, v| v.hour_bucket < cutoff_hour);
-        self.cache.run_pending_tasks();
-
-        let expired: Vec<(i64, Keyspace)> = {
+        let mut evicted = 0;
+        {
+            // Hold `hour_keyspaces.write()` across `min_valid_hour` advancement, keyspace
+            // deletion, and cache invalidation so concurrent readers/writers cannot access
+            // deleted keyspaces, recreate evicted buckets, or re-insert stale cache entries.
             let mut map = self.hour_keyspaces.write();
-            let keys: Vec<i64> = map
+            self.min_valid_hour.fetch_max(cutoff_hour, Ordering::AcqRel);
+
+            let expired_hours: Vec<i64> = map
                 .keys()
                 .copied()
                 .take_while(|&h| h < cutoff_hour)
                 .collect();
-            keys.into_iter()
-                .filter_map(|h| map.remove(&h).map(|ks| (h, ks)))
-                .collect()
-        };
 
-        let mut evicted = 0;
-        for (hour, ks) in expired {
-            match self.db.delete_keyspace(ks) {
-                Ok(()) => {
-                    debug!(epoch_hour = hour, "evicted expired DLR hour keyspace");
-                    evicted += 1;
-                }
-                Err(err) => {
-                    warn!(epoch_hour = hour, error = %err, "failed to evict DLR hour keyspace");
+            for hour in expired_hours {
+                let Some(ks) = map.get(&hour).cloned() else {
+                    continue;
+                };
+                match self.db.delete_keyspace(ks) {
+                    Ok(()) => {
+                        map.remove(&hour);
+                        debug!(epoch_hour = hour, "evicted expired DLR hour keyspace");
+                        evicted += 1;
+                    }
+                    Err(err) => {
+                        warn!(epoch_hour = hour, error = %err, "failed to evict DLR hour keyspace");
+                    }
                 }
             }
+
+            let _ = self
+                .cache
+                .invalidate_entries_if(move |_, v| v.hour_bucket < cutoff_hour);
+            self.cache.run_pending_tasks();
         }
+
         if evicted > 0 && self.db.disk_space().unwrap_or(0) >= 72 * 1024 * 1024 {
             let active_ks = self.hour_keyspaces.read().values().next_back().cloned();
             if let Some(ks) = active_ks {
@@ -234,6 +246,18 @@ impl StandaloneDlrStore {
     /// Returns the number of currently active hourly DLR keyspaces.
     pub fn active_hour_keyspace_count(&self) -> usize {
         self.hour_keyspaces.read().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn min_cached_hour_bucket(&self) -> Option<i64> {
+        self.cache.run_pending_tasks();
+        self.cache.iter().map(|(_, v)| v.hour_bucket).min()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_cache_for_test(&self) {
+        self.cache.invalidate_all();
+        self.cache.run_pending_tasks();
     }
 
     /// Inserts a DLR entry into a specific epoch hour bucket (useful for deterministic eviction tests).
@@ -294,23 +318,42 @@ impl StandaloneDlrStore {
         buf
     }
 
-    fn get_or_create_hour_ks(&self, hour: i64) -> StoreResult<Keyspace> {
-        let min_valid = self.min_valid_hour.load(Ordering::Acquire);
-        let safe_hour = hour.max(min_valid);
-        if let Some(ks) = self.hour_keyspaces.read().get(&safe_hour) {
-            return Ok(ks.clone());
+    /// Acquires a read guard on `hour_keyspaces` together with the clamped
+    /// `target_hour >= min_valid_hour` and its `Keyspace` handle.
+    fn get_or_create_hour_ks(&self, hour_bucket: i64) -> StoreResult<LockedHourKeyspace<'_>> {
+        {
+            let map = self.hour_keyspaces.read();
+            let min_valid = self.min_valid_hour.load(Ordering::Acquire);
+            let target_hour = hour_bucket.max(min_valid);
+            if let Some(ks) = map.get(&target_hour).cloned() {
+                return Ok(LockedHourKeyspace {
+                    _guard: map,
+                    target_hour,
+                    ks,
+                });
+            }
         }
+
         let mut map = self.hour_keyspaces.write();
-        if let Some(ks) = map.get(&safe_hour) {
-            return Ok(ks.clone());
-        }
-        let name = format!("{DLR_KS_PREFIX}{safe_hour}");
-        let ks = self.db.keyspace(&name, dlr_keyspace_options)?;
-        map.insert(safe_hour, ks.clone());
-        Ok(ks)
+        let min_valid = self.min_valid_hour.load(Ordering::Acquire);
+        let target_hour = hour_bucket.max(min_valid);
+        let ks = if let Some(ks) = map.get(&target_hour) {
+            ks.clone()
+        } else {
+            let name = format!("{DLR_KS_PREFIX}{target_hour}");
+            let ks = self.db.keyspace(&name, dlr_keyspace_options)?;
+            map.insert(target_hour, ks.clone());
+            ks
+        };
+        Ok(LockedHourKeyspace {
+            _guard: RwLockWriteGuard::downgrade(map),
+            target_hour,
+            ks,
+        })
     }
 
     fn load_entry(&self, key: &DlrKey, key_bytes: &[u8]) -> StoreResult<Option<CachedDlrEntry>> {
+        let map = self.hour_keyspaces.read();
         let min_valid = self.min_valid_hour.load(Ordering::Acquire);
         if let Some(cached) = self.cache.get(key) {
             if cached.hour_bucket >= min_valid {
@@ -320,16 +363,7 @@ impl StandaloneDlrStore {
         }
 
         // Search hourly keyspaces newest-first; Bloom filters reject non-present hours in O(1).
-        let candidates: SmallVec<[(i64, Keyspace); 16]> = {
-            let map = self.hour_keyspaces.read();
-            map.iter()
-                .rev()
-                .filter(|&(&h, _)| h >= min_valid)
-                .map(|(&h, ks)| (h, ks.clone()))
-                .collect()
-        };
-
-        for (hour, ks) in candidates {
+        for (&hour, ks) in map.iter().rev().filter(|&(&h, _)| h >= min_valid) {
             if let Some(raw) = ks.get(key_bytes)? {
                 let entry = DlrEntry::decode(&raw)?;
                 let cached = CachedDlrEntry {
@@ -351,15 +385,13 @@ impl StandaloneDlrStore {
         hour_bucket: i64,
         entry: DlrEntry,
     ) -> StoreResult<()> {
-        let min_valid = self.min_valid_hour.load(Ordering::Acquire);
-        let target_hour = hour_bucket.max(min_valid);
-        let ks = self.get_or_create_hour_ks(target_hour)?;
         let encoded = entry.encode()?;
-        ks.insert(key_bytes, encoded)?;
+        let locked = self.get_or_create_hour_ks(hour_bucket)?;
+        locked.ks.insert(key_bytes, encoded)?;
         self.cache.insert(
             key,
             CachedDlrEntry {
-                hour_bucket: target_hour,
+                hour_bucket: locked.target_hour,
                 entry,
             },
         );

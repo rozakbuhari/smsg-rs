@@ -94,14 +94,14 @@ Plan: [tasks/plan.md](plan.md) · Spec: [spec/SPEC-standalone-storage-durability
 **Description:** Synchronize `evict_hours_before` in `crates/smsg-store/src/standalone/dlr.rs` by holding `hour_keyspaces.write()` across `min_valid_hour` bump, `db.delete_keyspace(ks)` (removing from `hour_keyspaces` only on `Ok(())` so failed deletes retry cleanly), and `moka` cache invalidation + `run_pending_tasks()`. Hold `hour_keyspaces` (`read()` fast path, `write()` on bucket creation with re-check of `min_valid_hour`) across `ks.get` / `ks.insert` and `self.cache.insert` in `load_entry` and `write_entry` (preserving strict lock order `shards[i]` → `hour_keyspaces`).
 
 **Acceptance criteria:**
-- [ ] Multi-threaded stress test running concurrent `on_submit_resp_at_hour`, `on_receipt_at_time`, and `evict_hours_before` across overlapping hour buckets completes with zero `fjall` deleted-keyspace errors and zero deadlocks.
-- [ ] Already-evicted hour keyspaces (`hour < min_valid_hour`) are never re-created by `get_or_create_hour_ks` / `write_entry`.
-- [ ] Post-eviction lookups never return stale cached entries with `hour_bucket < cutoff_hour`.
+- [x] Multi-threaded stress test running concurrent `on_submit_resp_at_hour`, `on_receipt_at_time`, and `evict_hours_before` across overlapping hour buckets completes with zero `fjall` deleted-keyspace errors and zero deadlocks.
+- [x] Already-evicted hour keyspaces (`hour < min_valid_hour`) are never re-created by `get_or_create_hour_ks` / `write_entry`.
+- [x] Post-eviction lookups never return stale cached entries with `hour_bucket < cutoff_hour`.
 
 **Verification:**
-- [ ] Tests pass: `cargo nextest run -p smsg-store`
-- [ ] Lint clean: `cargo clippy -p smsg-store --all-targets -- -D warnings`
-- [ ] Task gate passes: `node scripts/verify.mjs task`
+- [x] Tests pass: `cargo nextest run -p smsg-store`
+- [x] Lint clean: `cargo clippy -p smsg-store --all-targets -- -D warnings`
+- [x] Task gate passes: `node scripts/verify.mjs task`
 
 **Dependencies:** None
 
