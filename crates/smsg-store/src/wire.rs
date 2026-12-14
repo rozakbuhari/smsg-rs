@@ -654,6 +654,9 @@ pub struct WireWalIngress {
     pub base_record_id: u64,
     #[prost(message, optional, tag = "2")]
     pub env: Option<WireIngressEnvelope>,
+    /// Set on `replay_dlq` re-enqueue entries so crash recovery never re-applies early/escrow charges.
+    #[prost(bool, tag = "3")]
+    pub skip_early_recovery: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]

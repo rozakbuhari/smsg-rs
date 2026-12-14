@@ -9,15 +9,15 @@ Plan: [tasks/plan.md](plan.md) · Spec: [spec/SPEC-standalone-storage-durability
 **Description:** Move `pending_settled` inside each user's `UserQuotaState` mutex (with a fallback `orphan_settled` for unknown users) so `settle`/`refund_charge` mutations + dedup-key recording and `snapshot_for_checkpoint()` are atomic per user (rolling back `settled_dedup` if `load_user_from_sqlite` errors, and restoring `pending_settled` on SQLite commit failure). Add SQLite migration `0003_standalone_ledger_escrow.sql` adding `escrowed_micros INTEGER NOT NULL DEFAULT 0` to `user_quotas`, persist/reload `escrowed_micros` in `StandaloneLedger`, and restore uncheckpointed late escrow during WAL `replay_early_charges` (including 0%-early / 100%-late charges in `StandaloneMessageLog`).
 
 **Acceptance criteria:**
-- [ ] Concurrent `settle()` + `checkpoint_to_sqlite()` stress test never persists a `settled_bills` key without its corresponding balance deduction or vice versa.
-- [ ] Split-billed reservations (`50%` early / `50%` late) persist `escrowed_micros` across SQLite reopen and reject overdraft submissions after restart.
-- [ ] Uncheckpointed split-billed (and 0%-early / 100%-late) WAL `Ingress` entries restore `escrowed_micros` during `replay_early_charges`, and subsequent `replay_billing_events` deducts it cleanly.
-- [ ] Migration `0003_standalone_ledger_escrow.sql` upgrades a pre-existing `user_quotas` table cleanly with `escrowed_micros = 0`.
+- [x] Concurrent `settle()` + `checkpoint_to_sqlite()` stress test never persists a `settled_bills` key without its corresponding balance deduction or vice versa.
+- [x] Split-billed reservations (`50%` early / `50%` late) persist `escrowed_micros` across SQLite reopen and reject overdraft submissions after restart.
+- [x] Uncheckpointed split-billed (and 0%-early / 100%-late) WAL `Ingress` entries restore `escrowed_micros` during `replay_early_charges`, and subsequent `replay_billing_events` deducts it cleanly.
+- [x] Migration `0003_standalone_ledger_escrow.sql` upgrades a pre-existing `user_quotas` table cleanly with `escrowed_micros = 0`.
 
 **Verification:**
-- [ ] Tests pass: `cargo nextest run -p smsg-store`
-- [ ] Lint clean: `cargo clippy -p smsg-store --all-targets -- -D warnings`
-- [ ] Task gate passes: `node scripts/verify.mjs task`
+- [x] Tests pass: `cargo nextest run -p smsg-store`
+- [x] Lint clean: `cargo clippy -p smsg-store --all-targets -- -D warnings`
+- [x] Task gate passes: `node scripts/verify.mjs task`
 
 **Dependencies:** None
 

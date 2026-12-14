@@ -129,6 +129,7 @@ enum WalEntry {
     Ingress {
         base_record_id: u64,
         env: Box<IngressEnvelope>,
+        skip_early_recovery: bool,
     },
     Retry {
         record_id: u64,
@@ -151,9 +152,11 @@ impl WalEntry {
             Self::Ingress {
                 base_record_id,
                 env,
+                skip_early_recovery,
             } => WireWalEntryKind::Ingress(WireWalIngress {
                 base_record_id: *base_record_id,
                 env: Some(WireIngressEnvelope::from(env.as_ref())),
+                skip_early_recovery: *skip_early_recovery,
             }),
             Self::Retry {
                 record_id,
@@ -210,6 +213,7 @@ impl WalEntry {
                 Ok(Self::Ingress {
                     base_record_id: ing.base_record_id,
                     env: Box::new(env),
+                    skip_early_recovery: ing.skip_early_recovery,
                 })
             }
             Some(WireWalEntryKind::Retry(r)) => Ok(Self::Retry {
@@ -321,6 +325,7 @@ enum DelayCommand {
 enum WalCommand {
     Ingress {
         env: Box<IngressEnvelope>,
+        skip_early_recovery: bool,
         reply: oneshot::Sender<StoreResult<RecordId>>,
     },
     Settle {
@@ -592,9 +597,13 @@ impl StandaloneMessageLog {
                     WalEntry::Ingress {
                         base_record_id,
                         env,
+                        skip_early_recovery,
                     } => {
-                        if let Some(ref charge) = env.charge
-                            && (charge.early > Money::ZERO || charge.parts > 0)
+                        if !skip_early_recovery
+                            && let Some(ref charge) = env.charge
+                            && (charge.early > Money::ZERO
+                                || charge.late > Money::ZERO
+                                || charge.parts > 0)
                         {
                             let needs_replay = match user_watermarks.get(&charge.uid) {
                                 Some(wm) => !wm.covers_early_charge(seq, charge.lease_seq),
@@ -820,19 +829,11 @@ impl StandaloneMessageLog {
             .cloned()
             .ok_or(StoreError::ChannelClosed)
     }
-}
-
-impl Drop for StandaloneMessageLog {
-    fn drop(&mut self) {
-        self.cmd_tx.lock().take();
-        if let Some(h) = self.delay_handle.lock().take() {
-            h.abort();
-        }
-    }
-}
-
-impl MessageLog for StandaloneMessageLog {
-    async fn append_ingress(&self, env: IngressEnvelope) -> StoreResult<RecordId> {
+    async fn append_ingress_with_options(
+        &self,
+        env: IngressEnvelope,
+        skip_early_recovery: bool,
+    ) -> StoreResult<RecordId> {
         let max_depth = self.shared.config.max_queue_depth;
         if max_depth > 0 {
             let current = self.shared.total_queued.load(Ordering::Acquire);
@@ -848,11 +849,27 @@ impl MessageLog for StandaloneMessageLog {
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(WalCommand::Ingress {
             env: Box::new(env),
+            skip_early_recovery,
             reply: reply_tx,
         })
         .await
         .map_err(|_| StoreError::ChannelClosed)?;
         reply_rx.await.map_err(|_| StoreError::ChannelClosed)?
+    }
+}
+
+impl Drop for StandaloneMessageLog {
+    fn drop(&mut self) {
+        self.cmd_tx.lock().take();
+        if let Some(h) = self.delay_handle.lock().take() {
+            h.abort();
+        }
+    }
+}
+
+impl MessageLog for StandaloneMessageLog {
+    async fn append_ingress(&self, env: IngressEnvelope) -> StoreResult<RecordId> {
+        self.append_ingress_with_options(env, false).await
     }
 
     async fn lease(
@@ -1036,7 +1053,7 @@ impl MessageLog for StandaloneMessageLog {
             charge: replay_charge,
             dlr_origin: rec.dlr_origin,
         };
-        self.append_ingress(env).await?;
+        self.append_ingress_with_options(env, true).await?;
 
         let shared = self.shared.clone();
         let key_bytes = id.as_bytes().to_vec();
@@ -1173,7 +1190,11 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
 
     for cmd in batch.drain(..) {
         match cmd {
-            WalCommand::Ingress { env, reply } => {
+            WalCommand::Ingress {
+                env,
+                skip_early_recovery,
+                reply,
+            } => {
                 if max_depth > 0 {
                     let current = shared
                         .total_queued
@@ -1209,14 +1230,15 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                 let base_rid = shared
                     .next_record_id
                     .fetch_add(part_count, Ordering::AcqRel);
-                let has_billing = env
-                    .charge
-                    .as_ref()
-                    .is_some_and(|c| c.early > Money::ZERO || c.parts > 0);
+                let has_billing = !skip_early_recovery
+                    && env.charge.as_ref().is_some_and(|c| {
+                        c.early > Money::ZERO || c.late > Money::ZERO || c.parts > 0
+                    });
 
                 let wal_entry = WalEntry::Ingress {
                     base_record_id: base_rid,
                     env: env.clone(),
+                    skip_early_recovery,
                 };
                 let encoded = wal_entry.encode();
 

@@ -2224,6 +2224,7 @@ fn wire_roundtrip_forward_compat_and_version_rejection() {
         kind: Some(WireWalEntryKind::Ingress(WireWalIngress {
             base_record_id: 777,
             env: Some(WireIngressEnvelope::from(&env)),
+            skip_early_recovery: false,
         })),
     };
     let mut wal_bytes = wire_wal.encode_wal();
@@ -2577,12 +2578,18 @@ async fn v053_sqlite_database_upgrades_cleanly_to_v060_without_sqlx_migrations()
             .unwrap();
     assert_eq!(updated_margin, (Some(7000), Some(3000)));
 
-    // 5. Verify `_sqlx_migrations` recorded both 0001 and 0002.
-    let applied_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+    // 5. Verify `_sqlx_migrations` recorded both 0001 and 0002 (plus subsequent migrations).
+    let applied_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version <= 2")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(applied_count, 2);
+    let total_migrations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(applied_count, 2);
+    assert!(total_migrations >= 3);
 
     // 6. Verify `api_keys` CRUD works end-to-end.
     let key = ApiKeyRecord {
@@ -2747,4 +2754,516 @@ fn cluster_store_config_serde_defaults_for_v060_governance() {
     assert_eq!(cfg.dlr_ttl_hours, 72);
     assert_eq!(cfg.dlr_pending_ttl_hours, 24);
     assert_eq!(cfg.pg_max_connections, 32);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c4_concurrent_settle_and_checkpoint_never_splits_balance_from_settled_bills() {
+    use sqlx::Row;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("c4_race.db");
+    let ledger = Arc::new(StandaloneLedger::open(&db_path).await.unwrap());
+    let uid = Uid::new("c4_race_user").unwrap();
+    let initial_balance_micros: i64 = 1_000_000_000;
+    let settle_amount_micros: i64 = 1_000;
+
+    ledger
+        .ensure_user(
+            &uid,
+            &MtQuotas {
+                balance: Some(Money::from_micros(initial_balance_micros)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    ledger.checkpoint_to_sqlite(1).await.unwrap();
+
+    let inspect_pool = open_sqlite_pool(&db_path).await.unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+
+    let mut settlers = Vec::new();
+    for worker in 0..4usize {
+        let l = Arc::clone(&ledger);
+        let u = uid.clone();
+        settlers.push(tokio::spawn(async move {
+            for i in 0..750u64 {
+                let ev = BillingEvent {
+                    parent_msg_id: Uuid::from_u128(((worker as u128) << 64) | u128::from(i + 1)),
+                    part_no: 1,
+                    uid: u.clone(),
+                    amount: Money::from_micros(settle_amount_micros),
+                };
+                assert!(l.settle(ev).await.unwrap());
+                if i % 8 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }));
+    }
+
+    let cp_ledger = Arc::clone(&ledger);
+    let cp_done = Arc::clone(&done);
+    let cp_uid = uid.clone();
+    let cp_pool = inspect_pool.clone();
+    let checkpointer = tokio::spawn(async move {
+        let mut seq = 2u64;
+        while !cp_done.load(Ordering::Acquire) {
+            cp_ledger.checkpoint_to_sqlite(seq).await.unwrap();
+            seq += 1;
+
+            let bal_row = sqlx::query("SELECT balance_micros FROM user_quotas WHERE uid = ?1")
+                .bind(cp_uid.as_str())
+                .fetch_one(&cp_pool)
+                .await
+                .unwrap();
+            let persisted_bal: i64 = bal_row.try_get(0).unwrap();
+            let settled_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settled_bills")
+                .fetch_one(&cp_pool)
+                .await
+                .unwrap();
+
+            let deducted = initial_balance_micros - persisted_bal;
+            assert_eq!(
+                deducted,
+                settled_count * settle_amount_micros,
+                "SQLite persisted balance deduction ({deducted}) diverged from settled_bills count ({settled_count})"
+            );
+        }
+    });
+
+    for s in settlers {
+        s.await.unwrap();
+    }
+    done.store(true, Ordering::Release);
+    checkpointer.await.unwrap();
+
+    // Final checkpoint must reconcile 100% of all 3,000 settlements.
+    ledger.checkpoint_to_sqlite(10_000).await.unwrap();
+    let final_bal: i64 =
+        sqlx::query_scalar("SELECT balance_micros FROM user_quotas WHERE uid = ?1")
+            .bind(uid.as_str())
+            .fetch_one(&inspect_pool)
+            .await
+            .unwrap();
+    let final_settled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settled_bills")
+        .fetch_one(&inspect_pool)
+        .await
+        .unwrap();
+    assert_eq!(final_settled, 3_000);
+    assert_eq!(
+        final_bal,
+        initial_balance_micros - 3_000 * settle_amount_micros
+    );
+}
+
+#[tokio::test]
+async fn c4_split_billing_persists_escrow_across_reopen_and_rejects_overdraft() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("c4_escrow_persist.db");
+    let uid = Uid::new("c4_split_user").unwrap();
+    let spec = ChargeSpec {
+        required_balance: Money::from_micros(1_000_000), // $1.00
+        early_charge: Money::from_micros(500_000),       // $0.50 early
+        late_charge: Money::from_micros(500_000),        // $0.50 late (escrowed)
+        sms_count: 1,
+        parts: 1,
+    };
+
+    {
+        let ledger = StandaloneLedger::open(&db_path).await.unwrap();
+        ledger
+            .ensure_user(
+                &uid,
+                &MtQuotas {
+                    balance: Some(Money::from_micros(1_500_000)), // $1.50
+                    early_decrement_percent: Some(50),
+                    submit_sm_count: Some(5),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            ledger.try_charge_fast(&uid, &spec),
+            FastCharge::Reserved(_)
+        ));
+        assert_eq!(
+            ledger.escrowed_balance(&uid),
+            Some(Money::from_micros(500_000))
+        );
+        ledger.checkpoint_to_sqlite(1).await.unwrap();
+    }
+
+    // Reopen from SQLite: escrowed_micros MUST survive restart and block overdraft.
+    let ledger2 = StandaloneLedger::open(&db_path).await.unwrap();
+    assert_eq!(
+        ledger2.get_quotas(&uid).unwrap().balance,
+        Some(Money::from_micros(1_000_000))
+    );
+    assert_eq!(
+        ledger2.escrowed_balance(&uid),
+        Some(Money::from_micros(500_000))
+    );
+    assert!(
+        matches!(ledger2.try_charge_fast(&uid, &spec), FastCharge::Denied(_)),
+        "reopened ledger must preserve escrowed_micros and reject overdraft submission"
+    );
+}
+
+#[tokio::test]
+async fn c4_wal_recovery_restores_escrowed_micros_for_split_and_zero_early_charges() {
+    use crate::ChargeToken;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("c4_wal_escrow.db");
+    let wal_dir = dir.path().join("wal");
+    let uid_split = Uid::new("c4_wal_split").unwrap();
+    let uid_zero_early = Uid::new("c4_wal_zero").unwrap();
+    let zero_early_parent = Uuid::now_v7();
+
+    {
+        let ledger = StandaloneLedger::open(&db_path).await.unwrap();
+        let (log, _) = StandaloneMessageLog::open(&wal_dir, WalConfig::default(), 0).unwrap();
+
+        ledger
+            .ensure_user(
+                &uid_split,
+                &MtQuotas {
+                    balance: Some(Money::from_micros(1_500_000)), // $1.50
+                    early_decrement_percent: Some(50),
+                    submit_sm_count: Some(5),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        ledger
+            .ensure_user(
+                &uid_zero_early,
+                &MtQuotas {
+                    balance: Some(Money::from_micros(1_000_000)), // $1.00
+                    early_decrement_percent: Some(1),
+                    submit_sm_count: Some(5),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Checkpoint initial users at WAL seq 0.
+        ledger.checkpoint_to_sqlite(0).await.unwrap();
+
+        // 1. Split-billed reservation (50% early / 50% late), uncheckpointed in WAL.
+        let split_spec = ChargeSpec {
+            required_balance: Money::from_micros(1_000_000),
+            early_charge: Money::from_micros(500_000),
+            late_charge: Money::from_micros(500_000),
+            sms_count: 1,
+            parts: 1,
+        };
+        let split_res = match ledger.try_charge_fast(&uid_split, &split_spec) {
+            FastCharge::Reserved(r) => r,
+            other => panic!("expected Reserved, got {other:?}"),
+        };
+        let p_split = Uuid::now_v7();
+        log.append_ingress(IngressEnvelope {
+            parent_msg_id: p_split,
+            parts: smallvec![sample_part("smpp_01", 0, p_split, 1)],
+            charge: Some(split_res.token),
+            dlr_origin: None,
+        })
+        .await
+        .unwrap();
+
+        // 2. 0%-early / 100%-late charge (including parts = 0 edge case) + uncheckpointed Terminal Ack.
+        let zero_early_token = ChargeToken {
+            uid: uid_zero_early.clone(),
+            lease_id: Uuid::now_v7(),
+            lease_seq: 1,
+            early: Money::ZERO,
+            late: Money::from_micros(600_000),
+            parts: 0,
+        };
+        let rid = log
+            .append_ingress(IngressEnvelope {
+                parent_msg_id: zero_early_parent,
+                parts: smallvec![sample_part("smpp_01", 0, zero_early_parent, 1)],
+                charge: Some(zero_early_token),
+                dlr_origin: None,
+            })
+            .await
+            .unwrap();
+        let key = PartitionKey::new(Cid::new("smpp_01").unwrap(), 0);
+        let _leased = log.lease(&key, 2, Duration::from_secs(30)).await.unwrap();
+        log.settle_egress(EgressDisposition {
+            record_id: rid,
+            parent_msg_id: zero_early_parent,
+            part_no: 1,
+            outcome: EgressOutcome::Ack {
+                smsc_msg_id: Some(CompactString::new("smsc-z")),
+                status: 0,
+            },
+            settle_late_bill: Some((uid_zero_early.clone(), Money::from_micros(600_000))),
+        })
+        .await
+        .unwrap();
+
+        log.shutdown().await.unwrap();
+    }
+
+    // Reopen after crash and replay WAL.
+    let ledger2 = StandaloneLedger::open(&db_path).await.unwrap();
+    let (_log2, report) = StandaloneMessageLog::open_with_watermarks(
+        &wal_dir,
+        WalConfig::default(),
+        ledger2.checkpoint_wal_seq(),
+        &ledger2.user_checkpoint_watermarks(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        report.uncheckpointed_early_charges.len(),
+        2,
+        "both split-billed and 0%-early/100%-late WAL Ingress entries must be recovered"
+    );
+    let early_replayed = ledger2
+        .replay_early_charges(&report.uncheckpointed_early_charges)
+        .await
+        .unwrap();
+    assert_eq!(early_replayed, 2);
+
+    // Split-billed user must have balance $1.00 and escrow $0.50, blocking another $1.00 submit.
+    assert_eq!(
+        ledger2.get_quotas(&uid_split).unwrap().balance,
+        Some(Money::from_micros(1_000_000))
+    );
+    assert_eq!(
+        ledger2.escrowed_balance(&uid_split),
+        Some(Money::from_micros(500_000))
+    );
+    let overdraft_spec = ChargeSpec {
+        required_balance: Money::from_micros(1_000_000),
+        early_charge: Money::from_micros(500_000),
+        late_charge: Money::from_micros(500_000),
+        sms_count: 1,
+        parts: 1,
+    };
+    assert!(matches!(
+        ledger2.try_charge_fast(&uid_split, &overdraft_spec),
+        FastCharge::Denied(_)
+    ));
+
+    // 0%-early / 100%-late user must have escrow $0.60 before billing replay, then $0.40 bal / $0 escrow after.
+    assert_eq!(
+        ledger2.escrowed_balance(&uid_zero_early),
+        Some(Money::from_micros(600_000))
+    );
+    assert_eq!(report.uncheckpointed_billing.len(), 1);
+    let late_replayed = ledger2
+        .replay_billing_events(&report.uncheckpointed_billing)
+        .await
+        .unwrap();
+    assert_eq!(late_replayed, 1);
+    assert_eq!(
+        ledger2.get_quotas(&uid_zero_early).unwrap().balance,
+        Some(Money::from_micros(400_000))
+    );
+    assert_eq!(ledger2.escrowed_balance(&uid_zero_early), Some(Money::ZERO));
+}
+
+#[tokio::test]
+async fn c4_migration_0003_upgrades_preexisting_user_quotas_with_zero_escrow() {
+    use sqlx::Row;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("c4_pre0003.db");
+
+    // Create a pre-0003 SQLite database (with lease_seq but WITHOUT escrowed_micros).
+    let opts = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE user_quotas (
+            uid TEXT PRIMARY KEY NOT NULL,
+            balance_micros INTEGER,
+            sms_count INTEGER,
+            early_percent INTEGER,
+            http_throughput REAL,
+            smpps_throughput REAL,
+            wal_seq INTEGER NOT NULL DEFAULT 0,
+            lease_seq INTEGER NOT NULL DEFAULT 0
+        )",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_quotas (uid, balance_micros, sms_count, wal_seq, lease_seq)
+         VALUES ('pre_0003_user', 3000000, 7, 5, 2)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let ledger = StandaloneLedger::from_pool(pool.clone()).await.unwrap();
+    let uid = Uid::new("pre_0003_user").unwrap();
+    assert_eq!(
+        ledger.get_quotas(&uid).unwrap().balance,
+        Some(Money::from_micros(3_000_000))
+    );
+    assert_eq!(ledger.escrowed_balance(&uid), Some(Money::ZERO));
+
+    let persisted_escrow: i64 =
+        sqlx::query_scalar("SELECT escrowed_micros FROM user_quotas WHERE uid = 'pre_0003_user'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(persisted_escrow, 0);
+
+    // Ensure subsequent 0003 column updates work cleanly.
+    let spec = ChargeSpec {
+        required_balance: Money::from_micros(1_000_000),
+        early_charge: Money::from_micros(500_000),
+        late_charge: Money::from_micros(500_000),
+        sms_count: 1,
+        parts: 1,
+    };
+    assert!(matches!(
+        ledger.try_charge_fast(&uid, &spec),
+        FastCharge::Reserved(_)
+    ));
+    ledger.checkpoint_to_sqlite(6).await.unwrap();
+    let updated_row =
+        sqlx::query("SELECT balance_micros, escrowed_micros FROM user_quotas WHERE uid = ?1")
+            .bind(uid.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(updated_row.try_get::<i64, _>(0).unwrap(), 2_500_000);
+    assert_eq!(updated_row.try_get::<i64, _>(1).unwrap(), 500_000);
+}
+
+#[tokio::test]
+async fn c4_settle_load_error_does_not_poison_settled_dedup() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("c4_dedup_err.db");
+    let ledger = StandaloneLedger::open(&db_path).await.unwrap();
+    let admin_pool = open_sqlite_pool(&db_path).await.unwrap();
+
+    let uid = Uid::new("c4_err_user").unwrap();
+    let msg_id = Uuid::now_v7();
+
+    // Force `load_user_from_sqlite` to fail transiently by temporarily renaming `user_quotas`.
+    sqlx::query("ALTER TABLE user_quotas RENAME TO user_quotas_bak")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+
+    let ev = BillingEvent {
+        parent_msg_id: msg_id,
+        part_no: 1,
+        uid: uid.clone(),
+        amount: Money::from_micros(250_000),
+    };
+    let err = ledger
+        .settle(ev.clone())
+        .await
+        .expect_err("missing user_quotas table must return Err");
+    let _ = err;
+
+    // Restore table and seed the user row; retrying the same settlement MUST succeed.
+    sqlx::query("ALTER TABLE user_quotas_bak RENAME TO user_quotas")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO user_quotas (uid, balance_micros, wal_seq, lease_seq) VALUES (?1, 1000000, 0, 0)")
+        .bind(uid.as_str())
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+
+    assert!(
+        ledger.settle(ev).await.unwrap(),
+        "transient load_user_from_sqlite failure must not poison settled_dedup"
+    );
+    assert_eq!(
+        ledger.get_quotas(&uid).unwrap().balance,
+        Some(Money::from_micros(750_000))
+    );
+}
+
+#[tokio::test]
+async fn c4_checkpoint_failure_restores_pending_settled_and_orphan_settled() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("c4_cp_err.db");
+    let ledger = StandaloneLedger::open(&db_path).await.unwrap();
+    let admin_pool = open_sqlite_pool(&db_path).await.unwrap();
+
+    let known_uid = Uid::new("c4_known_cp").unwrap();
+    let unknown_uid = Uid::new("c4_unknown_cp").unwrap();
+    ledger
+        .ensure_user(
+            &known_uid,
+            &MtQuotas {
+                balance: Some(Money::from_micros(1_000_000)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let msg_known = Uuid::now_v7();
+    let msg_unknown = Uuid::now_v7();
+    assert!(
+        ledger
+            .settle(BillingEvent {
+                parent_msg_id: msg_known,
+                part_no: 1,
+                uid: known_uid.clone(),
+                amount: Money::from_micros(200_000),
+            })
+            .await
+            .unwrap()
+    );
+    assert!(
+        ledger
+            .settle(BillingEvent {
+                parent_msg_id: msg_unknown,
+                part_no: 1,
+                uid: unknown_uid,
+                amount: Money::from_micros(100_000),
+            })
+            .await
+            .unwrap()
+    );
+
+    // Force SQLite transaction in `persist_all_dirty_locked` to fail by renaming `settled_bills`.
+    sqlx::query("ALTER TABLE settled_bills RENAME TO settled_bills_bak")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    assert!(ledger.checkpoint_to_sqlite(1).await.is_err());
+
+    // Restore `settled_bills` and retry checkpoint: both known and orphan keys MUST be persisted!
+    sqlx::query("ALTER TABLE settled_bills_bak RENAME TO settled_bills")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    ledger.checkpoint_to_sqlite(2).await.unwrap();
+
+    let settled_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settled_bills")
+        .fetch_one(&admin_pool)
+        .await
+        .unwrap();
+    assert_eq!(settled_count, 2);
 }
