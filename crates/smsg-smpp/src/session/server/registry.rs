@@ -296,7 +296,8 @@ impl SmppServerRegistry {
                     continue;
                 }
             }
-            match tokio::time::timeout(timeout + Duration::from_millis(250), rx).await {
+            match tokio::time::timeout(timeout.saturating_add(Duration::from_millis(250)), rx).await
+            {
                 Ok(Ok(Ok(status))) => return Ok(status),
                 Ok(Ok(Err(err @ DeliverError::EncodeFailed(_)))) => return Err(err),
                 Ok(Ok(Err(err))) => {

@@ -550,10 +550,16 @@ mod tests {
             elapsed < Duration::from_millis(500),
             "4k unique IP failures took too long ({elapsed:?}); quadratic prune storm regression"
         );
+        // Must already be bounded by moka's max_capacity BEFORE explicit pruning.
+        assert!(
+            cache.failure_limiter_len() <= 1024,
+            "failure_limiter grew past max_failure_entries before prune: {}",
+            cache.failure_limiter_len()
+        );
         cache.prune_failure_limiter();
         assert!(
             cache.failure_limiter_len() <= 1024,
-            "failure_limiter grew past max_failure_entries: {}",
+            "failure_limiter grew past max_failure_entries after prune: {}",
             cache.failure_limiter_len()
         );
     }

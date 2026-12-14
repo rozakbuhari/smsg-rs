@@ -167,22 +167,27 @@ impl AuthCache {
             return true;
         }
 
-        let quota = self.failure_quota;
-        let bucket = self.failure_limiters.get_with(norm, || {
-            Arc::new(FailureBucket {
-                limiter: RateLimiter::direct(quota),
-                tat_nanos: AtomicU64::new(0),
-            })
-        });
-
         let now_nanos = self.started_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let max_tat = now_nanos.saturating_add(1_000_000_000);
         let replenish = self.failure_replenish_nanos;
-        let _ = bucket
-            .tat_nanos
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
-                Some(prev.max(now_nanos).saturating_add(replenish).min(max_tat))
-            });
+        let init_tat = now_nanos.saturating_add(replenish).min(max_tat);
+        let quota = self.failure_quota;
+        let mut inserted = false;
+        let bucket = self.failure_limiters.get_with(norm, || {
+            inserted = true;
+            Arc::new(FailureBucket {
+                limiter: RateLimiter::direct(quota),
+                tat_nanos: AtomicU64::new(init_tat),
+            })
+        });
+
+        if !inserted {
+            let _ = bucket
+                .tat_nanos
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+                    Some(prev.max(now_nanos).saturating_add(replenish).min(max_tat))
+                });
+        }
 
         if bucket.limiter.check().is_err() {
             let prev_strikes = self.blocked_ips.get(&norm).map_or(0, |e| e.strikes);

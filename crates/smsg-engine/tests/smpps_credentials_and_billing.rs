@@ -397,6 +397,7 @@ async fn smpps_two_phase_billing_ok_failure_and_insufficient_quotas() {
 #[tokio::test]
 async fn smpps_bind_rejections_record_auth_failures_and_trigger_ip_lockout() {
     use smsg_smpp::{BindRequest, SmppServerHandler};
+    use smsg_store::ConfigStore as _;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     let (_dir, engine) = common::open_test_engine(EngineConfig::default()).await;
@@ -419,7 +420,18 @@ async fn smpps_bind_rejections_record_auth_failures_and_trigger_ip_lockout() {
         u.smpps.ip_allowlist = vec!["10.99.0.0/16".parse().unwrap()];
     })
     .await;
+    common::upsert_group_and_user(&engine, "g_dis", "u_gdis", "esme_gdis", "pw", |_| {}).await;
+    engine
+        .config_store
+        .upsert_group(&smsg_core::Group {
+            gid: smsg_core::Gid::new("g_dis").unwrap(),
+            enabled: false,
+        })
+        .await
+        .expect("disable group");
+    common::upsert_group_and_user(&engine, "g_enum", "u_banned", "esme_banned", "pw", |_| {}).await;
     engine.reload_snapshot().await.expect("reload");
+    engine.smpp_registry.unbind_user("u_banned", true);
 
     let handler = smsg_engine::EngineSmppServerHandler::new(engine.clone());
 
@@ -427,6 +439,8 @@ async fn smpps_bind_rejections_record_auth_failures_and_trigger_ip_lockout() {
         ("esme_disabled", 11u8),
         ("esme_nobind", 12),
         ("esme_ip", 13),
+        ("esme_gdis", 14),
+        ("esme_banned", 15),
     ] {
         let peer_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, ip_last_octet));
         let peer_addr = SocketAddr::new(peer_ip, 40000);

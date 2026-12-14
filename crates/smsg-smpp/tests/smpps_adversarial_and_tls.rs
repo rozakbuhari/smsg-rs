@@ -958,3 +958,83 @@ async fn bound_session_stalled_reader_hits_write_timeout_and_closes() {
     assert!(deliver_task.await.unwrap().is_err());
     drop(client);
 }
+
+#[tokio::test]
+async fn pre_bind_enquire_link_allows_four_and_closes_on_fifth() {
+    let (mut client, server) = tokio::io::duplex(4096);
+    let cfg = Arc::new(SmppServerConfig::default());
+    let srv = tokio::spawn(serve_connection(
+        server,
+        test_peer(),
+        cfg,
+        Arc::new(AdvHandler::default()),
+        Arc::new(SmppServerRegistry::new()),
+        Arc::new(SmppServerStats::new()),
+        CancellationToken::new(),
+        None,
+    ));
+
+    let mut rbuf = BytesMut::new();
+    for seq in 1..=5u32 {
+        write_pdu(&mut client, &Pdu::enquire_link(seq)).await;
+        let resp = read_pdu(&mut client, &mut rbuf)
+            .await
+            .expect("enquire_link_resp");
+        assert_eq!(resp.command_id(), CommandId::EnquireLinkResp);
+        assert_eq!(resp.command_status(), CommandStatus::EsmeRinvbndsts);
+        assert_eq!(resp.sequence_number(), seq);
+    }
+
+    // After the 5th pre-bind enquire_link, the server closes the connection.
+    assert!(read_pdu(&mut client, &mut rbuf).await.is_none());
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn tls_stalled_reader_respects_bind_timeout_without_blocking_flush() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.key_pair.serialize_pem();
+    let server_tls =
+        smsg_smpp::build_server_tls_config_from_pem(cert_pem.as_bytes(), key_pem.as_bytes())
+            .expect("server tls");
+    let client_tls = build_client_tls_config_from_ca_pem(cert_pem.as_bytes()).expect("client tls");
+
+    let (client_io, server_io) = tokio::io::duplex(4096);
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_tls);
+    let connector = TlsConnector::from(client_tls);
+
+    let (tls_server, mut tls_client) =
+        tokio::try_join!(async { acceptor.accept(server_io).await }, async {
+            connector
+                .connect(parse_server_name("localhost").unwrap(), client_io)
+                .await
+        })
+        .expect("TLS handshake over duplex");
+
+    // bind_timeout (150ms) << write_timeout (10s): if TLS flush blocked synchronously, this would take 10s!
+    let cfg = Arc::new(SmppServerConfig {
+        bind_timeout: Duration::from_millis(150),
+        write_timeout: Duration::from_secs(10),
+        ..Default::default()
+    });
+    let srv = tokio::spawn(serve_connection(
+        tls_server,
+        test_peer(),
+        cfg,
+        Arc::new(AdvHandler::default()),
+        Arc::new(SmppServerRegistry::new()),
+        Arc::new(SmppServerStats::new()),
+        CancellationToken::new(),
+        None,
+    ));
+
+    // Send 1 pre-bind enquire_link and stop reading (TLS record buffered inside rustls/duplex).
+    write_pdu(&mut tls_client, &Pdu::enquire_link(1)).await;
+
+    tokio::time::timeout(Duration::from_secs(2), srv)
+        .await
+        .expect("TLS session froze in flush() instead of firing bind_timeout")
+        .unwrap();
+    drop(tls_client);
+}

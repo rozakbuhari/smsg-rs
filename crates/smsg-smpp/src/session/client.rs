@@ -33,18 +33,39 @@ const UNBIND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OUTBOUND_WRITE_BUF_BYTES: usize = 4 * 1024 * 1024;
 const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 
+enum OutboundStep {
+    Wrote(usize),
+    Flushed,
+}
+
+async fn drive_outbound_write<W: AsyncWrite + Unpin>(
+    write_half: &mut W,
+    write_buf: &[u8],
+) -> std::io::Result<OutboundStep> {
+    if !write_buf.is_empty() {
+        let n = write_half.write(write_buf).await?;
+        Ok(OutboundStep::Wrote(n))
+    } else {
+        write_half.flush().await?;
+        Ok(OutboundStep::Flushed)
+    }
+}
+
 async fn flush_client_bounded<W: AsyncWrite + Unpin>(
     write_half: &mut W,
     write_buf: &mut BytesMut,
+    needs_flush: bool,
     stats: &SmppClientStats,
     timeout: Duration,
 ) {
-    if write_buf.is_empty() {
+    if write_buf.is_empty() && !needs_flush {
         return;
     }
-    stats.touch_sent();
+    if !write_buf.is_empty() {
+        stats.touch_sent();
+    }
     let _ = tokio::time::timeout(timeout, async {
-        if write_half.write_all(write_buf).await.is_ok() {
+        if write_buf.is_empty() || write_half.write_all(write_buf).await.is_ok() {
             let _ = write_half.flush().await;
         }
     })
@@ -811,6 +832,7 @@ impl SmppClientSession {
         let mut unbind_seq: Option<u32> = None;
         let mut unbind_deadline: Option<Instant> = None;
         let mut write_deadline: Option<Instant> = None;
+        let mut needs_flush = false;
         let mut graceful = false;
         let mut read_scratch = [0u8; 8192];
         let mut partial_read_deadline: Option<Instant> = None;
@@ -838,6 +860,7 @@ impl SmppClientSession {
                     flush_client_bounded(
                         &mut write_half,
                         write_buf,
+                        needs_flush,
                         &self.stats,
                         close_flush_timeout,
                     )
@@ -897,9 +920,9 @@ impl SmppClientSession {
                     queued = write_buf.len(),
                     "SMPP client outbound write buffer exceeded limit; dropping session"
                 );
-                return Ok(false);
+                return Ok(graceful);
             }
-            if !write_buf.is_empty() && write_deadline.is_none() {
+            if (!write_buf.is_empty() || needs_flush) && write_deadline.is_none() {
                 write_deadline = Some(Instant::now() + write_timeout);
             }
 
@@ -942,12 +965,13 @@ impl SmppClientSession {
                     if !unbind_sent {
                         self.set_state(SmppClientState::Unbinding);
                         // Only attempt graceful unbind flush if the outbound socket is not already stalled.
-                        if write_buf.is_empty() {
+                        if write_buf.is_empty() && !needs_flush {
                             let seq = window.next_sequence();
                             let _ = codec.encode(&Pdu::unbind(seq), write_buf);
                             flush_client_bounded(
                                 &mut write_half,
                                 write_buf,
+                                false,
                                 &self.stats,
                                 close_flush_timeout,
                             )
@@ -974,26 +998,19 @@ impl SmppClientSession {
                     )?;
                 }
 
-                // Non-blocking outbound writes multiplexed with reads, timers, and cancellation.
-                write_res = write_half.write(write_buf), if !write_buf.is_empty() => {
-                    match write_res {
-                        Ok(0) => return Err(SmppClientError::Closed),
-                        Ok(n) => {
+                // Non-blocking outbound writes & flushes multiplexed with reads, timers, and cancellation.
+                outbound_res = drive_outbound_write(&mut write_half, write_buf), if !write_buf.is_empty() || needs_flush => {
+                    match outbound_res {
+                        Ok(OutboundStep::Wrote(0)) => return Err(SmppClientError::Closed),
+                        Ok(OutboundStep::Wrote(n)) => {
                             write_buf.advance(n);
                             self.stats.touch_sent();
-                            if write_buf.is_empty() {
-                                write_deadline = None;
-                                match tokio::time::timeout(write_timeout, write_half.flush()).await {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(err)) => return Err(SmppClientError::Io(err)),
-                                    Err(_) => {
-                                        warn!(cid = %self.config.cid, "SMPP client flush timed out");
-                                        return Ok(false);
-                                    }
-                                }
-                            } else {
-                                write_deadline = Some(Instant::now() + write_timeout);
-                            }
+                            needs_flush = true;
+                            write_deadline = Some(Instant::now() + write_timeout);
+                        }
+                        Ok(OutboundStep::Flushed) => {
+                            needs_flush = false;
+                            write_deadline = None;
                         }
                         Err(err) => return Err(SmppClientError::Io(err)),
                     }
@@ -1022,7 +1039,7 @@ impl SmppClientSession {
                         queued = write_buf.len(),
                         "SMPP client outbound write timeout; dropping session"
                     );
-                    return Ok(false);
+                    return Ok(graceful);
                 }
 
                 _ = partial_timeout_fut => {
@@ -1059,12 +1076,13 @@ impl SmppClientSession {
                 count = self.cmd_rx.recv_many(&mut batch, max_batch), if can_accept_cmds => {
                     if count == 0 {
                         // All handles dropped -> graceful unbind.
-                        if write_buf.is_empty() {
+                        if write_buf.is_empty() && !needs_flush {
                             let seq = window.next_sequence();
                             let _ = codec.encode(&Pdu::unbind(seq), write_buf);
                             flush_client_bounded(
                                 &mut write_half,
                                 write_buf,
+                                false,
                                 &self.stats,
                                 close_flush_timeout,
                             )

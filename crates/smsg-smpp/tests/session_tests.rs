@@ -1581,3 +1581,55 @@ async fn client_stalled_peer_write_never_deadlocks_cancel_and_fails_window() {
     assert!(sub2.await.unwrap().is_err());
     drop(smsc_stream);
 }
+
+#[tokio::test(start_paused = true)]
+async fn client_stalled_peer_triggers_write_timeout_cleanly() {
+    use smsg_core::{Cid, SmppClientConfig};
+
+    let (client_stream, mut smsc_stream) = tokio::io::duplex(64);
+    let mut cfg = SmppClientConfig::new(Cid::new("stalled_wto").unwrap(), "127.0.0.1", 2775);
+    cfg.max_window = 16;
+    cfg.response_timeout_secs = 60;
+    cfg.inactivity_timeout_secs = 120;
+    cfg.enquire_link_interval_secs = 120;
+
+    let (mut session, mut handle, _inbound_rx) = SmppClientSession::new(cfg, 64);
+    let sess_task = tokio::spawn(async move { session.run_on_stream(client_stream).await });
+
+    let mut rbuf = BytesMut::new();
+    let bind = read_pdu(&mut smsc_stream, &mut rbuf).await.unwrap();
+    write_pdu(
+        &mut smsc_stream,
+        &Pdu::bind_resp(
+            CommandId::BindTransceiverResp,
+            CommandStatus::EsmeRok,
+            bind.sequence_number(),
+            "mock",
+        ),
+    )
+    .await;
+    handle.wait_until_bound().await.unwrap();
+
+    // Stop reading and push a 200-byte submit to stall the 64-byte duplex writer.
+    let h1 = handle.clone();
+    let sub1 = tokio::spawn(async move {
+        h1.submit_sm(SubmitSm {
+            short_message: Bytes::from(vec![b'W'; 200]),
+            ..Default::default()
+        })
+        .await
+    });
+
+    // Let the client task pick up the submit and hit the 64-byte duplex write stall first.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Advance paused tokio clock past the 15s client write_timeout (before 60s response_timeout).
+    tokio::time::advance(Duration::from_secs(16)).await;
+    let res = tokio::time::timeout(Duration::from_secs(2), sess_task)
+        .await
+        .expect("client must drop on write_timeout")
+        .unwrap();
+    assert!(!res.unwrap());
+    assert!(sub1.await.unwrap().is_err());
+    drop(smsc_stream);
+}

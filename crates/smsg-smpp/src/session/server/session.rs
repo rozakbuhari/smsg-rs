@@ -32,18 +32,39 @@ const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum pre-bind `enquire_link` PDUs tolerated in `SessionState::Open` before closing.
 const MAX_PRE_BIND_ENQUIRE_LINKS: u8 = 4;
 
+enum OutboundStep {
+    Wrote(usize),
+    Flushed,
+}
+
+async fn drive_outbound_write<W: AsyncWrite + Unpin>(
+    write_half: &mut W,
+    write_buf: &[u8],
+) -> std::io::Result<OutboundStep> {
+    if !write_buf.is_empty() {
+        let n = write_half.write(write_buf).await?;
+        Ok(OutboundStep::Wrote(n))
+    } else {
+        write_half.flush().await?;
+        Ok(OutboundStep::Flushed)
+    }
+}
+
 async fn flush_remaining_bounded<W: AsyncWrite + Unpin>(
     write_half: &mut W,
     write_buf: &mut BytesMut,
+    needs_flush: bool,
     stats: &SmppServerStats,
     timeout: Duration,
 ) {
-    if write_buf.is_empty() {
+    if write_buf.is_empty() && !needs_flush {
         return;
     }
-    stats.touch_sent();
+    if !write_buf.is_empty() {
+        stats.touch_sent();
+    }
     let _ = tokio::time::timeout(timeout, async {
-        if write_half.write_all(write_buf).await.is_ok() {
+        if write_buf.is_empty() || write_half.write_all(write_buf).await.is_ok() {
             let _ = write_half.flush().await;
         }
     })
@@ -242,6 +263,7 @@ async fn serve_connection_io(
     let mut partial_read_deadline: Option<tokio::time::Instant> = None;
     let mut unbind_deadline: Option<tokio::time::Instant> = None;
     let mut write_deadline: Option<tokio::time::Instant> = None;
+    let mut needs_flush = false;
     let mut pre_bind_enquire_links: u8 = 0;
     let mut unbind_seq: Option<u32> = None;
     let mut draining = false;
@@ -771,12 +793,6 @@ async fn serve_connection_io(
             }
         }
 
-        if should_close {
-            flush_remaining_bounded(&mut write_half, &mut write_buf, &stats, close_flush_timeout)
-                .await;
-            break;
-        }
-
         if write_buf.len() > MAX_OUTBOUND_WRITE_BUF_BYTES {
             warn!(
                 session_id,
@@ -787,7 +803,19 @@ async fn serve_connection_io(
             break;
         }
 
-        if !write_buf.is_empty() && write_deadline.is_none() {
+        if should_close {
+            flush_remaining_bounded(
+                &mut write_half,
+                &mut write_buf,
+                needs_flush,
+                &stats,
+                close_flush_timeout,
+            )
+            .await;
+            break;
+        }
+
+        if (!write_buf.is_empty() || needs_flush) && write_deadline.is_none() {
             write_deadline = Some(tokio::time::Instant::now() + config.write_timeout);
         }
 
@@ -813,22 +841,19 @@ async fn serve_connection_io(
         tokio::select! {
             biased;
 
-            // Non-blocking outbound writes multiplexed with reads, timers, and cancellation.
-            write_res = write_half.write(&write_buf), if !write_buf.is_empty() => {
-                match write_res {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
+            // Non-blocking outbound writes & flushes multiplexed with reads, timers, and cancellation.
+            outbound_res = drive_outbound_write(&mut write_half, &write_buf), if !write_buf.is_empty() || needs_flush => {
+                match outbound_res {
+                    Ok(OutboundStep::Wrote(0)) | Err(_) => break,
+                    Ok(OutboundStep::Wrote(n)) => {
                         write_buf.advance(n);
                         stats.touch_sent();
-                        if write_buf.is_empty() {
-                            write_deadline = None;
-                            match tokio::time::timeout(config.write_timeout, write_half.flush()).await {
-                                Ok(Ok(())) => {}
-                                _ => break,
-                            }
-                        } else {
-                            write_deadline = Some(tokio::time::Instant::now() + config.write_timeout);
-                        }
+                        needs_flush = true;
+                        write_deadline = Some(tokio::time::Instant::now() + config.write_timeout);
+                    }
+                    Ok(OutboundStep::Flushed) => {
+                        needs_flush = false;
+                        write_deadline = None;
                     }
                 }
             }
@@ -882,6 +907,7 @@ async fn serve_connection_io(
                         flush_remaining_bounded(
                             &mut write_half,
                             &mut write_buf,
+                            needs_flush,
                             &stats,
                             close_flush_timeout,
                         )
@@ -1067,6 +1093,7 @@ async fn serve_connection_io(
                 flush_remaining_bounded(
                     &mut write_half,
                     &mut write_buf,
+                    needs_flush,
                     &stats,
                     close_flush_timeout,
                 )
