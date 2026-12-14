@@ -32,6 +32,8 @@ Checked by `node scripts/floor-guard.mjs` (exit `0` clean, `1` violation, `2` er
 | Coverage: workspace ratchet | >= 73.37% workspace Rust line coverage (baseline `73.87%`, 0.5% tolerance) | Prevents steady coverage decay without blocking on inherited gaps | `node scripts/diff-coverage.mjs --workspace-min 73.37` | pr |
 | Contracts: Protobuf *(external)* | 0 lint errors and 0 breaking changes against `main` | Protects frozen `smsg.v2` gRPC contract | `buf lint && buf breaking --against '.git#branch=main'` | task (if `proto/` touched), pr, CI |
 | Docs & reference freshness | 0 drift in generated SMPP/OpenAPI/gRPC reference docs and 0 broken Starlight links | Eliminates post-push `docs.yml` CI breaks | `node site/scripts/generate-smpp-reference.mjs && node site/scripts/sync-api-specs.mjs && git diff --exit-code` (+ `npm --prefix site run build` in `pr`/`CI`) | task (if sources touched), pr, CI |
+| Learnings schema | 0 malformed entries or duplicate IDs in `docs/learnings/` | Keeps dynamic learnings retrieval reliable without bloating `AGENTS.md` | `node scripts/learnings.mjs validate` | fast (if `docs/learnings/` touched), pr |
+| Harness script tests | 0 failing `scripts/tests/*.test.mjs` cases | Ensures diff/learnings/todo guard scripts cannot silently regress | `node --test scripts/tests/*.test.mjs` | fast (if `scripts/` touched), pr |
 | Cluster chaos & deploy manifests | 0 test failures in Docker NATS+Postgres chaos tests; valid Compose, Dockerfile, Helm, Grafana JSON | Too heavy for local task loop (~90s budget), enforced before merge in CI | `.github/workflows/ci.yml` (`test` + `deploy-check`) | CI |
 
 ## Measured baseline (ratchets)

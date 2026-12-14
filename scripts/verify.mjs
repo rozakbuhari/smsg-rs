@@ -8,7 +8,7 @@
 // Exit codes: 0 pass, non-zero fail (never masks scanner/tool errors).
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -150,6 +150,26 @@ const runFast = (scope) => {
   console.log('==> [fast] gitleaks');
   requireCmd('gitleaks');
   run('gitleaks', ['dir', '.', '--redact', '--no-banner']);
+
+  if (
+    existsSync(join(repoRoot, 'docs', 'learnings')) &&
+    (scope === 'workspace' || hasMatchingChange(/^(docs\/learnings\/|scripts\/learnings\.mjs$)/))
+  ) {
+    console.log('==> [fast] learnings validate');
+    run(process.execPath, ['scripts/learnings.mjs', 'validate']);
+  }
+
+  const scriptTestDir = join(repoRoot, 'scripts', 'tests');
+  if (existsSync(scriptTestDir) && (scope === 'workspace' || hasMatchingChange(/^scripts\//))) {
+    const testFiles = readdirSync(scriptTestDir)
+      .filter((f) => f.endsWith('.test.mjs'))
+      .sort()
+      .map((f) => join('scripts', 'tests', f));
+    if (testFiles.length > 0) {
+      console.log(`==> [fast] node --test (${testFiles.length} harness test file(s))`);
+      run(process.execPath, ['--test', ...testFiles]);
+    }
+  }
 };
 
 const runProtoChecks = () => {
