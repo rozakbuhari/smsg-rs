@@ -12,8 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -65,12 +64,21 @@ jobs:
       - name: Resolve release tag
         id: tag
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "name=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
           else
-            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            TAG="${GITHUB_REF_NAME}"
           fi
+          TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'
+          if [[ ! "${TAG}" =~ $TAG_RE ]]; then
+            printf 'ERROR: invalid release tag: %s\n' "${TAG}" >&2
+            exit 1
+          fi
+          printf 'name=%s\n' "${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Install musl toolchain (Linux static targets)
         if: matrix.musl
@@ -88,29 +96,37 @@ jobs:
 
       - name: Build release binary
         shell: bash
+        env:
+          MATRIX_MUSL: ${{ matrix.musl }}
+          MATRIX_CC_ENV: ${{ matrix.cc_env }}
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
-          if [ "${{ matrix.musl }}" = "true" ]; then
-            export "${{ matrix.cc_env }}=musl-gcc"
+          if [ "${MATRIX_MUSL}" = "true" ]; then
+            export "${MATRIX_CC_ENV}=musl-gcc"
             export RUSTFLAGS="-C target-feature=+crt-static"
           fi
-          cargo build --release --locked --bin smsg --bin smsgctl --target "${{ matrix.target }}"
+          cargo build --release --locked --bin smsg --bin smsgctl --target "${MATRIX_TARGET}"
 
       - name: Verify static linkage (musl targets)
         if: matrix.musl
         shell: bash
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
-          file "target/${{ matrix.target }}/release/smsg"
-          if ldd "target/${{ matrix.target }}/release/smsg" 2>&1 | grep -q "=>"; then
+          file "target/${MATRIX_TARGET}/release/smsg"
+          if ldd "target/${MATRIX_TARGET}/release/smsg" 2>&1 | grep -q "=>"; then
             echo "ERROR: expected static musl binary" >&2
             exit 1
           fi
 
       - name: Package tarball and SHA256 checksum
         shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.name }}
+          TARGET: ${{ matrix.target }}
+          ASSET_NAME: ${{ matrix.asset_name }}
         run: |
-          TAG="${{ steps.tag.outputs.name }}"
-          TARGET="${{ matrix.target }}"
-          PKG="smsg-${TAG}-${{ matrix.asset_name }}"
+          PKG="smsg-${TAG}-${ASSET_NAME}"
           mkdir -p "dist/${PKG}"
           cp "target/${TARGET}/release/smsg" "dist/${PKG}/smsg"
           cp "target/${TARGET}/release/smsgctl" "dist/${PKG}/smsgctl"
@@ -139,6 +155,9 @@ jobs:
   docker-build:
     name: Docker (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -183,10 +202,11 @@ jobs:
 
       - name: Export image digest
         shell: bash
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           mkdir -p /tmp/digests
-          digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
+          touch "/tmp/digests/${IMAGE_DIGEST#sha256:}"
 
       - name: Upload image digest
         uses: actions/upload-artifact@v7
@@ -199,6 +219,9 @@ jobs:
     name: Publish Multi-Arch Docker Manifest
     runs-on: ubuntu-latest
     needs: [docker-build]
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v7
 
@@ -233,7 +256,17 @@ jobs:
       - name: Create and push multi-arch manifest list
         working-directory: /tmp/digests
         shell: bash
+        env:
+          META_TAGS: ${{ steps.meta.outputs.tags }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
+          if [ -n "${INPUT_TAG}" ]; then
+            TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'
+            if [[ ! "${INPUT_TAG}" =~ $TAG_RE ]]; then
+              printf 'ERROR: invalid release tag: %s\n' "${INPUT_TAG}" >&2
+              exit 1
+            fi
+          fi
           IMAGE="${REGISTRY}/${IMAGE_NAME,,}"
           SOURCES=()
           for f in *; do
@@ -242,9 +275,9 @@ jobs:
           TAGS=()
           while IFS= read -r tag; do
             [ -n "$tag" ] && TAGS+=(-t "$tag")
-          done <<< "${{ steps.meta.outputs.tags }}"
-          if [ "${#TAGS[@]}" -eq 0 ] && [ -n "${{ inputs.tag }}" ]; then
-            TAGS+=(-t "${IMAGE}:${{ inputs.tag }}")
+          done <<< "${META_TAGS}"
+          if [ "${#TAGS[@]}" -eq 0 ] && [ -n "${INPUT_TAG}" ]; then
+            TAGS+=(-t "${IMAGE}:${INPUT_TAG}")
           fi
           docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"
           docker buildx imagetools inspect "${IMAGE}:${GITHUB_REF_NAME#v}" || true
@@ -253,16 +286,27 @@ jobs:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
     needs: [build-binaries, docker-manifest]
+    permissions:
+      contents: write
     steps:
       - name: Resolve release tag
         id: tag
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "name=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
           else
-            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            TAG="${GITHUB_REF_NAME}"
           fi
+          TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'
+          if [[ ! "${TAG}" =~ $TAG_RE ]]; then
+            printf 'ERROR: invalid release tag: %s\n' "${TAG}" >&2
+            exit 1
+          fi
+          printf 'name=%s\n' "${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Download binary artifacts
         uses: actions/download-artifact@v8

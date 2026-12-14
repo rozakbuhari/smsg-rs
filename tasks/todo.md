@@ -61,13 +61,13 @@ Plan: [tasks/plan.md](plan.md) · Spec: [spec/SPEC-ingress-lifecycle-and-ci.md](
 **Description:** Replace all direct `${{ inputs.* }}` and `${{ steps.*.outputs.* }}` bash interpolations in `.github/workflows/release.yml` with `env:` variables, enforce strict semver tag validation (`^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$`), scope write permissions down to per-job minimal sets in `release.yml`, and add top-level `permissions: { contents: read }` to `.github/workflows/ci.yml`.
 
 **Acceptance criteria:**
-- [ ] Zero `${{ inputs.` or `${{ steps.` interpolations remain inside `run:` blocks in `.github/workflows/release.yml`.
-- [ ] Invalid `inputs.tag` values (shell metacharacters or non-semver) fail fast during tag resolution.
-- [ ] `release.yml` top-level permissions are `contents: read`, with `packages: write` only on Docker jobs and `contents: write` only on `publish-release`.
-- [ ] `ci.yml` defines top-level `permissions: { contents: read }`.
+- [x] Zero `${{ inputs.` or `${{ steps.` interpolations remain inside `run:` blocks in `.github/workflows/release.yml`.
+- [x] Invalid `inputs.tag` values (shell metacharacters or non-semver) fail fast during tag resolution.
+- [x] `release.yml` top-level permissions are `contents: read`, with `packages: write` only on Docker jobs and `contents: write` only on `publish-release`.
+- [x] `ci.yml` defines top-level `permissions: { contents: read }`.
 
 **Verification:**
-- [ ] Static check: YAML parse validation (`python3 -c 'import yaml; ...'`) and grep confirming zero `${{ inputs.`/`${{ steps.` inside `run:` blocks.
+- [x] Static check: YAML parse validation (`python3 -c 'import yaml; ...'`) and grep confirming zero `${{ inputs.`/`${{ steps.` inside `run:` blocks.
 
 **Dependencies:** None
 
