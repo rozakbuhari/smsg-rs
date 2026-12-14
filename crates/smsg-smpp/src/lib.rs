@@ -8,8 +8,8 @@ pub mod time;
 pub mod tlv;
 
 pub use codec::{
-    CodecError, DEFAULT_MAX_FRAME, MAX_DEST_ADDRESSES, MAX_SHORT_MESSAGE_LEN, SmppCodec,
-    decode_frame, decode_frame_with_max, encode_frame, encode_frame_with_max,
+    CodecError, DEFAULT_MAX_FRAME, MAX_DEST_ADDRESSES, MAX_SHORT_MESSAGE_LEN, MAX_TLVS_PER_PDU,
+    SmppCodec, decode_frame, decode_frame_with_max, encode_frame, encode_frame_with_max,
 };
 pub use inspect::{
     AnnotatedField, AnnotatedPdu, AnnotatedTlv, FieldSection, decode_frame_annotated,

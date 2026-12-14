@@ -17,6 +17,8 @@ pub const DEFAULT_MAX_FRAME: usize = 65_536;
 pub const MAX_SHORT_MESSAGE_LEN: usize = 254;
 /// Maximum destination / unsuccessful SME count in `submit_multi` / `submit_multi_resp` (SMPP v3.4 §4.5.1/§4.5.2).
 pub const MAX_DEST_ADDRESSES: usize = 254;
+/// Maximum number of optional TLVs accepted in a single SMPP PDU (prevents TLV flood / O(N²) DoS).
+pub const MAX_TLVS_PER_PDU: usize = 256;
 
 #[derive(Debug, Error)]
 pub enum CodecError {
@@ -46,6 +48,8 @@ pub enum CodecError {
     TooManyDestinations(usize),
     #[error("TLV 0x{tag:04x} length {len} exceeds u16::MAX")]
     TlvTooLong { tag: u16, len: usize },
+    #[error("PDU contains more than {max} optional TLVs")]
+    TooManyTlvs { max: usize },
     #[error("encoded PDU length {len} exceeds max_frame {max_frame}")]
     FrameTooLarge { len: usize, max_frame: usize },
     #[error("mismatched PDU header {command_id} and body variant")]
@@ -301,17 +305,23 @@ impl SliceCursor {
     /// Carrier leniency rule #1: trailing padding bytes (< 4 bytes, or trailing all-zero padding)
     /// are consumed silently up to `command_length`.
     fn read_tlvs(&mut self) -> Result<Vec<Tlv>, CodecError> {
+        // Precompute the end of non-zero bytes once (O(N) total) so checking whether
+        // all remaining bytes are trailing NUL padding is O(1) per iteration.
+        let non_zero_end = self.buf[self.pos..]
+            .iter()
+            .rposition(|&b| b != 0)
+            .map_or(self.pos, |idx| self.pos + idx + 1);
         let mut tlvs = Vec::new();
         while self.remaining() >= 4 {
             // If all remaining bytes are 0x00 (e.g., 4+ bytes of trailing NUL padding), consume them.
-            if self.buf[self.pos] == 0
-                && self.buf[self.pos + 1] == 0
-                && self.buf[self.pos + 2] == 0
-                && self.buf[self.pos + 3] == 0
-                && self.slice_remaining().iter().all(|&b| b == 0)
-            {
+            if self.pos >= non_zero_end {
                 self.pos = self.buf.len();
                 break;
+            }
+            if tlvs.len() >= MAX_TLVS_PER_PDU {
+                return Err(CodecError::TooManyTlvs {
+                    max: MAX_TLVS_PER_PDU,
+                });
             }
             let tag = self.read_u16()?;
             let len = self.read_u16()? as usize;

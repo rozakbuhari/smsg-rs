@@ -752,3 +752,93 @@ fn is_delivery_receipt_recognizes_intermediate_notifications() {
     assert!(data_intermediate.is_delivery_receipt());
     assert!(data_intermediate.is_intermediate_notification());
 }
+
+#[test]
+fn decode_tlvs_rejects_dos_zero_tlv_flood_fast_and_preserves_zero_padding() {
+    use smsg_smpp::{MAX_TLVS_PER_PDU, decode_frame, decode_frame_annotated};
+    use std::time::Instant;
+
+    // Build a valid minimal submit_sm frame as prefix.
+    let base = Pdu::submit_sm(42, SubmitSm::default());
+    let mut base_bytes = SmppCodec::default()
+        .encode_to_bytes(&base)
+        .expect("encode base")
+        .to_vec();
+
+    // 1. Adversarial 64 KiB PDU: ~16,000 zero-length TLVs (00 00 00 00) + trailing 0x01.
+    // Previously triggered O(N^2) ~536M byte scans and ~16k TLV allocations.
+    let mut dos_frame = base_bytes.clone();
+    let max_tlvs_to_append = (65_530 - dos_frame.len()) / 4;
+    assert!(max_tlvs_to_append > MAX_TLVS_PER_PDU * 10);
+    dos_frame.resize(dos_frame.len() + max_tlvs_to_append * 4, 0u8);
+    dos_frame.push(0x01);
+    let len_be = (dos_frame.len() as u32).to_be_bytes();
+    dos_frame[0..4].copy_from_slice(&len_be);
+
+    let t0 = Instant::now();
+    let mut dos_buf = BytesMut::from(dos_frame.as_slice());
+    let err = decode_frame(&mut dos_buf).unwrap_err();
+    let elapsed_codec = t0.elapsed();
+    assert!(
+        matches!(err, CodecError::TooManyTlvs { max } if max == MAX_TLVS_PER_PDU),
+        "expected TooManyTlvs, got {err:?}"
+    );
+    assert!(
+        elapsed_codec.as_millis() < 200,
+        "decode_frame took too long ({elapsed_codec:?}); O(N^2) regression"
+    );
+
+    let t1 = Instant::now();
+    let ann = decode_frame_annotated(&dos_frame);
+    let elapsed_inspect = t1.elapsed();
+    assert!(
+        ann.parse_error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("optional TLVs")),
+        "expected TooManyTlvs parse_error from annotated decoder, got {:?}",
+        ann.parse_error
+    );
+    assert!(
+        elapsed_inspect.as_millis() < 200,
+        "decode_frame_annotated took too long ({elapsed_inspect:?}); O(N^2) regression"
+    );
+
+    // 2. Boundary: exactly MAX_TLVS_PER_PDU TLVs + 1 KiB trailing all-zero padding succeeds.
+    let mut ok_frame = base_bytes.clone();
+    for i in 0..MAX_TLVS_PER_PDU {
+        let tag = 0x1400u16.wrapping_add(i as u16);
+        ok_frame.extend_from_slice(&tag.to_be_bytes());
+        ok_frame.extend_from_slice(&0u16.to_be_bytes());
+    }
+    ok_frame.resize(ok_frame.len() + 1024, 0u8);
+    let ok_len = (ok_frame.len() as u32).to_be_bytes();
+    ok_frame[0..4].copy_from_slice(&ok_len);
+
+    let mut ok_buf = BytesMut::from(ok_frame.as_slice());
+    let decoded = decode_frame(&mut ok_buf)
+        .expect("MAX_TLVS_PER_PDU + zero pad")
+        .expect("complete frame");
+    assert_eq!(decoded.tlvs().len(), MAX_TLVS_PER_PDU);
+    let annotated = decode_frame_annotated(&ok_frame);
+    assert!(
+        annotated.parse_error.is_none(),
+        "unexpected annotated error: {:?}",
+        annotated.parse_error
+    );
+    assert_eq!(annotated.tlvs.len(), MAX_TLVS_PER_PDU);
+
+    // 3. MAX_TLVS_PER_PDU + 1 non-zero TLVs fails with TooManyTlvs.
+    for i in 0..=MAX_TLVS_PER_PDU {
+        let tag = 0x1400u16.wrapping_add(i as u16);
+        base_bytes.extend_from_slice(&tag.to_be_bytes());
+        base_bytes.extend_from_slice(&0u16.to_be_bytes());
+    }
+    let over_len = (base_bytes.len() as u32).to_be_bytes();
+    base_bytes[0..4].copy_from_slice(&over_len);
+    let mut over_buf = BytesMut::from(base_bytes.as_slice());
+    let over_err = decode_frame(&mut over_buf).unwrap_err();
+    assert!(
+        matches!(over_err, CodecError::TooManyTlvs { max } if max == MAX_TLVS_PER_PDU),
+        "expected TooManyTlvs at MAX+1, got {over_err:?}"
+    );
+}
