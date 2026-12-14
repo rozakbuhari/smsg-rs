@@ -35,7 +35,7 @@ const args = {
   lcov: null,
   base: null,
   changedMin: 80.0,
-  smppServerMin: 92.0,
+  smppServerMin: null,
   requireSmppServer: false,
   workspaceMin: null,
 };
@@ -56,7 +56,10 @@ for (let i = 2; i < process.argv.length; i++) {
 }
 
 if (!args.lcov) bail('missing required --lcov <path>');
-if (Number.isNaN(args.changedMin) || Number.isNaN(args.smppServerMin)) {
+if (
+  Number.isNaN(args.changedMin) ||
+  (args.smppServerMin !== null && Number.isNaN(args.smppServerMin))
+) {
   bail('invalid numeric threshold');
 }
 if (args.workspaceMin !== null && Number.isNaN(args.workspaceMin)) {
@@ -203,29 +206,32 @@ if (chgTotal === 0) {
   }
 }
 
-// 2. SMPP server coverage gate (>= 92.0%)
-const smppEntries = [...lcov.entries()].filter(([k]) =>
-  k.includes('crates/smsg-smpp/src/session/server/')
-);
-if (smppEntries.length > 0) {
-  let sCov = 0;
-  let sTot = 0;
-  for (const [, lm] of smppEntries) {
-    for (const h of lm.values()) {
-      sTot++;
-      if (h > 0) sCov++;
-    }
-  }
-  const sPct = sTot ? (sCov / sTot) * 100.0 : 0.0;
-  console.log(
-    `diff-coverage: smsg-smpp/src/session/server/ = ${sCov}/${sTot} (${sPct.toFixed(2)}%, required >= ${args.smppServerMin.toFixed(1)}%)`
+// 2. Optional SMPP server coverage gate (>= 92.0% when requested)
+if (args.smppServerMin !== null || args.requireSmppServer) {
+  const smppMin = args.smppServerMin ?? 92.0;
+  const smppEntries = [...lcov.entries()].filter(([k]) =>
+    k.includes('crates/smsg-smpp/src/session/server/')
   );
-  if (sPct < args.smppServerMin) {
-    failed = true;
-    console.error(`  FAIL: SMPP server coverage ${sPct.toFixed(2)}% < ${args.smppServerMin.toFixed(1)}%`);
+  if (smppEntries.length > 0) {
+    let sCov = 0;
+    let sTot = 0;
+    for (const [, lm] of smppEntries) {
+      for (const h of lm.values()) {
+        sTot++;
+        if (h > 0) sCov++;
+      }
+    }
+    const sPct = sTot ? (sCov / sTot) * 100.0 : 0.0;
+    console.log(
+      `diff-coverage: smsg-smpp/src/session/server/ = ${sCov}/${sTot} (${sPct.toFixed(2)}%, required >= ${smppMin.toFixed(1)}%)`
+    );
+    if (sPct < smppMin) {
+      failed = true;
+      console.error(`  FAIL: SMPP server coverage ${sPct.toFixed(2)}% < ${smppMin.toFixed(1)}%`);
+    }
+  } else if (args.requireSmppServer) {
+    bail('no LCOV entries found for crates/smsg-smpp/src/session/server/');
   }
-} else if (args.requireSmppServer) {
-  bail('no LCOV entries found for crates/smsg-smpp/src/session/server/');
 }
 
 // 3. Optional workspace-wide ratchet

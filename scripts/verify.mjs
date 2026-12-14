@@ -245,8 +245,13 @@ if (stage === 'fast') {
           lcovPath,
         ]);
       }
-      console.log('==> [task] diff-coverage (changed >= 80.0%)');
-      run(process.execPath, [
+      const checkSmppServer = pkgs.includes('__WORKSPACE__') || pkgs.includes('smsg-smpp');
+      console.log(
+        checkSmppServer
+          ? '==> [task] diff-coverage (changed >= 80.0%, SMPP server >= 92.0%)'
+          : '==> [task] diff-coverage (changed >= 80.0%)'
+      );
+      const diffCovArgs = [
         'scripts/diff-coverage.mjs',
         '--lcov',
         lcovPath,
@@ -254,9 +259,11 @@ if (stage === 'fast') {
         base,
         '--changed-min',
         '80.0',
-        '--smpp-server-min',
-        '92.0',
-      ]);
+      ];
+      if (checkSmppServer) {
+        diffCovArgs.push('--smpp-server-min', '92.0', '--require-smpp-server');
+      }
+      run(process.execPath, diffCovArgs);
     });
   } else {
     console.log('==> [task] Rust coverage skipped (no Rust crate files changed)');
