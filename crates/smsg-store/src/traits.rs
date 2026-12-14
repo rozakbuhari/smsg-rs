@@ -141,6 +141,8 @@ pub struct LeasedPart {
     pub charge: Option<ChargeToken>,
     pub dlr_origin: Option<DlrOrigin>,
     pub attempts: u32,
+    #[serde(default)]
+    pub lease_generation: u64,
 }
 
 /// Result of attempting to submit a leased MT part to an upstream carrier.
@@ -167,6 +169,8 @@ pub struct EgressDisposition {
     pub part_no: u8,
     pub outcome: EgressOutcome,
     pub settle_late_bill: Option<(Uid, Money)>,
+    #[serde(default)]
+    pub lease_generation: u64,
 }
 
 /// Summary metadata for a dead-lettered MT part stored in the DLQ.

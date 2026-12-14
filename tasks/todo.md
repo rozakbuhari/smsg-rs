@@ -66,14 +66,14 @@ Plan: [tasks/plan.md](plan.md) · Spec: [spec/SPEC-standalone-storage-durability
 **Description:** Add `#[serde(default)] pub lease_generation: u64` to `LeasedPart` and `EgressDisposition` in `crates/smsg-store/src/traits.rs` and propagate `leased.lease_generation` in `crates/smsg-engine/src/egress.rs` (updating test struct literals with `lease_generation: 0`). In `crates/smsg-store/src/standalone/log.rs`, assign `lease_generation >= 1` on `lease`, fence stale `settle_egress` calls (returning `Ok(())` no-op with `warn!`) both on entry and inside `flush_batch`, add an `InFlightEntry::settling` guard during `fjall` commit/persist (clearing and re-arming on error), fence `DelayCommand::CancelLease` by generation, and guard `DelayedWork::Retry` promotion with `retry_keys` + `record_to_segment` / `in_flight` liveness checks.
 
 **Acceptance criteria:**
-- [ ] When Worker A's lease (`gen=1`) expires and Worker B leases the same part (`gen=2`), Worker A calling `settle_egress` (`Ack`, `RetryAt`, or `DeadLetter`) with `gen=1` returns `Ok(())` as a fenced no-op without removing Worker B's `in_flight` entry, cancelling Worker B's lease timer, or writing a duplicate/DLQ-less WAL entry.
-- [ ] Worker B (`gen=2`) subsequently settles cleanly and drops the record from `in_flight` and `record_to_segment`.
-- [ ] A stale `DelayedWork::Retry` timer firing after terminal `Ack`/`DeadLetter` does NOT resurrect the record into ready queues.
+- [x] When Worker A's lease (`gen=1`) expires and Worker B leases the same part (`gen=2`), Worker A calling `settle_egress` (`Ack`, `RetryAt`, or `DeadLetter`) with `gen=1` returns `Ok(())` as a fenced no-op without removing Worker B's `in_flight` entry, cancelling Worker B's lease timer, or writing a duplicate/DLQ-less WAL entry.
+- [x] Worker B (`gen=2`) subsequently settles cleanly and drops the record from `in_flight` and `record_to_segment`.
+- [x] A stale `DelayedWork::Retry` timer firing after terminal `Ack`/`DeadLetter` does NOT resurrect the record into ready queues.
 
 **Verification:**
-- [ ] Tests pass: `cargo nextest run -p smsg-store -p smsg-engine -p smsg-http`
-- [ ] Lint clean: `cargo clippy -p smsg-store -p smsg-engine -p smsg-http --all-targets -- -D warnings`
-- [ ] Task gate passes: `node scripts/verify.mjs task`
+- [x] Tests pass: `cargo nextest run -p smsg-store -p smsg-engine -p smsg-http`
+- [x] Lint clean: `cargo clippy -p smsg-store -p smsg-engine -p smsg-http --all-targets -- -D warnings`
+- [x] Task gate passes: `node scripts/verify.mjs task`
 
 **Dependencies:** None
 

@@ -130,6 +130,7 @@ async fn rotating_wal_drops_completed_segments_without_tombstones() {
                 status: 0,
             },
             settle_late_bill: None,
+            lease_generation: 0,
         })
         .await
         .unwrap();
@@ -208,6 +209,7 @@ async fn rotating_wal_concurrent_batch_does_not_reap_uncommitted_segments() {
                     status: 0,
                 },
                 settle_late_bill: None,
+                lease_generation: 0,
             })
             .await
             .unwrap();
@@ -268,6 +270,7 @@ async fn wal_crash_recovery_restores_pending_retries_and_uncheckpointed_billing(
                 status: 0,
             },
             settle_late_bill: Some((uid.clone(), Money::from_micros(750_000))),
+            lease_generation: 0,
         })
         .await
         .unwrap();
@@ -284,6 +287,7 @@ async fn wal_crash_recovery_restores_pending_retries_and_uncheckpointed_billing(
                 reason: CompactString::new("throttled"),
             },
             settle_late_bill: None,
+            lease_generation: 0,
         })
         .await
         .unwrap();
@@ -747,6 +751,7 @@ async fn standalone_dlq_list_filter_replay_and_purge() {
                 reason: CompactString::from(format!("ESME_RINVNUM_{idx}")),
             },
             settle_late_bill: None,
+            lease_generation: 0,
         })
         .await
         .unwrap();
@@ -763,6 +768,7 @@ async fn standalone_dlq_list_filter_replay_and_purge() {
             reason: CompactString::new("ESME_RTHROTTLED_MAX"),
         },
         settle_late_bill: None,
+        lease_generation: 0,
     })
     .await
     .unwrap();
@@ -1706,6 +1712,7 @@ async fn standalone_replay_dlq_zeros_early_charge_and_refreshes_timestamps() {
                 reason: CompactString::new("validity_expired"),
             },
             settle_late_bill: None,
+            lease_generation: 0,
         })
         .await
         .unwrap();
@@ -1806,6 +1813,7 @@ async fn standalone_delay_queue_cancels_on_settle_and_enforces_max_queue_depth()
                 status: 0,
             },
             settle_late_bill: None,
+            lease_generation: 0,
         })
         .await
         .unwrap();
@@ -3008,6 +3016,7 @@ async fn c4_wal_recovery_restores_escrowed_micros_for_split_and_zero_early_charg
                 status: 0,
             },
             settle_late_bill: Some((uid_zero_early.clone(), Money::from_micros(600_000))),
+            lease_generation: 0,
         })
         .await
         .unwrap();
@@ -3540,4 +3549,292 @@ async fn c5_persist_single_user_failure_restores_pending_settled() {
         .await
         .unwrap();
     assert_eq!(settled_count, 1);
+}
+
+#[tokio::test]
+async fn h21_stale_lease_settle_egress_fenced_across_ack_retry_and_dlq() {
+    let dir = tempdir().unwrap();
+    let (log, _) = StandaloneMessageLog::open(dir.path(), WalConfig::default(), 0).unwrap();
+    let key = PartitionKey::new(Cid::new("smpp_01").unwrap(), 0);
+
+    for _ in 0..3 {
+        log.append_ingress(sample_envelope("smpp_01", 0))
+            .await
+            .unwrap();
+    }
+
+    // Worker A leases all 3 parts with a short 50ms TTL.
+    let leased_a = log.lease(&key, 3, Duration::from_millis(50)).await.unwrap();
+    assert_eq!(leased_a.len(), 3);
+    for item in &leased_a {
+        assert!(
+            item.lease_generation >= 1,
+            "StandaloneMessageLog::lease must assign lease_generation >= 1, got {}",
+            item.lease_generation
+        );
+    }
+
+    // Wait for Worker A's leases to expire and re-enqueue.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while log.pending_count(&key) < 3 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Worker A's leases to expire"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Worker B leases all 3 parts with a fresh 60s TTL.
+    let leased_b = log.lease(&key, 3, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(leased_b.len(), 3);
+    for (a, b) in leased_a.iter().zip(leased_b.iter()) {
+        assert_eq!(a.record_id, b.record_id);
+        assert!(
+            b.lease_generation > a.lease_generation,
+            "Worker B generation ({}) must exceed Worker A generation ({})",
+            b.lease_generation,
+            a.lease_generation
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(log.active_delay_timer_count(), 3);
+
+    // Stale Worker A calls settle_egress with Ack, RetryAt, and DeadLetter using gen A.
+    log.settle_egress(EgressDisposition {
+        record_id: leased_a[0].record_id,
+        parent_msg_id: leased_a[0].part.parent_msg_id,
+        part_no: leased_a[0].part.part_no,
+        outcome: EgressOutcome::Ack {
+            smsc_msg_id: Some(CompactString::new("stale-ack")),
+            status: 0,
+        },
+        settle_late_bill: None,
+        lease_generation: leased_a[0].lease_generation,
+    })
+    .await
+    .unwrap();
+
+    log.settle_egress(EgressDisposition {
+        record_id: leased_a[1].record_id,
+        parent_msg_id: leased_a[1].part.parent_msg_id,
+        part_no: leased_a[1].part.part_no,
+        outcome: EgressOutcome::RetryAt {
+            due: Utc::now(),
+            reason: CompactString::new("stale-retry"),
+        },
+        settle_late_bill: None,
+        lease_generation: leased_a[1].lease_generation,
+    })
+    .await
+    .unwrap();
+
+    log.settle_egress(EgressDisposition {
+        record_id: leased_a[2].record_id,
+        parent_msg_id: leased_a[2].part.parent_msg_id,
+        part_no: leased_a[2].part.part_no,
+        outcome: EgressOutcome::DeadLetter {
+            reason: CompactString::new("stale-dlq"),
+        },
+        settle_late_bill: None,
+        lease_generation: leased_a[2].lease_generation,
+    })
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Stale settles must be fenced no-ops:
+    // - no DLQ written
+    // - no retry re-enqueued
+    // - Worker B's lease timers still active
+    // - Worker B's in_flight entries still alive
+    assert!(
+        log.list_dlq(None, 10).await.unwrap().is_empty(),
+        "stale DeadLetter must not write to DLQ"
+    );
+    assert_eq!(
+        log.pending_count(&key),
+        0,
+        "stale RetryAt must not re-enqueue into ready queue"
+    );
+    assert_eq!(
+        log.active_delay_timer_count(),
+        3,
+        "stale settle_egress must not cancel Worker B's lease timers"
+    );
+    for b in &leased_b {
+        assert!(
+            log.extend_lease(b.record_id, Duration::from_secs(60))
+                .await
+                .unwrap(),
+            "Worker B's in_flight entry {:?} must remain alive after stale settle",
+            b.record_id
+        );
+    }
+
+    // Worker B now settles all 3 cleanly with generation B (Ack, Ack, DeadLetter).
+    for (idx, b) in leased_b.iter().enumerate() {
+        let outcome = if idx == 2 {
+            EgressOutcome::DeadLetter {
+                reason: CompactString::new("worker-b-dlq"),
+            }
+        } else {
+            EgressOutcome::Ack {
+                smsc_msg_id: Some(CompactString::new("worker-b-ok")),
+                status: 0,
+            }
+        };
+        log.settle_egress(EgressDisposition {
+            record_id: b.record_id,
+            parent_msg_id: b.part.parent_msg_id,
+            part_no: b.part.part_no,
+            outcome,
+            settle_late_bill: None,
+            lease_generation: b.lease_generation,
+        })
+        .await
+        .unwrap();
+    }
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let dlq = log.list_dlq(None, 10).await.unwrap();
+    assert_eq!(dlq.len(), 1);
+    assert_eq!(dlq[0].reason, "worker-b-dlq");
+    assert_eq!(log.active_delay_timer_count(), 0);
+    for b in &leased_b {
+        assert!(
+            !log.extend_lease(b.record_id, Duration::from_secs(60))
+                .await
+                .unwrap(),
+            "settled record {:?} must be dropped from in_flight",
+            b.record_id
+        );
+    }
+
+    log.shutdown().await.unwrap();
+    drop(log);
+
+    // Reopen WAL to verify zero resurrected/unsettled records on disk.
+    let (log2, report) = StandaloneMessageLog::open(dir.path(), WalConfig::default(), 0).unwrap();
+    assert_eq!(report.recovered_pending, 0);
+    assert_eq!(report.recovered_retries, 0);
+    log2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn h21_stale_retry_timer_after_terminal_settle_does_not_resurrect() {
+    let dir = tempdir().unwrap();
+    let (log, _) = StandaloneMessageLog::open(dir.path(), WalConfig::default(), 0).unwrap();
+    let key = PartitionKey::new(Cid::new("smpp_01").unwrap(), 0);
+
+    log.append_ingress(sample_envelope("smpp_01", 0))
+        .await
+        .unwrap();
+
+    let leased = log.lease(&key, 1, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(leased.len(), 1);
+    let item = &leased[0];
+    assert!(item.lease_generation >= 1);
+
+    // Schedule a retry 120ms in the future.
+    log.settle_egress(EgressDisposition {
+        record_id: item.record_id,
+        parent_msg_id: item.part.parent_msg_id,
+        part_no: item.part.part_no,
+        outcome: EgressOutcome::RetryAt {
+            due: Utc::now() + ChronoDuration::milliseconds(120),
+            reason: CompactString::new("throttled"),
+        },
+        settle_late_bill: None,
+        lease_generation: item.lease_generation,
+    })
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(log.active_delay_timer_count(), 1);
+    assert_eq!(log.pending_count(&key), 0);
+
+    // Before the retry timer fires, terminally settle the record via legacy Ack (gen=0).
+    log.settle_egress(EgressDisposition {
+        record_id: item.record_id,
+        parent_msg_id: item.part.parent_msg_id,
+        part_no: item.part.part_no,
+        outcome: EgressOutcome::Ack {
+            smsc_msg_id: Some(CompactString::new("late-ack")),
+            status: 0,
+        },
+        settle_late_bill: None,
+        lease_generation: 0,
+    })
+    .await
+    .unwrap();
+
+    // Wait well past the 120ms retry due time; record must NOT resurrect.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        log.active_delay_timer_count(),
+        0,
+        "terminal settle must cancel any pending retry timer"
+    );
+    assert_eq!(
+        log.pending_count(&key),
+        0,
+        "stale retry timer must not resurrect terminally settled record"
+    );
+
+    log.shutdown().await.unwrap();
+    drop(log);
+
+    let (log2, report) = StandaloneMessageLog::open(dir.path(), WalConfig::default(), 0).unwrap();
+    assert_eq!(report.recovered_pending, 0);
+    assert_eq!(report.recovered_retries, 0);
+    log2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn h21_extend_lease_preserves_generation_for_settle() {
+    let dir = tempdir().unwrap();
+    let (log, _) = StandaloneMessageLog::open(dir.path(), WalConfig::default(), 0).unwrap();
+    let key = PartitionKey::new(Cid::new("smpp_01").unwrap(), 0);
+
+    log.append_ingress(sample_envelope("smpp_01", 0))
+        .await
+        .unwrap();
+
+    let leased = log.lease(&key, 1, Duration::from_millis(80)).await.unwrap();
+    assert_eq!(leased.len(), 1);
+    let item = &leased[0];
+    assert!(item.lease_generation >= 1);
+
+    assert!(
+        log.extend_lease(item.record_id, Duration::from_secs(30))
+            .await
+            .unwrap()
+    );
+
+    // Settling with the original `leased.lease_generation` must still succeed after `extend_lease`.
+    log.settle_egress(EgressDisposition {
+        record_id: item.record_id,
+        parent_msg_id: item.part.parent_msg_id,
+        part_no: item.part.part_no,
+        outcome: EgressOutcome::Ack {
+            smsc_msg_id: Some(CompactString::new("extended-ack")),
+            status: 0,
+        },
+        settle_late_bill: None,
+        lease_generation: item.lease_generation,
+    })
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(log.active_delay_timer_count(), 0);
+    assert!(
+        !log.extend_lease(item.record_id, Duration::from_secs(30))
+            .await
+            .unwrap()
+    );
+
+    log.shutdown().await.unwrap();
 }

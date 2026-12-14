@@ -1167,6 +1167,7 @@ impl MessageLog for ClusterMessageLog {
                         charge: payload.charge.clone(),
                         dlr_origin: payload.dlr_origin.clone(),
                         attempts,
+                        lease_generation: 0,
                     };
                     self.shard(record_id.0).lock().insert(
                         record_id.0,
@@ -1235,6 +1236,7 @@ impl MessageLog for ClusterMessageLog {
                 charge: payload.charge,
                 dlr_origin: payload.dlr_origin,
                 attempts,
+                lease_generation: 0,
             });
         }
 
