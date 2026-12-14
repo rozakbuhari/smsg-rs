@@ -14,9 +14,14 @@ Args (passed via Antigravity run_workflow Args dict):
   plan_path: str   — Path to implementation plan (default: "tasks/plan.md")
   base_ref: str    — Base git ref for diffs/PR (default: "origin/main")
   repo_dir: str    — Optional explicit repository/worktree directory (default: current CWD)
-  max_tasks: int   — Optional positive cap on pending tasks this run (skips PR if truncated)
-  open_pr: bool    — Push branch and open ready-for-review PR when green (default: True)
-  dry_run: bool    — Discover tasks & learnings without spawning mutating agents (default: False)
+  max_tasks: int        — Optional positive cap on pending tasks this run (skips PR if truncated)
+  max_review_rounds: int — Max adversarial review+fix rounds before final check (default: 1)
+  task_model: str       — Model tier for task workers: inherit|flash_lite|flash|pro (default: "inherit")
+  fixer_model: str      — Model tier for gate/review fixers (default: "inherit")
+  review_model: str     — Model tier for adversarial reviewers (default: "inherit")
+  compound_model: str   — Model tier for compounding learnings (default: "flash")
+  open_pr: bool         — Push branch and open ready-for-review PR when green (default: True)
+  dry_run: bool         — Discover tasks & learnings without spawning mutating agents (default: False)
 """
 
 import asyncio
@@ -116,6 +121,18 @@ async def search_learnings(crates, repo_dir, limit=6):
     return stdout.strip() or "(no matching learnings)"
 
 
+VALID_MODEL_TIERS = {"inherit", "flash_lite", "flash", "pro"}
+
+
+def resolve_model_tier(name, default):
+    val = args.get(name)
+    if val is None or val == "":
+        return default
+    if val not in VALID_MODEL_TIERS:
+        raise RuntimeError(f"Args[{name!r}] must be one of {sorted(VALID_MODEL_TIERS)}, got {val!r}")
+    return val
+
+
 def build_task_prompt(task, spec_path, plan_path, todo_path, base_ref, learnings_md, repo_dir):
     return f"""Execute Task {task['id']}: {task['title']} in a fresh, focused session.
 
@@ -123,11 +140,11 @@ def build_task_prompt(task, spec_path, plan_path, todo_path, base_ref, learnings
 - Repository / linked worktree root: `{repo_dir}`
 - Run ALL shell commands inside `{repo_dir}` (`cd {repo_dir} && ...`) and read/edit files ONLY under `{repo_dir}` (never touch any sibling checkout).
 
-## Context Files (read these first, relative to `{repo_dir}`)
-- Quality contract: `{repo_dir}/CONSTRAINTS.md` and `{repo_dir}/AGENTS.md`
-- Spec: `{repo_dir}/{spec_path}`
-- Plan: `{repo_dir}/{plan_path}`
-- Todo checklist: `{repo_dir}/{todo_path}`
+## Reference Files (read ONLY what Task {task['id']} needs — keep context lean)
+- Quality contract: `{repo_dir}/CONSTRAINTS.md`
+- Spec (read only the section(s) for Task {task['id']}): `{repo_dir}/{spec_path}`
+- Plan (optional, only if implementation details are needed): `{repo_dir}/{plan_path}`
+- Do NOT read `{repo_dir}/{todo_path}` or unrelated tasks; Task {task['id']} is fully specified below.
 
 ## Relevant Past Learnings
 {learnings_md}
@@ -136,7 +153,7 @@ def build_task_prompt(task, spec_path, plan_path, todo_path, base_ref, learnings
 {task['body']}
 
 ## Mandatory Rules
-1. Follow strict TDD: write a failing test first, verify it fails, implement the minimal clean fix, and confirm green.
+1. Follow strict TDD: write a failing test first, verify it fails (use targeted `cargo nextest run -p <crate> <test> --status-level fail --final-status-level fail`), implement the minimal clean fix, and confirm green.
 2. Stay strictly scoped to Task {task['id']}. Do NOT start other tasks.
 3. Run `cd {repo_dir} && node scripts/verify.mjs task --base {base_ref}` and fix any failures before committing.
 4. NEVER weaken `CONSTRAINTS.md`, `deny.toml`, or `.gitleaks.toml`.
@@ -155,6 +172,11 @@ async def main():
     base_ref = args.get("base_ref") or "origin/main"
     raw_repo_dir = args.get("repo_dir") or os.getcwd()
     max_tasks = args.get("max_tasks")
+    max_review_rounds = int(args.get("max_review_rounds", 1))
+    task_model = resolve_model_tier("task_model", "inherit")
+    fixer_model = resolve_model_tier("fixer_model", "inherit")
+    review_model = resolve_model_tier("review_model", "inherit")
+    compound_model = resolve_model_tier("compound_model", "flash")
     open_pr = bool(args.get("open_pr", True))
     dry_run = bool(args.get("dry_run", False))
 
@@ -162,6 +184,8 @@ async def main():
         max_tasks = int(max_tasks)
         if max_tasks < 1:
             raise RuntimeError(f"Args['max_tasks'] must be >= 1, got {max_tasks}")
+    if max_review_rounds < 1:
+        raise RuntimeError(f"Args['max_review_rounds'] must be >= 1, got {max_review_rounds}")
 
     phase("Discover & Load Learnings")
     _, repo_root_out, _ = await run_cmd(["git", "rev-parse", "--show-toplevel"], cwd=raw_repo_dir, check=True)
@@ -216,6 +240,7 @@ async def main():
             schema=TASK_RESULT_SCHEMA,
             role=f"Task {t['id']}: {t['title'][:36]}",
             workspace="inherit",
+            model=task_model,
         )
         log(f"Task {t['id']} -> {res['status']}: {res['summary']}")
         if res.get("lessons"):
@@ -258,6 +283,7 @@ Failure output (tail):
             schema=FIX_SCHEMA,
             role="Pre-PR Gate Fixer",
             workspace="inherit",
+            model=fixer_model,
         )
         if fix_res.get("lessons"):
             accumulated_lessons.extend(fix_res["lessons"])
@@ -267,10 +293,10 @@ Failure output (tail):
         await run_cmd(["node", "scripts/verify.mjs", "pr", "--base", base_ref], cwd=repo_dir, check=True)
     log("verify.mjs pr passed cleanly.")
 
-    # Phase 4: Fresh-context adversarial code review (max 2 fix rounds + deterministic verify.mjs pr)
+    # Phase 4: Fresh-context adversarial code review (bounded fix rounds + deterministic verify.mjs pr)
     review_summary = "No review findings."
     review_findings_log = []
-    for round_num in range(1, 3):
+    for round_num in range(1, max_review_rounds + 1):
         phase(f"Adversarial Review (Round {round_num})")
         rev = await agent(
             prompt=f"""Perform an independent adversarial code review of `git -C {repo_dir} diff {base_ref}..HEAD` inside worktree `{repo_dir}`.
@@ -285,6 +311,7 @@ Set `approved: true` only when `blocking` is empty. Do NOT modify files during r
             schema=REVIEW_SCHEMA,
             role=f"Adversarial Reviewer R{round_num}",
             workspace="inherit",
+            model=review_model,
         )
         review_summary = rev["summary"]
         blocking = rev.get("blocking") or []
@@ -310,6 +337,7 @@ Rules:
             schema=FIX_SCHEMA,
             role=f"Review Fixer R{round_num}",
             workspace="inherit",
+            model=fixer_model,
         )
         if fix.get("lessons"):
             accumulated_lessons.extend(fix["lessons"])
@@ -327,11 +355,12 @@ Previous blocking findings:
             schema=REVIEW_SCHEMA,
             role="Adversarial Reviewer Final",
             workspace="inherit",
+            model=review_model,
         )
         review_summary = final_rev["summary"]
         if final_rev["approved"] is not True or final_rev.get("blocking"):
             raise RuntimeError(
-                f"Blocking review findings remain after 2 fix rounds: approved={final_rev['approved']}, blocking={json.dumps(final_rev.get('blocking', []))}"
+                f"Blocking review findings remain after {max_review_rounds} fix round(s): approved={final_rev['approved']}, blocking={json.dumps(final_rev.get('blocking', []))}"
             )
 
     # Phase 5: Compound learnings directly onto the feature branch
@@ -360,6 +389,7 @@ Run ALL shell commands inside `{repo_dir}` (`cd {repo_dir} && ...`) and edit fil
         schema=COMPOUND_SCHEMA,
         role="Compounder",
         workspace="inherit",
+        model=compound_model,
     )
     await assert_clean_tree("after Compounder", repo_dir)
     await run_cmd(["node", "scripts/learnings.mjs", "validate"], cwd=repo_dir, check=True)

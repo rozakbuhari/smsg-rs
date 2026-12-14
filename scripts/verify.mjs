@@ -65,6 +65,7 @@ if (!stage || !['fast', 'task', 'pr'].includes(stage)) {
 
 let explicitBase = null;
 const explicitCrates = [];
+let verbose = env.VERIFY_VERBOSE === '1';
 for (let i = 3; i < process.argv.length; i++) {
   const arg = process.argv[i];
   if (arg === '--base') {
@@ -74,10 +75,14 @@ for (let i = 3; i < process.argv.length; i++) {
     const pkg = process.argv[++i];
     if (!pkg) bail(`missing value for ${arg}`);
     explicitCrates.push(pkg);
+  } else if (arg === '--verbose') {
+    verbose = true;
   } else {
     bail(`unknown argument: ${arg}`);
   }
 }
+
+const nextestQuietArgs = verbose ? [] : ['--status-level', 'fail', '--final-status-level', 'fail'];
 
 const resolveBase = () => {
   if (explicitBase) return explicitBase;
@@ -223,6 +228,7 @@ if (stage === 'fast') {
           '--workspace',
           '-E',
           'not binary(cluster_ha_and_chaos)',
+          ...nextestQuietArgs,
           '--failure-output',
           'immediate-final',
           '--lcov',
@@ -238,6 +244,7 @@ if (stage === 'fast') {
           ...pArgs,
           '-E',
           'not binary(cluster_ha_and_chaos)',
+          ...nextestQuietArgs,
           '--failure-output',
           'immediate-final',
           '--lcov',
@@ -298,6 +305,7 @@ if (stage === 'fast') {
       '--workspace',
       '-E',
       'not binary(cluster_ha_and_chaos)',
+      ...nextestQuietArgs,
       '--failure-output',
       'immediate-final',
       '--lcov',
