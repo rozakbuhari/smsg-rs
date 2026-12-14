@@ -808,7 +808,7 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
 
     app_cfg.apply_bootstrap(&engine).await?;
 
-    let cancel = CancellationToken::new();
+    let cancel = derive_listener_cancel_token(&engine);
     let trusted_proxies = app_cfg.parsed_trusted_proxies()?;
     let tls_registry = Arc::new(TlsReloadRegistry::new());
     let base_http_opts = app_cfg.http.to_server_options(trusted_proxies.clone());
@@ -1097,7 +1097,7 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
 
     wait_for_shutdown_signal().await;
     info!("shutdown signal received; draining servers and engine");
-    cancel.cancel();
+    trigger_graceful_shutdown(&engine, &cancel);
 
     let mut tasks = vec![
         ("legacy", legacy_task),
@@ -1130,6 +1130,19 @@ async fn cmd_run(config_path: PathBuf) -> Result<()> {
     info!("smsg shutdown complete");
     telemetry_guard.shutdown();
     Ok(())
+}
+
+/// Derives the listener shutdown token from `engine.cancel` so listener drain, `/readyz`,
+/// `/secure/sendbatch`, and gRPC `StreamSubmit` share one shutdown signal.
+fn derive_listener_cancel_token(engine: &GatewayEngine) -> CancellationToken {
+    engine.cancel.child_token()
+}
+
+/// Cancels both `engine.cancel` and `listener_cancel` at the start of graceful listener drain
+/// so `/readyz` flips to `503` and in-flight batch/stream tasks exit immediately.
+fn trigger_graceful_shutdown(engine: &GatewayEngine, listener_cancel: &CancellationToken) {
+    engine.cancel.cancel();
+    listener_cancel.cancel();
 }
 
 /// Upper bound on how long `smsg` waits for listener tasks to drain after a shutdown signal
@@ -1537,6 +1550,30 @@ mod tests {
             elapsed < Duration::from_millis(350),
             "tasks must be drained concurrently, took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_cancels_engine_and_listener_tokens_together() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let engine = GatewayEngine::open(dir.path(), EngineConfig::default())
+            .await
+            .expect("open engine");
+        let listener_cancel = derive_listener_cancel_token(&engine);
+
+        assert!(engine.readiness_check().await.is_ok());
+        assert!(!engine.cancel.is_cancelled());
+        assert!(!listener_cancel.is_cancelled());
+
+        trigger_graceful_shutdown(&engine, &listener_cancel);
+
+        assert!(engine.cancel.is_cancelled());
+        assert!(listener_cancel.is_cancelled());
+        assert!(
+            engine.readiness_check().await.is_err(),
+            "/readyz must fail immediately when graceful shutdown begins"
+        );
+
+        engine.shutdown().await;
     }
 
     #[test]

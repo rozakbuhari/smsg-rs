@@ -166,6 +166,7 @@ struct TestHarness {
     addr: SocketAddr,
     grpc_cancel: CancellationToken,
     smsc_cancel: CancellationToken,
+    server_task: tokio::task::JoinHandle<()>,
     captured_submits: Arc<Mutex<Vec<CapturedSubmitSm>>>,
 }
 
@@ -279,7 +280,7 @@ impl TestHarness {
         let grpc_cancel = CancellationToken::new();
         let srv_engine = Arc::clone(&engine);
         let srv_cancel = grpc_cancel.clone();
-        tokio::spawn(async move {
+        let server_task = tokio::spawn(async move {
             let res = match grpc_cfg {
                 Some(cfg) => {
                     serve_grpc_listener_with_config(listener, srv_engine, cfg, srv_cancel).await
@@ -297,6 +298,7 @@ impl TestHarness {
             addr,
             grpc_cancel,
             smsc_cancel,
+            server_task,
             captured_submits,
         }
     }
@@ -2194,6 +2196,38 @@ async fn grpc_idle_stream_submit_terminates_promptly_on_engine_cancel() {
         Ok(Some(ack)) => panic!("unexpected ack after cancel: {ack:?}"),
         Err(status) => assert_eq!(status.code(), Code::Unavailable),
     }
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_idle_stream_submit_terminates_promptly_on_server_cancel() {
+    let mut harness = TestHarness::start_with_grpc_config(GrpcServerConfig::default()).await;
+    let mut client = harness.client().await;
+
+    let (_tx, mut stream) = open_idle_stream(&mut client).await.expect("stream");
+    // Cancel ONLY the gRPC server's `cancel` token without cancelling `engine.cancel`.
+    harness.grpc_cancel.cancel();
+
+    let res = tokio::time::timeout(Duration::from_secs(2), stream.message())
+        .await
+        .expect("idle StreamSubmit must terminate promptly after server cancel");
+    match res {
+        Ok(None) => {}
+        Ok(Some(ack)) => panic!("unexpected ack after server cancel: {ack:?}"),
+        Err(status) => assert_eq!(status.code(), Code::Unavailable),
+    }
+
+    // Even with the client and request sender still alive, `serve_grpc_listener_with_config`
+    // must drain and return promptly once the stream closes.
+    tokio::time::timeout(Duration::from_secs(2), &mut harness.server_task)
+        .await
+        .expect("serve_grpc_listener_with_config must return promptly after server cancel")
+        .expect("gRPC server task must finish cleanly");
+    assert!(
+        !harness.engine.cancel.is_cancelled(),
+        "test invariant: engine.cancel was not cancelled"
+    );
 
     harness.shutdown().await;
 }

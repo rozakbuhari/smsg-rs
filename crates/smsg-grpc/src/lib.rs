@@ -412,7 +412,8 @@ pub async fn serve_grpc_listener_with_config(
             max_concurrent_streams: cfg.max_concurrent_streams,
             stream_idle_timeout: cfg.stream_idle_timeout,
         },
-    );
+    )
+    .with_shutdown_token(cancel.clone());
 
     let grpc_service =
         SmsgGatewayServer::new(service).max_decoding_message_size(cfg.max_decoding_message_size);

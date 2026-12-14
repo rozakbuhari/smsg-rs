@@ -19,6 +19,7 @@ use smsg_core::{
 use smsg_engine::{GatewayEngine, GatewayTelemetry, MtSource, MtSubmitRequest, is_api_key_token};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Request, Response, Status, Streaming};
 
@@ -125,6 +126,7 @@ pub struct SmsgGatewayService {
     stream_max_in_flight: usize,
     stream_semaphore: Arc<Semaphore>,
     stream_idle_timeout: Duration,
+    shutdown_token: CancellationToken,
 }
 
 impl SmsgGatewayService {
@@ -133,6 +135,7 @@ impl SmsgGatewayService {
     }
 
     pub fn with_config(engine: Arc<GatewayEngine>, cfg: SmsgGatewayServiceConfig) -> Self {
+        let shutdown_token = engine.cancel.clone();
         Self {
             engine,
             trusted_proxies: Arc::from(cfg.trusted_proxies),
@@ -140,7 +143,15 @@ impl SmsgGatewayService {
             stream_max_in_flight: cfg.stream_max_in_flight.max(1),
             stream_semaphore: Arc::new(Semaphore::new(cfg.max_concurrent_streams.max(1))),
             stream_idle_timeout: cfg.stream_idle_timeout,
+            shutdown_token,
         }
+    }
+
+    /// Attaches a listener/server shutdown token so open `StreamSubmit` streams terminate
+    /// promptly when either `engine.cancel` or `shutdown_token` is cancelled.
+    pub fn with_shutdown_token(mut self, shutdown_token: CancellationToken) -> Self {
+        self.shutdown_token = shutdown_token;
+        self
     }
 
     #[inline]
@@ -864,6 +875,7 @@ impl SmsgGateway for SmsgGatewayService {
             let (ack_tx, ack_rx) =
                 mpsc::channel::<Result<SubmitAck, Status>>(STREAM_ACK_CHANNEL_CAP);
             let engine = Arc::clone(&self.engine);
+            let shutdown_token = self.shutdown_token.clone();
             let auth_arc = Arc::new(auth);
             let sem = Arc::new(Semaphore::new(self.stream_max_in_flight));
             let guard = ActiveStreamGuard::new(Arc::clone(&self.engine.telemetry));
@@ -874,7 +886,7 @@ impl SmsgGateway for SmsgGatewayService {
                     let item = tokio::select! {
                         biased;
                         _ = ack_tx.closed() => break,
-                        _ = engine.cancel.cancelled() => {
+                        () = wait_stream_shutdown(&engine.cancel, &shutdown_token) => {
                             // `try_send` so a client that stopped reading cannot stall shutdown.
                             let _ = ack_tx.try_send(Err(Status::unavailable(
                                 "gateway is shutting down",
@@ -899,7 +911,7 @@ impl SmsgGateway for SmsgGatewayService {
                             let permit = tokio::select! {
                                 biased;
                                 _ = ack_tx.closed() => break,
-                                _ = engine.cancel.cancelled() => {
+                                () = wait_stream_shutdown(&engine.cancel, &shutdown_token) => {
                                     let _ = ack_tx.try_send(Err(Status::unavailable(
                                         "gateway is shutting down",
                                     )));
@@ -994,6 +1006,17 @@ impl SmsgGateway for SmsgGatewayService {
         }
         .await;
         self.record_rpc(res)
+    }
+}
+
+/// Resolves when either `engine_cancel` or the server's `shutdown_token` is cancelled.
+async fn wait_stream_shutdown(
+    engine_cancel: &CancellationToken,
+    shutdown_token: &CancellationToken,
+) {
+    tokio::select! {
+        () = engine_cancel.cancelled() => {}
+        () = shutdown_token.cancelled() => {}
     }
 }
 
