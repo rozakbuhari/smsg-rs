@@ -3,7 +3,7 @@
 Last reviewed: 2026-12-14 by @rozakbuhari
 
 Canonical quality contract for `smsg-rs`. Every autonomous task and PR must pass these gates.
-Convenience runner: `scripts/verify.sh <fast|task|pr>` (mirrors this file; if they drift, this file wins).
+Convenience runner: `node scripts/verify.mjs <fast|task|pr>` (or `./scripts/verify.mjs`; mirrors this file — if they drift, this file wins).
 
 ## Floor (always enforced, blocks every diff)
 
@@ -27,9 +27,9 @@ Checked by `node scripts/floor-guard.mjs` (exit `0` clean, `1` violation, `2` er
 | Architecture & boundaries | 0 crate DAG violations, 0 cross-project leaks, 0 unapproved product/licensing edits | Enforces crate layering (`smsg-wasm` pure, `smsg-engine` transport-free) and human stop-gates | `node scripts/boundary-guard.mjs` | fast, task, pr |
 | Security: secrets *(external)* | 0 leaked secrets | Prevents credentials from ever entering git or transcripts | `gitleaks dir . --redact --no-banner` | fast, task, pr |
 | Security: dependencies *(external)* | 0 unexempted RustSec advisories, 0 disallowed licenses, 0 unknown sources | External vulnerability & license oracle (`deny.toml`) | `cargo deny check` | pr, CI |
-| Coverage: changed Rust lines | >= 80.0% of changed instrumented `crates/*/src/**/*.rs` lines covered | High enough to force real tests on every change, low enough to allow error plumbing | `cargo llvm-cov nextest` + `python3 scripts/diff-coverage.py --changed-min 80.0` | task, pr |
-| Coverage: SMPP server core | >= 92.0% line coverage on `crates/smsg-smpp/src/session/server/` | Matches existing CI gate on protocol state machine | `python3 scripts/diff-coverage.py --smpp-server-min 92.0 --require-smpp-server` | pr, CI |
-| Coverage: workspace ratchet | >= 73.37% workspace Rust line coverage (baseline `73.87%`, 0.5% tolerance) | Prevents steady coverage decay without blocking on inherited gaps | `python3 scripts/diff-coverage.py --workspace-min 73.37` | pr |
+| Coverage: changed Rust lines | >= 80.0% of changed instrumented `crates/*/src/**/*.rs` lines covered | High enough to force real tests on every change, low enough to allow error plumbing | `cargo llvm-cov nextest` + `node scripts/diff-coverage.mjs --changed-min 80.0` | task, pr |
+| Coverage: SMPP server core | >= 92.0% line coverage on `crates/smsg-smpp/src/session/server/` | Matches existing CI gate on protocol state machine | `node scripts/diff-coverage.mjs --smpp-server-min 92.0 --require-smpp-server` | pr, CI |
+| Coverage: workspace ratchet | >= 73.37% workspace Rust line coverage (baseline `73.87%`, 0.5% tolerance) | Prevents steady coverage decay without blocking on inherited gaps | `node scripts/diff-coverage.mjs --workspace-min 73.37` | pr |
 | Contracts: Protobuf *(external)* | 0 lint errors and 0 breaking changes against `main` | Protects frozen `smsg.v2` gRPC contract | `buf lint && buf breaking --against '.git#branch=main'` | task (if `proto/` touched), pr, CI |
 | Docs & reference freshness | 0 drift in generated SMPP/OpenAPI/gRPC reference docs and 0 broken Starlight links | Eliminates post-push `docs.yml` CI breaks | `node site/scripts/generate-smpp-reference.mjs && node site/scripts/sync-api-specs.mjs && git diff --exit-code` (+ `npm --prefix site run build` in `pr`/`CI`) | task (if sources touched), pr, CI |
 | Cluster chaos & deploy manifests | 0 test failures in Docker NATS+Postgres chaos tests; valid Compose, Dockerfile, Helm, Grafana JSON | Too heavy for local task loop (~90s budget), enforced before merge in CI | `.github/workflows/ci.yml` (`test` + `deploy-check`) | CI |
@@ -47,9 +47,9 @@ Measured on `main` (`0bcc857`, `v0.6.1`) on 2026-12-14 (`cargo llvm-cov nextest 
 
 | Stage | Command | Target budget | When to run |
 |-------|---------|---------------|-------------|
-| Fast | `scripts/verify.sh fast` | `< 15s` | After every code edit |
-| Task | `scripts/verify.sh task` | `<= 90s` | Before committing each atomic task |
-| Pre-PR | `scripts/verify.sh pr` | `~2–4 min` | Before opening or updating a PR |
+| Fast | `node scripts/verify.mjs fast` | `< 15s` | After every code edit |
+| Task | `node scripts/verify.mjs task` | `<= 90s` | Before committing each atomic task |
+| Pre-PR | `node scripts/verify.mjs pr` | `~2–4 min` | Before opening or updating a PR |
 | CI | `.github/workflows/ci.yml` + `docs.yml` | Unlimited | On every PR and push to `main` |
 
 ## Human Stop-Gates (never bypass autonomously)

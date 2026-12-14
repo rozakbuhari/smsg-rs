@@ -4,9 +4,9 @@ Read [CONSTRAINTS.md](CONSTRAINTS.md) before writing code. Do not weaken it to m
 
 ## Verification Loop (Required)
 
-- **After edits (`< 15s`):** `scripts/verify.sh fast`
-- **Before committing a task (`<= 90s`):** `scripts/verify.sh task`
-- **Before opening/updating a PR:** `scripts/verify.sh pr`
+- **After edits (`< 15s`):** `node scripts/verify.mjs fast`
+- **Before committing a task (`<= 90s`):** `node scripts/verify.mjs task`
+- **Before opening/updating a PR:** `node scripts/verify.mjs pr`
 
 All scripts auto-share the primary repo's `CARGO_TARGET_DIR` when run inside a linked git worktree so multi-GB Rust build caches are not duplicated.
 
