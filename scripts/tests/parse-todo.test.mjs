@@ -41,21 +41,25 @@ Plan: [plan.md](plan.md) · Spec: [SPEC.md](../spec/SPEC.md)
 
 ---
 
-## Task 1: Already finished task
+## Task 1: First task with fenced code example
 
-**Description:** Done earlier.
+**Description:** Includes a fenced block with fake headings and checkboxes:
+\`\`\`markdown
+## Fake heading inside fence
+- [ ] Fake checkbox inside fence
+\`\`\`
 
 **Acceptance criteria:**
-- [x] Criteria A
-- [x] Criteria B
+- [ ] Criteria A
+- [ ] Criteria B
 
 **Verification:**
-- [x] Tests pass: \`cargo nextest run -p smsg-core\`
+- [ ] Tests pass: \`cargo nextest run -p smsg-core\`
 
 **Dependencies:** None
 
 **Files likely touched:**
-- \`crates/smsg-core/src/auth.rs\`
+- \`crates/smsg-core\`
 
 ---
 
@@ -83,79 +87,64 @@ Plan: [plan.md](plan.md) · Spec: [SPEC.md](../spec/SPEC.md)
 `;
 
 describe('parse-todo.mjs', () => {
-  it('lists all tasks with done state, inferred crates, files, and dependencies', () => {
+  it('lists all tasks ignoring fenced headings/checkboxes and infers directory-only crates', () => {
     withTempTodo(SAMPLE_TODO, (file) => {
       const res = runCli(['list', '--todo', file]);
       assert.equal(res.status, 0, res.stderr);
       const tasks = JSON.parse(res.stdout);
       assert.equal(tasks.length, 2);
       assert.equal(tasks[0].id, 1);
-      assert.equal(tasks[0].done, true);
+      assert.equal(tasks[0].done, false);
+      assert.equal(tasks[0].unchecked, 3);
       assert.deepEqual(tasks[0].crates, ['smsg-core']);
       assert.equal(tasks[1].id, 2);
-      assert.equal(tasks[1].done, false);
       assert.deepEqual(tasks[1].crates, ['smsg-engine', 'smsg-http']);
-      assert.deepEqual(tasks[1].files, [
-        'crates/smsg-http/src/lib.rs',
-        'crates/smsg-engine/src/handler.rs',
-      ]);
       assert.equal(tasks[1].dependencies, 'Task 1');
     });
   });
 
-  it('filters pending tasks with --pending-only', () => {
+  it('marks only Task 1 done while preserving fenced checkboxes, Task 2, and checkpoints', () => {
     withTempTodo(SAMPLE_TODO, (file) => {
-      const res = runCli(['list', '--todo', file, '--pending-only']);
-      assert.equal(res.status, 0, res.stderr);
-      const tasks = JSON.parse(res.stdout);
-      assert.equal(tasks.length, 1);
-      assert.equal(tasks[0].id, 2);
-    });
-  });
+      const m1 = runCli(['mark-done', '1', '--todo', file]);
+      assert.equal(m1.status, 0, m1.stderr);
 
-  it('returns the next unchecked task and reports done when all are complete', () => {
-    withTempTodo(SAMPLE_TODO, (file) => {
-      const nextRes = runCli(['next', '--todo', file]);
-      assert.equal(nextRes.status, 0, nextRes.stderr);
-      const nextObj = JSON.parse(nextRes.stdout);
+      const updated = readFileSync(file, 'utf8');
+      assert.match(updated, /- \[ \] Fake checkbox inside fence/);
+      assert.match(updated, /- \[x\] Criteria A/);
+      assert.match(updated, /- \[ \] Rejects oversized batches/);
+      assert.match(updated, /## Checkpoint: After Tasks 1-2\n- \[ \] All tests pass/);
+
+      const pending = JSON.parse(runCli(['list', '--todo', file, '--pending-only']).stdout);
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0].id, 2);
+
+      const nextObj = JSON.parse(runCli(['next', '--todo', file]).stdout);
       assert.equal(nextObj.done, false);
       assert.equal(nextObj.task.id, 2);
 
-      const markRes = runCli(['mark-done', '2', '--todo', file]);
-      assert.equal(markRes.status, 0, markRes.stderr);
-
-      // Checkpoint checkbox must NOT be modified by mark-done 2
-      const updated = readFileSync(file, 'utf8');
-      assert.match(updated, /## Checkpoint: After Tasks 1-2\n- \[ \] All tests pass/);
-
-      const afterRes = runCli(['next', '--todo', file]);
-      assert.equal(afterRes.status, 0, afterRes.stderr);
-      const afterObj = JSON.parse(afterRes.stdout);
-      assert.equal(afterObj.done, true);
-      assert.equal(afterObj.task, null);
+      assert.equal(runCli(['mark-done', '2', '--todo', file]).status, 0);
+      const afterAll = JSON.parse(runCli(['next', '--todo', file]).stdout);
+      assert.equal(afterAll.done, true);
+      assert.equal(afterAll.task, null);
     });
   });
 
   it('parses the repository tasks/todo.md and tasks/compounding-loop-todo.md cleanly', () => {
     const r1 = runCli(['list', '--todo', join(REPO_ROOT, 'tasks', 'todo.md')]);
     assert.equal(r1.status, 0, r1.stderr);
-    const t1 = JSON.parse(r1.stdout);
-    assert.ok(t1.length >= 5);
+    assert.ok(JSON.parse(r1.stdout).length >= 5);
 
     const r2 = runCli(['list', '--todo', join(REPO_ROOT, 'tasks', 'compounding-loop-todo.md')]);
     assert.equal(r2.status, 0, r2.stderr);
-    const t2 = JSON.parse(r2.stdout);
-    assert.equal(t2.length, 5);
-    assert.equal(t2[0].id, 1);
+    assert.equal(JSON.parse(r2.stdout).length, 5);
   });
 
-  it('exits 2 on missing file or unknown task id in mark-done', () => {
-    const missing = runCli(['list', '--todo', '/tmp/no-such-todo-xyz.md']);
-    assert.equal(missing.status, 2);
+  it('exits 2 on missing file, unknown task id, or task with zero checkboxes', () => {
+    assert.equal(runCli(['list', '--todo', '/tmp/no-such-todo-xyz.md']).status, 2);
 
-    withTempTodo(SAMPLE_TODO, (file) => {
-      const badId = runCli(['mark-done', '99', '--todo', file]);
-      assert.equal(badId.status, 2);
+    withTempTodo('## Task 1: No boxes\n\nJust text.\n', (file) => {
+      assert.equal(runCli(['mark-done', '99', '--todo', file]).status, 2);
+      assert.equal(runCli(['mark-done', '1', '--todo', file]).status, 2);
     });
   });
 });

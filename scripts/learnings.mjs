@@ -14,7 +14,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, relative, resolve } from 'node:path';
+import { basename, join, relative, resolve } from 'node:path';
 
 const ALLOWED_CATEGORIES = new Set([
   'architecture',
@@ -77,6 +77,17 @@ const walkMarkdown = (dir) => {
   return results;
 };
 
+const stripOuterQuotes = (raw) => {
+  const s = raw.trim();
+  if (s.length >= 2) {
+    const q = s[0];
+    if ((q === '"' || q === "'") && s[s.length - 1] === q && !s.slice(1, -1).includes(q)) {
+      return s.slice(1, -1).trim();
+    }
+  }
+  return s;
+};
+
 const parseListValue = (raw) => {
   const s = raw.trim();
   if (!s.startsWith('[') || !s.endsWith(']')) return null;
@@ -84,7 +95,7 @@ const parseListValue = (raw) => {
   if (!inner) return [];
   return inner
     .split(',')
-    .map((item) => item.trim().replace(/^['"]|['"]$/g, ''))
+    .map((item) => stripOuterQuotes(item))
     .filter(Boolean);
 };
 
@@ -95,7 +106,7 @@ const parseLearning = (filePath, rootDir) => {
 
   const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/.exec(raw);
   if (!fmMatch) {
-    return { filePath, rel, meta: {}, sections: {}, errors: [`${rel}: missing YAML frontmatter`] };
+    return { filePath, rel, meta: {}, sections: {}, body: '', errors: [`${rel}: missing YAML frontmatter`] };
   }
 
   const fmBlock = fmMatch[1];
@@ -115,12 +126,16 @@ const parseLearning = (filePath, rootDir) => {
       errors.push(`${rel}: unknown frontmatter field "${key}"`);
       continue;
     }
+    if (key in meta) {
+      errors.push(`${rel}: duplicate frontmatter field "${key}"`);
+      continue;
+    }
     if (key === 'crates' || key === 'tags') {
       const parsed = parseListValue(val);
       if (parsed === null) errors.push(`${rel}: field "${key}" must be an inline list like [a, b]`);
       else meta[key] = parsed;
     } else {
-      meta[key] = val.replace(/^['"]|['"]$/g, '');
+      meta[key] = stripOuterQuotes(val);
     }
   }
 
@@ -148,17 +163,40 @@ const parseLearning = (filePath, rootDir) => {
     }
   }
 
-  const parentDir = basename(dirname(filePath));
-  if (meta.category && parentDir !== meta.category) {
-    errors.push(`${rel}: directory "${parentDir}" does not match category "${meta.category}"`);
+  // Enforce exact <category>/<YYYY-MM-DD>-<slug>.md layout
+  const parts = rel.split('/');
+  if (parts.length !== 2) {
+    errors.push(`${rel}: expected path layout <category>/<YYYY-MM-DD>-<slug>.md`);
+  } else {
+    const [catDir, fname] = parts;
+    if (meta.category && catDir !== meta.category) {
+      errors.push(`${rel}: directory "${catDir}" does not match category "${meta.category}"`);
+    }
+    if (!/^\d{4}-\d{2}-\d{2}-[a-z0-9][a-z0-9-]*\.md$/.test(fname)) {
+      errors.push(`${rel}: invalid filename "${fname}" (expected YYYY-MM-DD-slug.md)`);
+    }
   }
 
-  // Parse ## sections
+  // Parse ## sections while ignoring fenced code blocks
   const sections = {};
   let currentHeading = null;
   let buf = [];
+  let inFence = false;
+  let fenceMarker = '';
   for (const line of body.split(/\r?\n/)) {
-    if (/^##\s+/.test(line)) {
+    const fence = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      if (!inFence) {
+        inFence = true;
+        fenceMarker = fence[1][0];
+      } else if (fence[1][0] === fenceMarker) {
+        inFence = false;
+        fenceMarker = '';
+      }
+      if (currentHeading) buf.push(line);
+      continue;
+    }
+    if (!inFence && /^##\s+/.test(line)) {
       if (currentHeading) sections[currentHeading] = buf.join('\n').trim();
       currentHeading = line.trim();
       buf = [];
@@ -187,6 +225,29 @@ const slugify = (s) =>
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 60) || 'learning';
+
+const sanitizeScalar = (label, raw) => {
+  if (typeof raw !== 'string') bail(`--${label} is required`);
+  if (/[\r\n]/.test(raw)) bail(`--${label} must be single-line (no newlines allowed)`);
+  const cleaned = stripOuterQuotes(raw).trim();
+  if (!cleaned) bail(`--${label} cannot be empty or whitespace-only`);
+  return cleaned;
+};
+
+const sanitizeTags = (rawTags) => {
+  const out = [];
+  const seen = new Set();
+  for (const t of rawTags) {
+    if (/[\r\n[\],]/.test(t)) bail(`invalid tag "${t}" (newlines, brackets, and commas not allowed)`);
+    const cleaned = stripOuterQuotes(t).trim();
+    if (!cleaned || /^['"]+$/.test(cleaned)) bail('tags cannot be empty or quotes-only');
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out;
+};
 
 // CLI parsing
 const cmd = process.argv[2];
@@ -228,7 +289,8 @@ for (let i = 3; i < process.argv.length; i++) {
   else bail(`unknown argument: ${a}`);
 }
 
-const rootDir = opts.dir ?? join(getRepoRoot(), 'docs', 'learnings');
+const repoRoot = getRepoRoot();
+const rootDir = opts.dir ?? join(repoRoot, 'docs', 'learnings');
 
 if (cmd === 'validate') {
   if (!existsSync(rootDir)) bail(`learnings directory not found: ${rootDir}`);
@@ -257,6 +319,10 @@ if (cmd === 'validate') {
 }
 
 if (cmd === 'list') {
+  if (!existsSync(rootDir)) bail(`learnings directory not found: ${rootDir}`);
+  if (opts.category && !ALLOWED_CATEGORIES.has(opts.category)) {
+    bail(`invalid --category "${opts.category}" (allowed: ${[...ALLOWED_CATEGORIES].join(', ')})`);
+  }
   const entries = loadAll(rootDir)
     .filter((e) => !opts.category || e.meta.category === opts.category)
     .sort((a, b) => (a.meta.id || '').localeCompare(b.meta.id || ''));
@@ -270,7 +336,7 @@ if (cmd === 'list') {
 
 if (cmd === 'search') {
   if (!['md', 'json'].includes(opts.format)) bail(`invalid --format "${opts.format}" (expected md or json)`);
-  if (Number.isNaN(opts.limit) || opts.limit < 1) bail('invalid --limit');
+  if (!Number.isInteger(opts.limit) || opts.limit < 1) bail('invalid --limit (expected positive integer)');
 
   const entries = loadAll(rootDir).filter((e) => e.errors.length === 0);
   const wantCrates = new Set(opts.crates);
@@ -307,6 +373,10 @@ if (cmd === 'search') {
   }
 
   scored.sort((a, b) => b.score - a.score || (a.entry.meta.id || '').localeCompare(b.entry.meta.id || ''));
+  const displayPath = (filePath, rel) => {
+    const relToRepo = relative(repoRoot, filePath).replace(/\\/g, '/');
+    return relToRepo.startsWith('..') ? rel : relToRepo;
+  };
   const top = scored.slice(0, opts.limit).map(({ entry }) => ({
     id: entry.meta.id,
     title: entry.meta.title,
@@ -314,7 +384,7 @@ if (cmd === 'search') {
     crates: entry.meta.crates,
     tags: entry.meta.tags,
     severity: entry.meta.severity,
-    path: `docs/learnings/${entry.rel}`,
+    path: displayPath(entry.filePath, entry.rel),
     rule: entry.sections['## Rule / Prevention'] || '',
     verification: entry.sections['## Verification'] || '',
   }));
@@ -338,12 +408,15 @@ if (cmd === 'add') {
   if (!opts.category || !ALLOWED_CATEGORIES.has(opts.category)) {
     bail(`--category must be one of: ${[...ALLOWED_CATEGORIES].join(', ')}`);
   }
-  if (!opts.title) bail('--title is required');
-  if (opts.crates.length === 0) bail('--crates is required (comma-separated, e.g. smsg-core or workspace)');
-  for (const c of opts.crates) {
+  const cleanTitle = sanitizeScalar('title', opts.title);
+  const cleanSource = sanitizeScalar('source', opts.source);
+  const uniqueCrates = [...new Set(opts.crates)];
+  if (uniqueCrates.length === 0) bail('--crates is required (comma-separated, e.g. smsg-core or workspace)');
+  for (const c of uniqueCrates) {
     if (!ALLOWED_CRATES.has(c)) bail(`invalid crate "${c}"`);
   }
-  if (opts.tags.length === 0) bail('--tags is required (comma-separated)');
+  const cleanTags = sanitizeTags(opts.tags);
+  if (cleanTags.length === 0) bail('--tags is required (comma-separated)');
   if (!ALLOWED_SEVERITIES.has(opts.severity)) bail(`invalid --severity "${opts.severity}"`);
 
   const existing = loadAll(rootDir);
@@ -356,18 +429,18 @@ if (cmd === 'add') {
   const today = new Date().toISOString().slice(0, 10);
   const outDir = join(rootDir, opts.category);
   mkdirSync(outDir, { recursive: true });
-  const outFile = join(outDir, `${today}-${slugify(opts.title)}.md`);
+  const outFile = join(outDir, `${today}-${slugify(cleanTitle)}.md`);
   if (existsSync(outFile)) bail(`file already exists: ${outFile}`);
 
   const content = `---
 id: ${nextId}
-title: ${opts.title}
+title: ${cleanTitle}
 category: ${opts.category}
-crates: [${opts.crates.join(', ')}]
-tags: [${opts.tags.join(', ')}]
+crates: [${uniqueCrates.join(', ')}]
+tags: [${cleanTags.join(', ')}]
 severity: ${opts.severity}
 date: ${today}
-source: ${opts.source}
+source: ${cleanSource}
 ---
 
 ## Symptom

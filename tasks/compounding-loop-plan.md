@@ -26,24 +26,24 @@ Task 1: scripts/learnings.mjs + tests
 ## Task List
 
 ### Phase 1: Foundation CLIs & Seed Knowledge
-- [ ] Task 1: Build `scripts/learnings.mjs` with `node --test` suite
-- [ ] Task 2: Seed `docs/learnings/` with `README.md` and 5 real `smsg-rs` learnings
-- [ ] Task 3: Build `scripts/parse-todo.mjs` with `node --test` suite
+- [x] Task 1: Build `scripts/learnings.mjs` with `node --test` suite
+- [x] Task 2: Seed `docs/learnings/` with `README.md` and 5 real `smsg-rs` learnings
+- [x] Task 3: Build `scripts/parse-todo.mjs` with `node --test` suite
 
 ### Checkpoint: Foundation (After Tasks 1–3)
-- [ ] `node --test scripts/tests/*.test.mjs` passes
-- [ ] `node scripts/learnings.mjs validate` passes on all seeded learnings
-- [ ] `node scripts/parse-todo.mjs list --todo tasks/compounding-loop-todo.md` parses cleanly
+- [x] `node --test scripts/tests/*.test.mjs` passes
+- [x] `node scripts/learnings.mjs validate` passes on all seeded learnings
+- [x] `node scripts/parse-todo.mjs list --todo tasks/compounding-loop-todo.md` parses cleanly
 
 ### Phase 2: Fresh-Context Orchestrator & Harness Wiring
-- [ ] Task 4: Build `workflows/task-loop.py` fresh-context Antigravity workflow
-- [ ] Task 5: Wire learnings/script-tests into `scripts/verify.mjs`, `CONSTRAINTS.md`, and `AGENTS.md`
+- [x] Task 4: Build `workflows/task-loop.py` fresh-context Antigravity workflow
+- [x] Task 5: Wire learnings/script-tests into `scripts/verify.mjs`, `CONSTRAINTS.md`, and `AGENTS.md`
 
 ### Checkpoint: Complete (After Tasks 4–5)
-- [ ] `python3 -m py_compile workflows/task-loop.py` passes
-- [ ] `node --test scripts/tests/*.test.mjs` passes
-- [ ] `node scripts/verify.mjs fast` passes cleanly (`< 5s`)
-- [ ] All acceptance criteria in `spec/SPEC-compounding-loop.md` satisfied
+- [x] `ast.PyCF_ALLOW_TOP_LEVEL_AWAIT` syntax check & live `run_workflow` dry-run pass
+- [x] `node --test scripts/tests/*.test.mjs` passes
+- [x] `node scripts/verify.mjs fast` passes cleanly (`< 5s`)
+- [x] All acceptance criteria in `spec/SPEC-compounding-loop.md` satisfied
 
 ## Risks and Mitigations
 

@@ -149,7 +149,7 @@ if result["status"] != "done":
   - `learnings.test.mjs`: valid entries pass `validate`; malformed frontmatter, duplicate IDs, invalid categories, missing headings, or unknown crate names fail (`exit 1`); `search` ranks exact crate/tag matches ahead of keyword hits and respects `--limit`; `add` scaffolds a valid file that passes `validate`.
   - `parse-todo.test.mjs`: parses `smsg-rs`'s real `tasks/todo.md` structure (tasks, checkboxes, verification commands, files likely touched, dependencies); `next` skips completed tasks; `mark-done` flips only that task's checkboxes without corrupting surrounding markdown.
 - **Workflow smoke test:**
-  - `python3 -m py_compile workflows/task-loop.py` syntax check.
+  - `python3 -c 'import ast; compile(open("workflows/task-loop.py").read(), "workflows/task-loop.py", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)'` syntax check (matching Antigravity `run_workflow`'s top-level `await` compilation).
   - Dry-run check (`dry_run: true`) verifying task discovery + learnings retrieval without modifying files or spawning coding agents.
 - **Dogfooding & full gate check:**
   - `node scripts/verify.mjs fast` and `node scripts/verify.mjs pr` must pass cleanly on the feature branch.
@@ -184,7 +184,7 @@ if result["status"] != "done":
 3. `node scripts/parse-todo.mjs list --todo tasks/todo.md` accurately parses `smsg-rs`'s existing `tasks/todo.md` format, and `mark-done` updates checkboxes cleanly in test fixtures.
 4. `node --test scripts/tests/*.test.mjs` passes with 100% green tests.
 5. `node scripts/verify.mjs fast` runs `learnings.mjs validate` automatically when `docs/learnings/` changes and runs `node --test scripts/tests/*.test.mjs` when `scripts/` changes.
-6. `workflows/task-loop.py` compiles cleanly (`py_compile`), enforces fresh-context per task + pre-PR verify + independent adversarial review (max 2 fix rounds) + compounding pass + PR creation, and halts cleanly on `blocked_human_gate` or unrecovered failures without merging/releasing.
+6. `workflows/task-loop.py` compiles cleanly under `ast.PyCF_ALLOW_TOP_LEVEL_AWAIT` and succeeds in a live Antigravity `run_workflow` `dry_run: true`, enforces fresh-context per task + deterministic post-task/post-fix verification + independent adversarial review (max 2 fix rounds) + compounding pass + PR creation, and halts cleanly on `blocked_human_gate` or unrecovered failures without merging/releasing.
 7. `AGENTS.md` stays concise (`< 80` lines) and points agents to `CONSTRAINTS.md`, `scripts/verify.mjs`, `scripts/learnings.mjs`, and `workflows/task-loop.py`.
 
 ---
