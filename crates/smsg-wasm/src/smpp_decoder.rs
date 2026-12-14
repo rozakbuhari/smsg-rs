@@ -134,6 +134,9 @@ pub fn parse_dlr_text_json(dlr_text: &str) -> String {
 /// Maximum input length accepted by [`decode_smpp_hex`] to prevent browser tab OOM on multi-MB pastes.
 pub const MAX_HEX_INPUT_BYTES: usize = 262_144;
 
+/// Maximum input length accepted by [`parse_dlr_text`] to prevent browser tab stalls on huge pastes.
+pub const MAX_DLR_INPUT_BYTES: usize = 65_536;
+
 /// Pure-Rust implementation of [`decode_smpp_hex_json`].
 pub fn decode_smpp_hex(hex_input: &str) -> DecodeSmppHexResult {
     if hex_input.len() > MAX_HEX_INPUT_BYTES {
@@ -205,6 +208,17 @@ pub fn decode_smpp_hex(hex_input: &str) -> DecodeSmppHexResult {
 
 /// Pure-Rust implementation of [`parse_dlr_text_json`].
 pub fn parse_dlr_text(dlr_text: &str) -> StandaloneDlrResult {
+    if dlr_text.len() > MAX_DLR_INPUT_BYTES {
+        return StandaloneDlrResult {
+            valid: false,
+            dlr: None,
+            id_conversion: None,
+            error: Some(format!(
+                "input exceeds maximum size of {MAX_DLR_INPUT_BYTES} bytes ({} bytes provided)",
+                dlr_text.len()
+            )),
+        };
+    }
     let trimmed = dlr_text.trim();
     if trimmed.is_empty() {
         return StandaloneDlrResult {
@@ -670,7 +684,10 @@ fn convert_id_to_dec(id: &str) -> Option<String> {
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
         .unwrap_or(trimmed);
-    if !stripped.is_empty() && stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !stripped.is_empty()
+        && stripped.bytes().all(|b| b.is_ascii_hexdigit())
+        && stripped.trim_start_matches('0').len() <= smsg_sms::MAX_NUMERIC_ID_DIGITS
+    {
         Some(normalize_smsc_id(trimmed, DlrMsgIdBase::RespDecDlrHex).to_string())
     } else {
         None
@@ -679,7 +696,10 @@ fn convert_id_to_dec(id: &str) -> Option<String> {
 
 fn convert_id_to_hex(id: &str) -> Option<String> {
     let trimmed = id.trim();
-    if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+    if !trimmed.is_empty()
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+        && trimmed.trim_start_matches('0').len() <= smsg_sms::MAX_NUMERIC_ID_DIGITS
+    {
         Some(normalize_smsc_id(trimmed, DlrMsgIdBase::RespHexDlrDec).to_string())
     } else {
         None
@@ -1293,5 +1313,29 @@ mod tests {
         let err_res = decode_smpp_hex(&huge);
         assert!(err_res.input_error.is_some());
         assert_eq!(err_res.pdu_count, 0);
+    }
+
+    #[test]
+    fn parse_dlr_text_rejects_oversized_input_and_huge_numeric_id_fast() {
+        let oversized = format!("id:{} stat:DELIVRD", "9".repeat(MAX_DLR_INPUT_BYTES + 1));
+        let res = parse_dlr_text(&oversized);
+        assert!(!res.valid);
+        assert!(res.dlr.is_none());
+        assert!(
+            res.error
+                .as_deref()
+                .is_some_and(|e| e.contains("maximum size")),
+            "expected max-size error, got {:?}",
+            res.error
+        );
+
+        // Within input byte cap, a 4096-digit ID skips quadratic base conversion cleanly.
+        let huge_id_dlr = format!("id:{} stat:DELIVRD", "9".repeat(4096));
+        let t0 = std::time::Instant::now();
+        let ok = parse_dlr_text(&huge_id_dlr);
+        assert!(ok.valid);
+        assert!(t0.elapsed().as_millis() < 100);
+        let dlr = ok.dlr.expect("parsed dlr");
+        assert!(dlr.id_as_hex.is_none());
     }
 }

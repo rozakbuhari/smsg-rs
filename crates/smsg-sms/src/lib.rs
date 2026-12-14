@@ -30,10 +30,11 @@ pub use reassembly::{
     strip_udh_and_parse_nli, udh_body_offset,
 };
 pub use receipt::{
-    DlrPduMode, ESM_CLASS_DELIVERY_RECEIPT, ESM_CLASS_INTERMEDIATE_NOTIFICATION, OutboundReceipt,
-    OutboundReceiptParams, ParsedDlr, build_outbound_receipt, default_dlr_dlvrd_for_stat,
-    default_dlr_err_for_stat, is_final_dlr_state, message_state_to_stat, normalize_dlr_stat,
-    normalize_parsed_dlr_id, normalize_smsc_id, normalize_submit_resp_id, parse_dlr,
-    parse_dlr_with_coding, stat_to_message_state,
+    DlrPduMode, ESM_CLASS_DELIVERY_RECEIPT, ESM_CLASS_INTERMEDIATE_NOTIFICATION,
+    MAX_NUMERIC_ID_DIGITS, OutboundReceipt, OutboundReceiptParams, ParsedDlr,
+    build_outbound_receipt, default_dlr_dlvrd_for_stat, default_dlr_err_for_stat,
+    is_final_dlr_state, message_state_to_stat, normalize_dlr_stat, normalize_parsed_dlr_id,
+    normalize_smsc_id, normalize_submit_resp_id, parse_dlr, parse_dlr_with_coding,
+    stat_to_message_state,
 };
 pub use split::{ESM_CLASS_UDHI, SmsSegment, SplitMethod, segment_limits, split_sms};

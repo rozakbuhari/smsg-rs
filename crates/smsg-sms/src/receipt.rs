@@ -551,6 +551,13 @@ pub fn normalize_parsed_dlr_id(parsed: &ParsedDlr, base: DlrMsgIdBase) -> Compac
     }
 }
 
+/// Maximum numeric digit count converted between decimal and hex in DLR message IDs.
+///
+/// SMPP `message_id` fields are capped at 64 octets on the wire; 256 digits provides generous
+/// headroom for non-standard carrier IDs while preventing O(N²) CPU/memory DoS on oversized
+/// `message_payload` receipts.
+pub const MAX_NUMERIC_ID_DIGITS: usize = 256;
+
 fn decimal_str_to_upper_hex(s: &str) -> Option<CompactString> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -559,28 +566,32 @@ fn decimal_str_to_upper_hex(s: &str) -> Option<CompactString> {
     if trimmed.is_empty() {
         return Some(CompactString::const_new("0"));
     }
+    if trimmed.len() > MAX_NUMERIC_ID_DIGITS {
+        return None;
+    }
     if trimmed.len() <= 38
         && let Ok(n) = trimmed.parse::<u128>()
     {
         return Some(CompactString::from(format!("{n:X}")));
     }
 
-    // Arbitrary-precision base-10 -> base-16 long division.
+    // Bounded arbitrary-precision base-10 -> base-16 long division performed in-place.
     let mut digits: Vec<u8> = trimmed.bytes().map(|b| b - b'0').collect();
     let mut hex_rev = Vec::with_capacity(digits.len());
     while !digits.is_empty() {
         let mut rem: u32 = 0;
-        let mut next = Vec::with_capacity(digits.len());
-        for d in digits {
-            let cur = rem * 10 + (d as u32);
+        let mut write_idx = 0usize;
+        for read_idx in 0..digits.len() {
+            let cur = rem * 10 + (digits[read_idx] as u32);
             let q = (cur / 16) as u8;
             rem = cur % 16;
-            if !next.is_empty() || q != 0 {
-                next.push(q);
+            if write_idx > 0 || q != 0 {
+                digits[write_idx] = q;
+                write_idx += 1;
             }
         }
+        digits.truncate(write_idx);
         hex_rev.push(HEX_UPPER[rem as usize]);
-        digits = next;
     }
     hex_rev.reverse();
     let out = std::str::from_utf8(&hex_rev).ok()?;
@@ -598,6 +609,9 @@ fn hex_str_to_decimal(s: &str) -> Option<CompactString> {
     let trimmed = hex_str.trim_start_matches('0');
     if trimmed.is_empty() {
         return Some(CompactString::const_new("0"));
+    }
+    if trimmed.len() > MAX_NUMERIC_ID_DIGITS {
+        return None;
     }
     if trimmed.len() <= 32
         && let Ok(n) = u128::from_str_radix(trimmed, 16)
@@ -971,6 +985,42 @@ mod tests {
         assert_eq!(
             normalize_smsc_id(&dec_160, DlrMsgIdBase::RespHexDlrDec),
             hex_160
+        );
+    }
+
+    #[test]
+    fn normalize_smsc_id_bounds_oversized_numeric_ids_without_quadratic_work() {
+        use std::time::Instant;
+
+        // Exactly MAX_NUMERIC_ID_DIGITS digits still converts accurately.
+        let dec_256 = "9".repeat(MAX_NUMERIC_ID_DIGITS);
+        let hex_256 = normalize_smsc_id(&dec_256, DlrMsgIdBase::RespHexDlrDec);
+        assert_ne!(hex_256.as_str(), dec_256.as_str());
+        assert_eq!(
+            normalize_smsc_id(&hex_256, DlrMsgIdBase::RespDecDlrHex).as_str(),
+            dec_256.as_str()
+        );
+
+        // Over MAX_NUMERIC_ID_DIGITS (e.g. 64 KiB adversarial payload) skips O(N^2) base
+        // conversion and preserves the raw ID immediately.
+        let huge_dec = "9".repeat(65_536);
+        let t0 = Instant::now();
+        let out_dec = normalize_smsc_id(&huge_dec, DlrMsgIdBase::RespHexDlrDec);
+        assert_eq!(out_dec.as_str(), huge_dec.as_str());
+        assert!(
+            t0.elapsed().as_millis() < 50,
+            "oversized decimal base conversion took {:?}",
+            t0.elapsed()
+        );
+
+        let huge_hex = "F".repeat(65_536);
+        let t1 = Instant::now();
+        let out_hex = normalize_smsc_id(&huge_hex, DlrMsgIdBase::RespDecDlrHex);
+        assert_eq!(out_hex.as_str(), huge_hex.as_str());
+        assert!(
+            t1.elapsed().as_millis() < 50,
+            "oversized hex base conversion took {:?}",
+            t1.elapsed()
         );
     }
 }
