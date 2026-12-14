@@ -17,6 +17,13 @@ const env = {
   PATH: `${join(homedir(), '.local', 'bin')}:${join(homedir(), '.cargo', 'bin')}:${process.env.PATH || ''}`,
 };
 
+class StepExitError extends Error {
+  constructor(code) {
+    super(`step exited with code ${code}`);
+    this.code = code;
+  }
+}
+
 const bail = (msg, code = 2) => {
   console.error(`verify.mjs: ${msg}`);
   process.exit(code);
@@ -33,10 +40,36 @@ const capture = (cmd, args) => {
 const run = (cmd, args, { cwd } = {}) => {
   const res = spawnSync(cmd, args, { env, cwd, stdio: 'inherit' });
   if (res.error) {
-    bail(`failed to execute ${cmd}: ${res.error.message}`, 2);
+    console.error(`verify.mjs: failed to execute ${cmd}: ${res.error.message}`);
+    throw new StepExitError(2);
   }
   if (res.status !== 0) {
-    process.exit(res.status ?? 1);
+    throw new StepExitError(res.status ?? 1);
+  }
+};
+
+const runBestEffort = (cmd, args) => {
+  const res = spawnSync(cmd, args, { env, stdio: 'inherit' });
+  if (res.error) {
+    console.error(`verify.mjs: cleanup warning (${cmd}): ${res.error.message}`);
+  } else if (res.status !== 0) {
+    console.error(`verify.mjs: cleanup warning (${cmd} ${args.join(' ')}) exited ${res.status}`);
+  }
+};
+
+let ranCargo = false;
+let ranLlvmCov = false;
+
+const cleanupWorkspaceArtifacts = () => {
+  if (env.VERIFY_KEEP_ARTIFACTS === '1') return;
+  if (!ranCargo && !ranLlvmCov) return;
+  if (ranLlvmCov) {
+    console.log('==> [cleanup] cargo llvm-cov clean --workspace');
+    runBestEffort('cargo', ['llvm-cov', 'clean', '--workspace']);
+  }
+  if (ranCargo) {
+    console.log('==> [cleanup] cargo clean --workspace');
+    runBestEffort('cargo', ['clean', '--workspace']);
   }
 };
 
@@ -130,6 +163,7 @@ const runFast = (scope) => {
   run('cargo', ['fmt', '--all', '--check']);
 
   if (scope === 'workspace') {
+    ranCargo = true;
     console.log('==> [fast] cargo clippy --workspace --all-targets -- -D warnings');
     run('cargo', ['clippy', '--workspace', '--all-targets', '--', '-D', 'warnings']);
   } else {
@@ -137,9 +171,11 @@ const runFast = (scope) => {
     if (pkgs.length === 0) {
       console.log('==> [fast] clippy skipped (no Rust crate files changed)');
     } else if (pkgs.includes('__WORKSPACE__')) {
+      ranCargo = true;
       console.log('==> [fast] cargo clippy --workspace --all-targets -- -D warnings');
       run('cargo', ['clippy', '--workspace', '--all-targets', '--', '-D', 'warnings']);
     } else {
+      ranCargo = true;
       const pArgs = pkgs.flatMap((p) => ['-p', p]);
       console.log(`==> [fast] cargo clippy ${pArgs.join(' ')} --all-targets -- -D warnings`);
       run('cargo', ['clippy', ...pArgs, '--all-targets', '--', '-D', 'warnings']);
@@ -212,53 +248,117 @@ const withTempLcov = (fn) => {
   }
 };
 
-if (stage === 'fast') {
-  runFast('diff');
-} else if (stage === 'task') {
-  runFast('diff');
+try {
+  if (stage === 'fast') {
+    runFast('diff');
+  } else if (stage === 'task') {
+    runFast('diff');
 
-  const pkgs = explicitCrates.length > 0 ? explicitCrates : detectTouchedCrates();
-  if (pkgs.length > 0) {
+    const pkgs = explicitCrates.length > 0 ? explicitCrates : detectTouchedCrates();
+    if (pkgs.length > 0) {
+      withTempLcov((lcovPath) => {
+        ranCargo = true;
+        ranLlvmCov = true;
+        if (pkgs.includes('__WORKSPACE__')) {
+          console.log('==> [task] cargo llvm-cov nextest --workspace (non-chaos)');
+          run('cargo', [
+            'llvm-cov',
+            'nextest',
+            '--workspace',
+            '-E',
+            'not binary(cluster_ha_and_chaos)',
+            ...nextestQuietArgs,
+            '--failure-output',
+            'immediate-final',
+            '--lcov',
+            '--output-path',
+            lcovPath,
+          ]);
+        } else {
+          const pArgs = pkgs.flatMap((p) => ['-p', p]);
+          console.log(`==> [task] cargo llvm-cov nextest ${pArgs.join(' ')} (non-chaos)`);
+          run('cargo', [
+            'llvm-cov',
+            'nextest',
+            ...pArgs,
+            '-E',
+            'not binary(cluster_ha_and_chaos)',
+            ...nextestQuietArgs,
+            '--failure-output',
+            'immediate-final',
+            '--lcov',
+            '--output-path',
+            lcovPath,
+          ]);
+        }
+        const checkSmppServer = pkgs.includes('__WORKSPACE__') || pkgs.includes('smsg-smpp');
+        console.log(
+          checkSmppServer
+            ? '==> [task] diff-coverage (changed >= 80.0%, SMPP server >= 92.0%)'
+            : '==> [task] diff-coverage (changed >= 80.0%)'
+        );
+        const diffCovArgs = [
+          'scripts/diff-coverage.mjs',
+          '--lcov',
+          lcovPath,
+          '--base',
+          base,
+          '--changed-min',
+          '80.0',
+        ];
+        if (checkSmppServer) {
+          diffCovArgs.push('--smpp-server-min', '92.0', '--require-smpp-server');
+        }
+        run(process.execPath, diffCovArgs);
+      });
+    } else {
+      console.log('==> [task] Rust coverage skipped (no Rust crate files changed)');
+    }
+
+    if (hasMatchingChange(/^(proto\/|buf\.yaml$)/)) {
+      runProtoChecks();
+    }
+    if (
+      hasMatchingChange(
+        /^(crates\/smsg-smpp\/src\/(status|tlv)\.rs|crates\/smsg-engine\/src\/egress\.rs|crates\/smsg-http\/openapi\/v2\.json|proto\/smsg\/v2\/gateway\.proto|site\/scripts\/)/
+      )
+    ) {
+      runDocsGenCheck();
+    }
+  } else if (stage === 'pr') {
+    runFast('workspace');
+
+    ranCargo = true;
+    console.log('==> [pr] wasm32 check (smsg-wasm)');
+    run('cargo', ['check', '-p', 'smsg-wasm', '--target', 'wasm32-unknown-unknown']);
+
+    console.log('==> [pr] cargo deny check');
+    run('cargo', ['deny', 'check']);
+
+    runProtoChecks();
+
     withTempLcov((lcovPath) => {
-      if (pkgs.includes('__WORKSPACE__')) {
-        console.log('==> [task] cargo llvm-cov nextest --workspace (non-chaos)');
-        run('cargo', [
-          'llvm-cov',
-          'nextest',
-          '--workspace',
-          '-E',
-          'not binary(cluster_ha_and_chaos)',
-          ...nextestQuietArgs,
-          '--failure-output',
-          'immediate-final',
-          '--lcov',
-          '--output-path',
-          lcovPath,
-        ]);
-      } else {
-        const pArgs = pkgs.flatMap((p) => ['-p', p]);
-        console.log(`==> [task] cargo llvm-cov nextest ${pArgs.join(' ')} (non-chaos)`);
-        run('cargo', [
-          'llvm-cov',
-          'nextest',
-          ...pArgs,
-          '-E',
-          'not binary(cluster_ha_and_chaos)',
-          ...nextestQuietArgs,
-          '--failure-output',
-          'immediate-final',
-          '--lcov',
-          '--output-path',
-          lcovPath,
-        ]);
-      }
-      const checkSmppServer = pkgs.includes('__WORKSPACE__') || pkgs.includes('smsg-smpp');
+      ranLlvmCov = true;
+      console.log('==> [pr] cargo llvm-cov nextest --workspace (non-chaos)');
+      run('cargo', [
+        'llvm-cov',
+        'nextest',
+        '--workspace',
+        '-E',
+        'not binary(cluster_ha_and_chaos)',
+        ...nextestQuietArgs,
+        '--failure-output',
+        'immediate-final',
+        '--lcov',
+        '--output-path',
+        lcovPath,
+      ]);
+
+      const wsMin = readWorkspaceRatchet();
       console.log(
-        checkSmppServer
-          ? '==> [task] diff-coverage (changed >= 80.0%, SMPP server >= 92.0%)'
-          : '==> [task] diff-coverage (changed >= 80.0%)'
+        `==> [pr] diff-coverage (changed >= 80.0%, SMPP server >= 92.0%, workspace >= ${wsMin}%)`
       );
-      const diffCovArgs = [
+      run(process.execPath, [
         'scripts/diff-coverage.mjs',
         '--lcov',
         lcovPath,
@@ -266,88 +366,38 @@ if (stage === 'fast') {
         base,
         '--changed-min',
         '80.0',
-      ];
-      if (checkSmppServer) {
-        diffCovArgs.push('--smpp-server-min', '92.0', '--require-smpp-server');
-      }
-      run(process.execPath, diffCovArgs);
+        '--smpp-server-min',
+        '92.0',
+        '--require-smpp-server',
+        '--workspace-min',
+        wsMin,
+      ]);
     });
-  } else {
-    console.log('==> [task] Rust coverage skipped (no Rust crate files changed)');
-  }
 
-  if (hasMatchingChange(/^(proto\/|buf\.yaml$)/)) {
-    runProtoChecks();
-  }
-  if (
-    hasMatchingChange(
-      /^(crates\/smsg-smpp\/src\/(status|tlv)\.rs|crates\/smsg-engine\/src\/egress\.rs|crates\/smsg-http\/openapi\/v2\.json|proto\/smsg\/v2\/gateway\.proto|site\/scripts\/)/
-    )
-  ) {
-    runDocsGenCheck();
-  }
-} else if (stage === 'pr') {
-  runFast('workspace');
-
-  console.log('==> [pr] wasm32 check (smsg-wasm)');
-  run('cargo', ['check', '-p', 'smsg-wasm', '--target', 'wasm32-unknown-unknown']);
-
-  console.log('==> [pr] cargo deny check');
-  run('cargo', ['deny', 'check']);
-
-  runProtoChecks();
-
-  withTempLcov((lcovPath) => {
-    console.log('==> [pr] cargo llvm-cov nextest --workspace (non-chaos)');
-    run('cargo', [
-      'llvm-cov',
-      'nextest',
-      '--workspace',
-      '-E',
-      'not binary(cluster_ha_and_chaos)',
-      ...nextestQuietArgs,
-      '--failure-output',
-      'immediate-final',
-      '--lcov',
-      '--output-path',
-      lcovPath,
-    ]);
-
-    const wsMin = readWorkspaceRatchet();
-    console.log(
-      `==> [pr] diff-coverage (changed >= 80.0%, SMPP server >= 92.0%, workspace >= ${wsMin}%)`
-    );
-    run(process.execPath, [
-      'scripts/diff-coverage.mjs',
-      '--lcov',
-      lcovPath,
-      '--base',
-      base,
-      '--changed-min',
-      '80.0',
-      '--smpp-server-min',
-      '92.0',
-      '--require-smpp-server',
-      '--workspace-min',
-      wsMin,
-    ]);
-  });
-
-  if (
-    hasMatchingChange(
-      /^(Cargo\.toml|site\/|docs\/|proto\/smsg\/v2\/gateway\.proto|buf\.yaml|crates\/smsg-http\/openapi\/v2\.json|crates\/smsg-wasm\/|crates\/smsg-smpp\/src\/(status|tlv)\.rs|crates\/smsg-engine\/src\/egress\.rs|bench\/RESULTS\.md|\.github\/workflows\/docs\.yml)$/
-    )
-  ) {
-    runDocsGenCheck();
-    if (existsSync(join(repoRoot, 'site', 'node_modules'))) {
-      console.log('==> [pr] Astro site build & link validation');
-      run('npm', ['--prefix', 'site', 'run', 'build']);
-    } else {
-      console.log(
-        "==> [pr] site/node_modules not installed locally; run 'npm --prefix site ci && npm --prefix site run build' before merging site changes"
-      );
+    if (
+      hasMatchingChange(
+        /^(Cargo\.toml|site\/|docs\/|proto\/smsg\/v2\/gateway\.proto|buf\.yaml|crates\/smsg-http\/openapi\/v2\.json|crates\/smsg-wasm\/|crates\/smsg-smpp\/src\/(status|tlv)\.rs|crates\/smsg-engine\/src\/egress\.rs|bench\/RESULTS\.md|\.github\/workflows\/docs\.yml)$/
+      )
+    ) {
+      runDocsGenCheck();
+      if (existsSync(join(repoRoot, 'site', 'node_modules'))) {
+        console.log('==> [pr] Astro site build & link validation');
+        run('npm', ['--prefix', 'site', 'run', 'build']);
+      } else {
+        console.log(
+          "==> [pr] site/node_modules not installed locally; run 'npm --prefix site ci && npm --prefix site run build' before merging site changes"
+        );
+      }
     }
   }
-}
 
-console.log(`==> verify.mjs [${stage}]: ALL GATES PASSED`);
+  console.log(`==> verify.mjs [${stage}]: ALL GATES PASSED`);
+} catch (err) {
+  if (err instanceof StepExitError) {
+    process.exitCode = err.code;
+  } else {
+    throw err;
+  }
+} finally {
+  cleanupWorkspaceArtifacts();
+}
