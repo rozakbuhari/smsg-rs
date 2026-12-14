@@ -10,6 +10,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.6.3] - 2026-12-15
+
+### Fixed
+- **Atomic `StandaloneLedger` checkpointing & `escrowed_micros` persistence/recovery (`smsg-store`):** Moved `pending_settled` inside each user's `UserQuotaState` mutex so balance/escrow mutations and `settled_bills` dedup keys snapshot atomically per user, added SQLite migration `0003_standalone_ledger_escrow.sql` (`escrowed_micros`), and restored uncheckpointed late-billing escrow during WAL recovery (`C4`).
+- **Durable per-user `refund_charge` & `abort_charge` persistence (`smsg-store`):** Persisted `StandaloneLedger::refund_charge` and `abort_charge` atomically per user to SQLite before returning (keeping `persisted_wal_seq` intact so other users' uncheckpointed WAL charges are never skipped), eliminating lost refunds and aborted reservations on crash (`C5`).
+- **Generation-fenced `settle_egress` & safe retry promotion (`smsg-store`, `smsg-engine`):** Added monotonic `lease_generation` fencing to `LeasedPart` and `EgressDisposition`, guarded in-flight entries during `fjall` commit/persist, fenced `DelayCommand::CancelLease` by generation, preserved lock ordering (`record_to_segment` → `in_flight`), and checked liveness before promoting delayed retries (`H21`).
+- **Concurrent eviction & keyspace lock safety (`smsg-store`):** Synchronized `StandaloneDlrStore::evict_hours_before` (`delete_keyspace` + `moka` cache invalidation) against concurrent reads/writes under `hour_keyspaces` `RwLock`, preventing deleted-keyspace errors, evicted-hour resurrection, and stale cache re-insertion (`H22`).
+
+---
+
 ## [0.6.2] - 2026-12-14
 
 ### Security

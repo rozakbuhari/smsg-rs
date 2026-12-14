@@ -3,7 +3,7 @@
 - **Capability Map Module:** `standalone-storage-durability` ([capability-map.md](capability-map.md))
 - **Audit Findings Addressed:** `C4`, `C5`, `H21`, `H22`
 - **Target Patch Release:** `v0.6.3`
-- **Status:** Approved
+- **Status:** Shipped (`v0.6.3`)
 
 ---
 
