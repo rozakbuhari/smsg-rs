@@ -3,7 +3,7 @@
 - **Capability Map Module:** `billing-and-cluster-ledger` ([capability-map.md](capability-map.md))
 - **Audit Findings Addressed:** `C3`, `H16`, `H23`
 - **Target Patch Release:** `v0.6.4`
-- **Status:** Approved (2026-12-15)
+- **Status:** Shipped (`v0.6.4`)
 
 ---
 
