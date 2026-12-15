@@ -5286,3 +5286,339 @@ async fn h23_cluster_ledger_concurrent_pg_ops_zero_deadlocks() {
         res.expect("concurrent PG ledger task panicked");
     }
 }
+
+#[tokio::test]
+async fn h16_standalone_peek_dlq_and_replay_with_options() {
+    use crate::{AnyMessageLog, ChargeToken, DlqReplayMeta, ReplayDlqOptions};
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let cid = Cid::new("smpp_01").unwrap();
+    let key = PartitionKey::new(cid.clone(), 0);
+    let orig_parent_billed = Uuid::now_v7();
+    let orig_parent_comp = Uuid::now_v7();
+
+    let two_hours_ago = Utc::now() - ChronoDuration::hours(2);
+    let mut part_billed = sample_part("smpp_01", 0, orig_parent_billed, 1);
+    part_billed.created_at = two_hours_ago;
+    part_billed.expires_at = Some(two_hours_ago + ChronoDuration::hours(1));
+
+    let mut part_comp = sample_part("smpp_01", 0, orig_parent_comp, 1);
+    part_comp.created_at = two_hours_ago;
+    part_comp.expires_at = Some(two_hours_ago + ChronoDuration::hours(1));
+
+    let orig_token = ChargeToken {
+        uid: Uid::new("u1").unwrap(),
+        lease_id: Uuid::now_v7(),
+        lease_seq: 1,
+        early: Money::from_micros(500_000),
+        late: Money::from_micros(500_000),
+        parts: 1,
+    };
+    let fresh_parent = Uuid::now_v7();
+    let new_token = ChargeToken {
+        uid: Uid::new("u1").unwrap(),
+        lease_id: Uuid::now_v7(),
+        lease_seq: 2,
+        early: Money::from_micros(300_000),
+        late: Money::from_micros(700_000),
+        parts: 1,
+    };
+
+    let cp_after_dlq;
+    let id_billed;
+    let id_comp;
+    {
+        let (log, _) = StandaloneMessageLog::open(dir.path(), WalConfig::default(), 0).unwrap();
+        let any_log = AnyMessageLog::standalone(Arc::new(log));
+
+        // 1. Missing DLQ entry returns None / false.
+        assert_eq!(any_log.peek_dlq("nonexistent-dlq-id").await.unwrap(), None);
+        assert!(
+            !any_log
+                .replay_dlq_with_options("nonexistent-dlq-id", ReplayDlqOptions::default())
+                .await
+                .unwrap()
+        );
+
+        for (parent, part) in [
+            (orig_parent_billed, part_billed),
+            (orig_parent_comp, part_comp),
+        ] {
+            any_log
+                .append_ingress(IngressEnvelope {
+                    parent_msg_id: parent,
+                    parts: smallvec![part],
+                    charge: Some(orig_token.clone()),
+                    dlr_origin: Some(sample_dlr_origin("smpp_01")),
+                })
+                .await
+                .unwrap();
+        }
+
+        let leased = any_log
+            .lease(&key, 10, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(leased.len(), 2);
+        for item in &leased {
+            any_log
+                .settle_egress(EgressDisposition {
+                    record_id: item.record_id,
+                    parent_msg_id: item.part.parent_msg_id,
+                    part_no: item.part.part_no,
+                    outcome: EgressOutcome::DeadLetter {
+                        reason: CompactString::new("ESME_RINVNUM"),
+                    },
+                    settle_late_bill: None,
+                    lease_generation: item.lease_generation,
+                })
+                .await
+                .unwrap();
+        }
+
+        let entries = any_log.list_dlq(None, 10).await.unwrap();
+        assert_eq!(entries.len(), 2);
+        id_billed = entries
+            .iter()
+            .find(|e| e.parent_msg_id == orig_parent_billed)
+            .unwrap()
+            .id
+            .clone();
+        id_comp = entries
+            .iter()
+            .find(|e| e.parent_msg_id == orig_parent_comp)
+            .unwrap()
+            .id
+            .clone();
+
+        // 2. peek_dlq exposes cid, part_no, and original ChargeToken.
+        assert_eq!(
+            any_log.peek_dlq(&id_billed).await.unwrap(),
+            Some(DlqReplayMeta {
+                cid: cid.clone(),
+                part_no: 1,
+                charge: Some(orig_token.clone()),
+            })
+        );
+
+        let AnyMessageLog::Standalone(ref s) = *any_log else {
+            unreachable!();
+        };
+        cp_after_dlq = s.last_wal_seq();
+
+        // 3. Billed replay: fresh parent_msg_id + new ChargeToken + skip_early_charge_recovery=false.
+        assert!(
+            any_log
+                .replay_dlq_with_options(
+                    &id_billed,
+                    ReplayDlqOptions {
+                        new_parent_msg_id: Some(fresh_parent),
+                        charge: Some(Some(new_token.clone())),
+                        skip_early_charge_recovery: false,
+                    },
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(any_log.peek_dlq(&id_billed).await.unwrap(), None);
+        assert!(
+            !any_log
+                .replay_dlq_with_options(&id_billed, ReplayDlqOptions::default())
+                .await
+                .unwrap()
+        );
+
+        // 4. Complimentary replay: keep parent_msg_id, charge=Some(None), skip_early_charge_recovery=true.
+        assert!(
+            any_log
+                .replay_dlq_with_options(
+                    &id_comp,
+                    ReplayDlqOptions {
+                        new_parent_msg_id: None,
+                        charge: Some(None),
+                        skip_early_charge_recovery: true,
+                    },
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(any_log.peek_dlq(&id_comp).await.unwrap(), None);
+
+        s.shutdown().await.unwrap();
+    }
+
+    // 5. Reopen from cp_after_dlq to simulate crash before next checkpoint:
+    // ONLY the billed replay emits uncheckpointed early charges (complimentary emits none).
+    let (log2, report) =
+        StandaloneMessageLog::open(dir.path(), WalConfig::default(), cp_after_dlq).unwrap();
+    assert_eq!(report.uncheckpointed_early_charges.len(), 1);
+    assert_eq!(report.uncheckpointed_early_charges[0].1, new_token);
+
+    let replayed = log2.lease(&key, 10, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(replayed.len(), 2);
+
+    let billed_part = replayed
+        .iter()
+        .find(|p| p.part.parent_msg_id == fresh_parent)
+        .expect("billed replay must use new_parent_msg_id");
+    assert_eq!(billed_part.charge.as_ref(), Some(&new_token));
+    let now = Utc::now();
+    assert!((now - billed_part.part.created_at).num_seconds().abs() < 10);
+    assert!(
+        billed_part.part.expires_at.unwrap() > now + ChronoDuration::minutes(55),
+        "expires_at must be shifted forward on replay"
+    );
+
+    let comp_part = replayed
+        .iter()
+        .find(|p| p.part.parent_msg_id == orig_parent_comp)
+        .expect("complimentary replay keeps original parent_msg_id");
+    assert_eq!(comp_part.charge, None);
+
+    log2.shutdown().await.unwrap();
+}
+
+#[test]
+fn h16_cluster_dlq_peek_replay_options_dedup_key_and_delete_10037() {
+    use crate::cluster::log::{
+        extract_dlq_replay_meta, is_no_message_found_delete_error, map_dlq_delete_result,
+        prepare_cluster_dlq_replay,
+    };
+    use crate::{ChargeToken, ClusterQueuePayload, DlqReplayMeta, ReplayDlqOptions};
+    use async_nats::jetstream::Error as JsError;
+    use async_nats::jetstream::stream::{DeleteMessageError, DeleteMessageErrorKind};
+
+    let orig_parent = Uuid::now_v7();
+    let fresh_parent = Uuid::now_v7();
+    let two_hours_ago = Utc::now() - ChronoDuration::hours(2);
+    let mut part = sample_part("smpp_01", 2, orig_parent, 3);
+    part.created_at = two_hours_ago;
+    part.expires_at = Some(two_hours_ago + ChronoDuration::hours(1));
+    part.traceparent = Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into());
+
+    let orig_token = ChargeToken {
+        uid: Uid::new("u_cluster").unwrap(),
+        lease_id: Uuid::now_v7(),
+        lease_seq: 10,
+        early: Money::from_micros(250_000),
+        late: Money::from_micros(750_000),
+        parts: 1,
+    };
+    let new_token = ChargeToken {
+        uid: Uid::new("u_cluster").unwrap(),
+        lease_id: Uuid::now_v7(),
+        lease_seq: 11,
+        early: Money::from_micros(400_000),
+        late: Money::from_micros(600_000),
+        parts: 1,
+    };
+
+    let base_payload = ClusterQueuePayload {
+        part,
+        charge: Some(orig_token.clone()),
+        dlr_origin: Some(sample_dlr_origin("smpp_01")),
+    };
+
+    // 1. peek_dlq metadata extraction
+    let meta = extract_dlq_replay_meta(&base_payload);
+    assert_eq!(
+        meta,
+        DlqReplayMeta {
+            cid: Cid::new("smpp_01").unwrap(),
+            part_no: 3,
+            charge: Some(orig_token.clone()),
+        }
+    );
+
+    // 2. Billed replay: fresh parent_msg_id & charge override, while Nats-Msg-Id stays keyed on
+    // immutable (seq, orig_parent, part_no).
+    let mut billed_payload = base_payload.clone();
+    let (subject, headers, encoded) = prepare_cluster_dlq_replay(
+        42,
+        &mut billed_payload,
+        ReplayDlqOptions {
+            new_parent_msg_id: Some(fresh_parent),
+            charge: Some(Some(new_token.clone())),
+            skip_early_charge_recovery: false,
+        },
+    );
+    assert_eq!(subject, "smsg.mt.smpp_01.2");
+    assert_eq!(
+        headers
+            .get("Nats-Msg-Id")
+            .map(async_nats::HeaderValue::as_str),
+        Some(format!("replay:42:{orig_parent}:3").as_str())
+    );
+    assert_eq!(
+        headers
+            .get("X-Smsg-Schema-Version")
+            .map(async_nats::HeaderValue::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        headers
+            .get("traceparent")
+            .map(async_nats::HeaderValue::as_str),
+        Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+    );
+    let decoded_billed = ClusterQueuePayload::decode_wire(&encoded).unwrap();
+    assert_eq!(decoded_billed.part.parent_msg_id, fresh_parent);
+    assert_eq!(decoded_billed.charge, Some(new_token));
+    assert!(
+        decoded_billed.part.expires_at.unwrap() > Utc::now() + ChronoDuration::minutes(55),
+        "cluster replay must refresh created_at and shift expires_at forward"
+    );
+
+    // 3. Complimentary replay: clears charge to None, keeps orig_parent, keeps immutable Nats-Msg-Id.
+    let mut comp_payload = base_payload.clone();
+    let (_sub, comp_headers, comp_encoded) = prepare_cluster_dlq_replay(
+        42,
+        &mut comp_payload,
+        ReplayDlqOptions {
+            new_parent_msg_id: None,
+            charge: Some(None),
+            skip_early_charge_recovery: true,
+        },
+    );
+    assert_eq!(
+        comp_headers
+            .get("Nats-Msg-Id")
+            .map(async_nats::HeaderValue::as_str),
+        Some(format!("replay:42:{orig_parent}:3").as_str())
+    );
+    let decoded_comp = ClusterQueuePayload::decode_wire(&comp_encoded).unwrap();
+    assert_eq!(decoded_comp.part.parent_msg_id, orig_parent);
+    assert_eq!(decoded_comp.charge, None);
+
+    // 4. Legacy replay: charge=None preserves stored charge.
+    let mut legacy_payload = base_payload;
+    let (_sub, _hdrs, legacy_encoded) = prepare_cluster_dlq_replay(
+        42,
+        &mut legacy_payload,
+        ReplayDlqOptions::legacy_complimentary(),
+    );
+    let decoded_legacy = ClusterQueuePayload::decode_wire(&legacy_encoded).unwrap();
+    assert_eq!(decoded_legacy.charge, Some(orig_token));
+
+    // 5. Post-publish delete_message(seq) 10037 (NO_MESSAGE_FOUND) is treated as Ok(true);
+    // other JetStream/transport errors still propagate Err.
+    let err_10037: JsError =
+        serde_json::from_str(r#"{"code":404,"err_code":10037,"description":"no message found"}"#)
+            .unwrap();
+    let delete_10037 = DeleteMessageError::new(DeleteMessageErrorKind::JetStream(err_10037));
+    assert!(is_no_message_found_delete_error(&delete_10037));
+    assert!(map_dlq_delete_result(42, Err(delete_10037)).unwrap());
+    assert!(map_dlq_delete_result(42, Ok(true)).unwrap());
+
+    let err_other: JsError = serde_json::from_str(
+        r#"{"code":500,"err_code":10057,"description":"stream message delete failed"}"#,
+    )
+    .unwrap();
+    let delete_other = DeleteMessageError::new(DeleteMessageErrorKind::JetStream(err_other));
+    assert!(!is_no_message_found_delete_error(&delete_other));
+    assert!(map_dlq_delete_result(42, Err(delete_other)).is_err());
+
+    let delete_timeout = DeleteMessageError::new(DeleteMessageErrorKind::TimedOut);
+    assert!(map_dlq_delete_result(42, Err(delete_timeout)).is_err());
+}

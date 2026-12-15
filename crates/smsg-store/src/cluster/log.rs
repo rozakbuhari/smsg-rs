@@ -1,8 +1,9 @@
 use crate::error::{StoreError, StoreResult};
 use crate::standalone::log::refresh_replayed_part_timestamps;
 use crate::traits::{
-    ArrivalSignal, ChargeToken, DlqEntry, DlrOrigin, EgressDisposition, EgressOutcome,
-    IngressEnvelope, LeasedPart, MessageLog, MtPart, PartitionKey, RecordId,
+    ArrivalSignal, ChargeToken, DlqEntry, DlqReplayMeta, DlrOrigin, EgressDisposition,
+    EgressOutcome, IngressEnvelope, LeasedPart, MessageLog, MtPart, PartitionKey, RecordId,
+    ReplayDlqOptions,
 };
 use crate::wire::{
     SCHEMA_VERSION_HEADER, SCHEMA_VERSION_V1, WireChargeToken, WireClusterMultipartEnvelope,
@@ -454,6 +455,30 @@ impl ClusterMessageLog {
             ps.rx.lock().close();
             ps.expanded.lock().clear();
         }
+    }
+
+    async fn load_dlq_payload(
+        &self,
+        id: &str,
+        op: &str,
+    ) -> StoreResult<Option<(u64, ClusterQueuePayload)>> {
+        let Ok(seq) = id.parse::<u64>() else {
+            return Ok(None);
+        };
+
+        let raw = match self.dlq_stream.get_raw_message(seq).await {
+            Ok(msg) => msg,
+            Err(err) if err.kind() == RawMessageErrorKind::NoMessageFound => return Ok(None),
+            Err(err) => {
+                return Err(StoreError::Nats(format!(
+                    "get DLQ message seq {seq} for {op}: {err}"
+                )));
+            }
+        };
+
+        check_schema_version_header(Some(&raw.headers), SCHEMA_VERSION_V1)?;
+        let payload = ClusterQueuePayload::decode_wire(&raw.payload)?;
+        Ok(Some((seq, payload)))
     }
 }
 
@@ -1546,44 +1571,19 @@ impl MessageLog for ClusterMessageLog {
         Ok(out)
     }
 
-    async fn replay_dlq(&self, id: &str) -> StoreResult<bool> {
-        let Ok(seq) = id.parse::<u64>() else {
+    async fn peek_dlq(&self, id: &str) -> StoreResult<Option<DlqReplayMeta>> {
+        Ok(self
+            .load_dlq_payload(id, "peek")
+            .await?
+            .map(|(_seq, payload)| extract_dlq_replay_meta(&payload)))
+    }
+
+    async fn replay_dlq_with_options(&self, id: &str, opts: ReplayDlqOptions) -> StoreResult<bool> {
+        let Some((seq, mut payload)) = self.load_dlq_payload(id, "replay").await? else {
             return Ok(false);
         };
 
-        let raw = match self.dlq_stream.get_raw_message(seq).await {
-            Ok(msg) => msg,
-            Err(err) if err.kind() == RawMessageErrorKind::NoMessageFound => return Ok(false),
-            Err(err) => {
-                return Err(StoreError::Nats(format!(
-                    "get DLQ message seq {seq} for replay: {err}"
-                )));
-            }
-        };
-
-        check_schema_version_header(Some(&raw.headers), SCHEMA_VERSION_V1)?;
-        let mut payload = ClusterQueuePayload::decode_wire(&raw.payload)?;
-
-        // Refresh `created_at` and shift `expires_at` so age/validity-expired messages
-        // do not immediately re-dead-letter when replayed.
-        refresh_replayed_part_timestamps(&mut payload.part);
-
-        let re_encoded = payload.encode_wire();
-
-        let safe_cid = sanitize_nats_token(payload.part.cid.as_str());
-        let subject = format!("smsg.mt.{safe_cid}.{}", payload.part.priority);
-        let mut headers = HeaderMap::new();
-        headers.insert(SCHEMA_VERSION_HEADER, SCHEMA_VERSION_V1);
-        headers.insert(
-            NATS_MSG_ID_HEADER,
-            format!(
-                "replay:{}:{}:{}",
-                seq, payload.part.parent_msg_id, payload.part.part_no
-            ),
-        );
-        if let Some(ref tp) = payload.part.traceparent {
-            headers.insert(TRACEPARENT_HEADER, tp.as_str());
-        }
+        let (subject, headers, re_encoded) = prepare_cluster_dlq_replay(seq, &mut payload, opts);
 
         let ack_fut = self
             .jetstream
@@ -1597,12 +1597,12 @@ impl MessageLog for ClusterMessageLog {
             .last_sequence
             .fetch_max(ack.sequence, Ordering::AcqRel);
 
-        self.dlq_stream
-            .delete_message(seq)
-            .await
-            .map_err(|e| StoreError::Nats(format!("delete replayed DLQ seq {seq}: {e}")))?;
+        if ack.duplicate {
+            let _ = self.dlq_stream.delete_message(seq).await;
+            return Ok(false);
+        }
 
-        Ok(true)
+        map_dlq_delete_result(seq, self.dlq_stream.delete_message(seq).await)
     }
 
     async fn purge_dlq(&self, cid: Option<&Cid>) -> StoreResult<u64> {
@@ -1622,5 +1622,71 @@ impl MessageLog for ClusterMessageLog {
                 .map_err(|e| StoreError::Nats(format!("purge DLQ: {e}")))?,
         };
         Ok(res.purged)
+    }
+}
+
+pub(crate) fn extract_dlq_replay_meta(payload: &ClusterQueuePayload) -> DlqReplayMeta {
+    DlqReplayMeta {
+        cid: payload.part.cid.clone(),
+        part_no: payload.part.part_no,
+        charge: payload.charge.clone(),
+    }
+}
+
+pub(crate) fn prepare_cluster_dlq_replay(
+    seq: u64,
+    payload: &mut ClusterQueuePayload,
+    opts: ReplayDlqOptions,
+) -> (String, HeaderMap, Vec<u8>) {
+    // Capture immutable parent_msg_id before overwriting so Nats-Msg-Id deduplicates concurrent
+    // replays of the same DLQ entry even when each caller mints a fresh parent_msg_id.
+    let orig_parent_msg_id = payload.part.parent_msg_id;
+
+    // Refresh `created_at` and shift `expires_at` so age/validity-expired messages
+    // do not immediately re-dead-letter when replayed.
+    refresh_replayed_part_timestamps(&mut payload.part);
+
+    if let Some(new_id) = opts.new_parent_msg_id {
+        payload.part.parent_msg_id = new_id;
+    }
+    if let Some(override_charge) = opts.charge {
+        payload.charge = override_charge;
+    }
+
+    let re_encoded = payload.encode_wire();
+
+    let safe_cid = sanitize_nats_token(payload.part.cid.as_str());
+    let subject = format!("smsg.mt.{safe_cid}.{}", payload.part.priority);
+    let mut headers = HeaderMap::new();
+    headers.insert(SCHEMA_VERSION_HEADER, SCHEMA_VERSION_V1);
+    headers.insert(
+        NATS_MSG_ID_HEADER,
+        format!("replay:{seq}:{orig_parent_msg_id}:{}", payload.part.part_no),
+    );
+    if let Some(ref tp) = payload.part.traceparent {
+        headers.insert(TRACEPARENT_HEADER, tp.as_str());
+    }
+
+    (subject, headers, re_encoded)
+}
+
+pub(crate) fn is_no_message_found_delete_error(err: &stream::DeleteMessageError) -> bool {
+    matches!(
+        err.kind(),
+        stream::DeleteMessageErrorKind::JetStream(js_err)
+            if js_err.error_code() == jetstream::ErrorCode::NO_MESSAGE_FOUND
+    )
+}
+
+pub(crate) fn map_dlq_delete_result(
+    seq: u64,
+    res: Result<bool, stream::DeleteMessageError>,
+) -> StoreResult<bool> {
+    match res {
+        Ok(_) => Ok(true),
+        Err(err) if is_no_message_found_delete_error(&err) => Ok(true),
+        Err(err) => Err(StoreError::Nats(format!(
+            "delete replayed DLQ seq {seq}: {err}"
+        ))),
     }
 }

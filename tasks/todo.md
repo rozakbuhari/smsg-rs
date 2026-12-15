@@ -67,15 +67,15 @@ Plan: [tasks/plan.md](plan.md) · Spec: [spec/SPEC-billing-and-cluster-ledger.md
 **Description:** Add `DlqReplayMeta { pub cid: Cid, pub part_no: u8, pub charge: Option<ChargeToken> }`, `ReplayDlqOptions`, `MessageLog::peek_dlq(&self, id: &str)`, and `MessageLog::replay_dlq_with_options(&self, id: &str, opts: ReplayDlqOptions)` to `crates/smsg-store/src/traits.rs` and `crates/smsg-store/src/backend.rs` (keeping `MessageLog::replay_dlq` delegating to legacy complimentary options for backward compatibility). Implement both methods on `StandaloneMessageLog` (`crates/smsg-store/src/standalone/log.rs`) and `ClusterMessageLog` (`crates/smsg-store/src/cluster/log.rs`) so callers can inspect the original `cid`, `part_no`, and `charge`, optionally replace `parent_msg_id` (fresh `settled_bills` dedup key), override `charge` (`Some(Some(new_token))` for billed replay, `Some(None)` for complimentary replay), and control `skip_early_charge_recovery` on standalone WAL. In `ClusterMessageLog::replay_dlq_with_options`, key `NATS_MSG_ID_HEADER` on immutable `(seq, orig_parent_msg_id, part_no)` (captured before overwriting `payload.part.parent_msg_id`), return `Ok(false)` when `ack.duplicate == true`, and treat a racing `10037` (`no message found`) on `dlq_stream.delete_message(seq)` after `ack.duplicate == false` as `Ok(true)`. Add TDD tests in `crates/smsg-store/src/tests.rs` (and cluster payload/dedup tests) verifying `peek_dlq`, billed vs complimentary replay options, fresh `parent_msg_id`, immutable NATS dedup ID, and standalone crash recovery behavior.
 
 **Acceptance criteria:**
-- [ ] `MessageLog::peek_dlq` returns `Ok(Some(DlqReplayMeta { cid, part_no, charge }))` for existing DLQ entries and `Ok(None)` for missing entries in both standalone and cluster implementations.
-- [ ] `StandaloneMessageLog::replay_dlq_with_options` applies `new_parent_msg_id`, `charge` override, and `skip_early_charge_recovery` (so billed replays emit uncheckpointed early/escrow charges on crash recovery while complimentary replays emit none and carry `charge = None`).
-- [ ] `ClusterMessageLog::replay_dlq_with_options` applies `new_parent_msg_id` and `charge` override to the replayed payload while keying `NATS_MSG_ID_HEADER` on immutable `(seq, orig_parent_msg_id, part_no)`, returning `Ok(false)` on `ack.duplicate == true`, and treating post-publish `10037` (`no message found`) on `delete_message(seq)` as `Ok(true)`.
-- [ ] Existing `standalone_replay_dlq_zeros_early_charge_and_refreshes_timestamps` and all other store tests continue to pass untouched.
+- [x] `MessageLog::peek_dlq` returns `Ok(Some(DlqReplayMeta { cid, part_no, charge }))` for existing DLQ entries and `Ok(None)` for missing entries in both standalone and cluster implementations.
+- [x] `StandaloneMessageLog::replay_dlq_with_options` applies `new_parent_msg_id`, `charge` override, and `skip_early_charge_recovery` (so billed replays emit uncheckpointed early/escrow charges on crash recovery while complimentary replays emit none and carry `charge = None`).
+- [x] `ClusterMessageLog::replay_dlq_with_options` applies `new_parent_msg_id` and `charge` override to the replayed payload while keying `NATS_MSG_ID_HEADER` on immutable `(seq, orig_parent_msg_id, part_no)`, returning `Ok(false)` on `ack.duplicate == true`, and treating post-publish `10037` (`no message found`) on `delete_message(seq)` as `Ok(true)`.
+- [x] Existing `standalone_replay_dlq_zeros_early_charge_and_refreshes_timestamps` and all other store tests continue to pass untouched.
 
 **Verification:**
-- [ ] Tests pass: `cargo nextest run -p smsg-store`
-- [ ] Lint clean: `cargo clippy -p smsg-store --all-targets -- -D warnings`
-- [ ] Task gate passes: `node scripts/verify.mjs task`
+- [x] Tests pass: `cargo nextest run -p smsg-store`
+- [x] Lint clean: `cargo clippy -p smsg-store --all-targets -- -D warnings`
+- [x] Task gate passes: `node scripts/verify.mjs task`
 
 **Dependencies:** None
 

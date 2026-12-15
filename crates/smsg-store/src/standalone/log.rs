@@ -1,8 +1,9 @@
 use crate::error::{StoreError, StoreResult};
 use crate::standalone::ledger::UserCheckpointWatermark;
 use crate::traits::{
-    BillingEvent, ChargeToken, DlqEntry, DlrOrigin, EgressDisposition, EgressOutcome,
-    IngressEnvelope, LeasedPart, MessageLog, MtPart, PartitionKey, RecordId,
+    BillingEvent, ChargeToken, DlqEntry, DlqReplayMeta, DlrOrigin, EgressDisposition,
+    EgressOutcome, IngressEnvelope, LeasedPart, MessageLog, MtPart, PartitionKey, RecordId,
+    ReplayDlqOptions,
 };
 use crate::wire::{
     WireDlqRecord, WireIngressEnvelope, WireLateBill, WireTerminalAck, WireTerminalDeadLetter,
@@ -865,6 +866,24 @@ impl StandaloneMessageLog {
         .map_err(|_| StoreError::ChannelClosed)?;
         reply_rx.await.map_err(|_| StoreError::ChannelClosed)?
     }
+
+    async fn lookup_dlq_record(
+        &self,
+        id: &str,
+        op: &'static str,
+    ) -> StoreResult<Option<StoredDlqRecord>> {
+        let shared = self.shared.clone();
+        let key_bytes = id.as_bytes().to_vec();
+        tokio::task::spawn_blocking(move || -> StoreResult<Option<StoredDlqRecord>> {
+            shared
+                .dlq
+                .get(&key_bytes)?
+                .map(|raw| StoredDlqRecord::decode(&raw))
+                .transpose()
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("{op} lookup join error: {e}")))?
+    }
 }
 
 impl Drop for StandaloneMessageLog {
@@ -1059,37 +1078,41 @@ impl MessageLog for StandaloneMessageLog {
         .map_err(|e| StoreError::Internal(format!("list_dlq join error: {e}")))?
     }
 
-    async fn replay_dlq(&self, id: &str) -> StoreResult<bool> {
+    async fn peek_dlq(&self, id: &str) -> StoreResult<Option<DlqReplayMeta>> {
         let _guard = self.shared.dlq_op_lock.lock().await;
-        let shared = self.shared.clone();
-        let key_bytes = id.as_bytes().to_vec();
-        let found: Option<StoredDlqRecord> =
-            tokio::task::spawn_blocking(move || -> StoreResult<Option<StoredDlqRecord>> {
-                match shared.dlq.get(&key_bytes)? {
-                    Some(raw) => {
-                        let rec = StoredDlqRecord::decode(&raw)?;
-                        Ok(Some(rec))
-                    }
-                    None => Ok(None),
-                }
-            })
-            .await
-            .map_err(|e| StoreError::Internal(format!("replay_dlq lookup join error: {e}")))??;
+        Ok(self
+            .lookup_dlq_record(id, "peek_dlq")
+            .await?
+            .map(|rec| DlqReplayMeta {
+                cid: rec.entry.cid,
+                part_no: rec.part.part_no,
+                charge: rec.charge,
+            }))
+    }
 
-        let Some(mut rec) = found else {
+    async fn replay_dlq_with_options(&self, id: &str, opts: ReplayDlqOptions) -> StoreResult<bool> {
+        let _guard = self.shared.dlq_op_lock.lock().await;
+        let Some(mut rec) = self.lookup_dlq_record(id, "replay_dlq").await? else {
             return Ok(false);
         };
 
         // Refresh timestamps so age/validity-expired messages do not immediately re-dead-letter.
         refresh_replayed_part_timestamps(&mut rec.part);
 
-        // Zero out upfront early balance & parts count so crash recovery will NEVER double-charge
-        // early quota on a replayed DLQ message (while preserving `uid` and any deferred `late` charge).
-        let replay_charge = rec.charge.map(|mut c| {
-            c.early = Money::ZERO;
-            c.parts = 0;
-            c
-        });
+        if let Some(new_id) = opts.new_parent_msg_id {
+            rec.part.parent_msg_id = new_id;
+        }
+
+        let replay_charge = match opts.charge {
+            Some(override_charge) => override_charge,
+            None => rec.charge.map(|mut c| {
+                // Legacy complimentary behavior: zero upfront early balance & parts count so crash
+                // recovery never double-charges early quota while preserving `uid` & `late`.
+                c.early = Money::ZERO;
+                c.parts = 0;
+                c
+            }),
+        };
 
         let env = IngressEnvelope {
             parent_msg_id: rec.part.parent_msg_id,
@@ -1097,7 +1120,8 @@ impl MessageLog for StandaloneMessageLog {
             charge: replay_charge,
             dlr_origin: rec.dlr_origin,
         };
-        self.append_ingress_with_options(env, true).await?;
+        self.append_ingress_with_options(env, opts.skip_early_charge_recovery)
+            .await?;
 
         let shared = self.shared.clone();
         let key_bytes = id.as_bytes().to_vec();
