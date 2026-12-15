@@ -4882,3 +4882,407 @@ fn c3_decode_and_compute_pg_sms_count_unit() {
         Some(-3)
     );
 }
+
+#[tokio::test]
+async fn h23_pg_migration_0004_and_negative_adjust_revokes_peer_leases() {
+    use crate::ClusterLedger;
+
+    let Some(pg) = connect_test_pg().await else {
+        return;
+    };
+    let pool = pg.pool.clone();
+    let suffix = Uuid::now_v7().simple().to_string();
+    let tag = &suffix[suffix.len() - 6..];
+
+    let admin = ClusterLedger::new(
+        pool.clone(),
+        CompactString::from(format!("h23-admin-{tag}")),
+        Money::from_micros(1_000_000),
+        Duration::from_secs(30),
+    )
+    .await
+    .expect("init admin ClusterLedger");
+
+    // 1. Migration 0004_credit_leases_uid_index.sql must create idx_credit_leases_uid on credit_leases(uid).
+    let idx_def: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes
+         WHERE tablename = 'credit_leases' AND indexname = 'idx_credit_leases_uid'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert!(
+        idx_def
+            .as_deref()
+            .is_some_and(|d| d.contains("credit_leases") && d.contains("(uid)")),
+        "expected idx_credit_leases_uid index on credit_leases(uid), got: {idx_def:?}"
+    );
+
+    // 2. Peer B holds 1000 leased SMS while user_quotas.sms_count == 0; Admin calls AdjustSmsCount(-500).
+    let uid_sms = Uid::new(format!("h23s_{tag}")).unwrap();
+    admin
+        .ensure_user(
+            &uid_sms,
+            &MtQuotas {
+                balance: None,
+                submit_sm_count: Some(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let peer_b = ClusterLedger::new(
+        pool.clone(),
+        CompactString::from(format!("h23-peer-b-{tag}")),
+        Money::from_micros(1_000_000),
+        Duration::from_secs(30),
+    )
+    .await
+    .expect("init peer B ClusterLedger");
+
+    // Seed a 1000-SMS lease held by Peer B (user_quotas.sms_count == 0).
+    let peer_lease_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO credit_leases
+            (lease_id, node_id, uid, granted_balance, spent_balance, granted_sms, spent_sms, expires_at)
+         VALUES ($1, $2, $3, 0, 0, 1000, 0, now() + INTERVAL '30 seconds')",
+    )
+    .bind(peer_lease_id)
+    .bind(format!("h23-peer-b-{tag}"))
+    .bind(uid_sms.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let after_neg_sms = admin
+        .apply_quota_change(&uid_sms, QuotaOp::AdjustSmsCount(-500))
+        .await
+        .unwrap();
+    assert_eq!(
+        after_neg_sms.submit_sm_count,
+        Some(500),
+        "AdjustSmsCount(-500) must revoke Peer B's 1000-SMS lease and reduce total SMS to 500"
+    );
+    assert_eq!(
+        pg_quota_tuple(&pool, uid_sms.as_str()).await.2,
+        Some(500),
+        "user_quotas.sms_count must equal 500 after revoking peer lease and applying -500"
+    );
+    let remaining_leases: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM credit_leases WHERE uid = $1")
+            .bind(uid_sms.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        remaining_leases, 0,
+        "peer lease must be deleted on negative AdjustSmsCount"
+    );
+
+    // Positive AdjustSmsCount must NOT revoke peer leases.
+    sqlx::query(
+        "INSERT INTO credit_leases
+            (lease_id, node_id, uid, granted_balance, spent_balance, granted_sms, spent_sms, expires_at)
+         VALUES ($1, $2, $3, 0, 0, 200, 0, now() + INTERVAL '30 seconds')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(format!("h23-peer-b-{tag}"))
+    .bind(uid_sms.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let after_pos_sms = admin
+        .apply_quota_change(&uid_sms, QuotaOp::AdjustSmsCount(100))
+        .await
+        .unwrap();
+    assert_eq!(after_pos_sms.submit_sm_count, Some(800));
+    let kept_leases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM credit_leases WHERE uid = $1")
+        .bind(uid_sms.as_str())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        kept_leases, 1,
+        "positive AdjustSmsCount must preserve existing peer leases"
+    );
+
+    // 3. Negative AdjustBalance revokes peer leases (returning both unspent balance and unspent SMS).
+    let uid_bal = Uid::new(format!("h23b_{tag}")).unwrap();
+    admin
+        .ensure_user(
+            &uid_bal,
+            &MtQuotas {
+                balance: Some(Money::ZERO),
+                submit_sm_count: Some(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO credit_leases
+            (lease_id, node_id, uid, granted_balance, spent_balance, granted_sms, spent_sms, expires_at)
+         VALUES ($1, $2, $3, 5000000, 1000000, 1000, 10, now() + INTERVAL '30 seconds')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(format!("h23-peer-b-{tag}"))
+    .bind(uid_bal.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let after_neg_bal = admin
+        .apply_quota_change(
+            &uid_bal,
+            QuotaOp::AdjustBalance(Money::from_micros(-2_000_000)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_neg_bal.balance,
+        Some(Money::from_micros(2_000_000)),
+        "negative AdjustBalance must return unspent peer lease balance before subtracting"
+    );
+    assert_eq!(
+        after_neg_bal.submit_sm_count,
+        Some(990),
+        "negative AdjustBalance must preserve unspent peer lease SMS when revoking lease"
+    );
+    assert_eq!(
+        pg_quota_tuple(&pool, uid_bal.as_str()).await,
+        (Some(2_000_000), 0, Some(990))
+    );
+    let bal_leases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM credit_leases WHERE uid = $1")
+        .bind(uid_bal.as_str())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(bal_leases, 0);
+
+    // Ensure peer_b stays alive until end of test (and verify release_all_leases succeeds cleanly).
+    peer_b.release_all_leases().await.unwrap();
+}
+
+#[test]
+fn h23_pg_migration_0004_defines_credit_leases_uid_index() {
+    let initial_sql = include_str!("../migrations/postgres/0001_initial.sql");
+    assert!(
+        initial_sql.contains("CREATE TABLE IF NOT EXISTS credit_leases"),
+        "0001_initial.sql must define credit_leases table"
+    );
+
+    let migration_0004 = include_str!("../migrations/postgres/0004_credit_leases_uid_index.sql");
+    let normalized = migration_0004
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    assert!(
+        normalized
+            .contains("create index if not exists idx_credit_leases_uid on credit_leases (uid)")
+            || normalized.contains("create index idx_credit_leases_uid on credit_leases (uid)"),
+        "0004 migration must create idx_credit_leases_uid on credit_leases (uid), got: {migration_0004}"
+    );
+}
+
+#[test]
+fn h23_peer_lease_revocation_predicates_unit() {
+    use crate::cluster::ledger::{peer_lease_refund_amounts, should_revoke_peer_leases};
+
+    assert!(should_revoke_peer_leases(&QuotaOp::SetBalance(None)));
+    assert!(should_revoke_peer_leases(&QuotaOp::SetBalance(Some(
+        Money::from_micros(500)
+    ))));
+    assert!(should_revoke_peer_leases(&QuotaOp::SetSmsCount(None)));
+    assert!(should_revoke_peer_leases(&QuotaOp::SetSmsCount(Some(10))));
+    assert!(should_revoke_peer_leases(&QuotaOp::AdjustSmsCount(-1)));
+    assert!(should_revoke_peer_leases(&QuotaOp::AdjustSmsCount(-500)));
+    assert!(!should_revoke_peer_leases(&QuotaOp::AdjustSmsCount(0)));
+    assert!(!should_revoke_peer_leases(&QuotaOp::AdjustSmsCount(100)));
+    assert!(should_revoke_peer_leases(&QuotaOp::AdjustBalance(
+        Money::from_micros(-1)
+    )));
+    assert!(!should_revoke_peer_leases(&QuotaOp::AdjustBalance(
+        Money::ZERO
+    )));
+    assert!(!should_revoke_peer_leases(&QuotaOp::AdjustBalance(
+        Money::from_micros(100)
+    )));
+    assert!(!should_revoke_peer_leases(&QuotaOp::SetEarlyPercent(Some(
+        50
+    ))));
+    assert!(!should_revoke_peer_leases(&QuotaOp::SetHttpThroughput(
+        Some(10.0)
+    )));
+    assert!(!should_revoke_peer_leases(&QuotaOp::SetSmppsThroughput(
+        Some(10.0)
+    )));
+
+    assert_eq!(
+        peer_lease_refund_amounts(&QuotaOp::SetBalance(Some(Money::ZERO)), 500, 100, 20, 5),
+        (0, 15)
+    );
+    assert_eq!(
+        peer_lease_refund_amounts(&QuotaOp::SetSmsCount(Some(0)), 500, 100, 20, 5),
+        (400, 0)
+    );
+    assert_eq!(
+        peer_lease_refund_amounts(&QuotaOp::AdjustSmsCount(-500), 500, 100, 20, 5),
+        (400, 15)
+    );
+    assert_eq!(
+        peer_lease_refund_amounts(
+            &QuotaOp::AdjustBalance(Money::from_micros(-100)),
+            100,
+            350,
+            10,
+            15
+        ),
+        (-250, -5)
+    );
+}
+
+#[tokio::test]
+async fn h23_cluster_ledger_concurrent_pg_ops_zero_deadlocks() {
+    use crate::ClusterLedger;
+    use std::sync::Arc;
+
+    let Some(pg) = connect_test_pg().await else {
+        return;
+    };
+    let pool = pg.pool.clone();
+    let suffix = Uuid::now_v7().simple().to_string();
+    let tag = &suffix[suffix.len() - 6..];
+
+    let node_a = Arc::new(
+        ClusterLedger::new(
+            pool.clone(),
+            CompactString::from(format!("h23-ca-{tag}")),
+            Money::from_micros(500_000),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("init node_a"),
+    );
+    let node_b = Arc::new(
+        ClusterLedger::new(
+            pool.clone(),
+            CompactString::from(format!("h23-cb-{tag}")),
+            Money::from_micros(500_000),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("init node_b"),
+    );
+
+    let uids: Vec<Uid> = (0..4)
+        .map(|i| Uid::new(format!("h23cu{i}_{tag}")).unwrap())
+        .collect();
+    let initial = MtQuotas {
+        balance: Some(Money::from_micros(100_000_000)),
+        submit_sm_count: Some(100_000),
+        ..Default::default()
+    };
+    for uid in &uids {
+        node_a.ensure_user(uid, &initial).await.unwrap();
+        node_b.sync_user(uid, &initial).await.unwrap();
+    }
+
+    let spec = ChargeSpec {
+        required_balance: Money::from_micros(15_000),
+        early_charge: Money::from_micros(10_000),
+        late_charge: Money::from_micros(5_000),
+        sms_count: 1,
+        parts: 1,
+    };
+
+    let mut set = tokio::task::JoinSet::new();
+
+    // Concurrent charge + flush on node_a and node_b (one forward, one reverse uid order).
+    for (ledger, reverse) in [(Arc::clone(&node_a), false), (Arc::clone(&node_b), true)] {
+        let uids_c = uids.clone();
+        set.spawn(async move {
+            for round in 0..20 {
+                let iter: Box<dyn Iterator<Item = &Uid> + Send> = if reverse {
+                    Box::new(uids_c.iter().rev())
+                } else {
+                    Box::new(uids_c.iter())
+                };
+                for uid in iter {
+                    let _ = ledger
+                        .charge_slow(uid, &spec)
+                        .await
+                        .expect("charge_slow must not deadlock");
+                }
+                if round % 2 == 0 {
+                    ledger
+                        .flush_and_renew_leases()
+                        .await
+                        .expect("flush_and_renew_leases must not deadlock");
+                } else {
+                    ledger
+                        .release_all_leases()
+                        .await
+                        .expect("release_all_leases must not deadlock");
+                }
+            }
+        });
+    }
+
+    // Concurrent reaper forcing short-lived expiry races.
+    {
+        let ledger = Arc::clone(&node_a);
+        let pool_c = pool.clone();
+        let uids_c = uids.clone();
+        set.spawn(async move {
+            for _ in 0..20 {
+                let _ = sqlx::query(
+                    "UPDATE credit_leases
+                     SET expires_at = now() - INTERVAL '1 second'
+                     WHERE uid = ANY($1)",
+                )
+                .bind(
+                    uids_c
+                        .iter()
+                        .map(|u| u.as_str().to_owned())
+                        .collect::<Vec<_>>(),
+                )
+                .execute(&pool_c)
+                .await;
+                ledger
+                    .reap_expired_leases()
+                    .await
+                    .expect("reap_expired_leases must not deadlock");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+    }
+
+    // Concurrent admin quota changes (including SetBalance / AdjustSmsCount / AdjustBalance) in reverse order.
+    {
+        let ledger = Arc::clone(&node_b);
+        let uids_c = uids.clone();
+        set.spawn(async move {
+            for round in 0..20 {
+                for uid in uids_c.iter().rev() {
+                    let op = match round % 6 {
+                        0 => QuotaOp::AdjustSmsCount(-1),
+                        1 => QuotaOp::AdjustBalance(Money::from_micros(-1_000)),
+                        2 => QuotaOp::AdjustSmsCount(5),
+                        3 => QuotaOp::SetSmsCount(Some(100_000)),
+                        4 => QuotaOp::SetBalance(Some(Money::from_micros(100_000_000))),
+                        _ => QuotaOp::SetEarlyPercent(Some(50)),
+                    };
+                    ledger
+                        .apply_quota_change(uid, op)
+                        .await
+                        .expect("apply_quota_change must not deadlock");
+                }
+            }
+        });
+    }
+
+    while let Some(res) = set.join_next().await {
+        res.expect("concurrent PG ledger task panicked");
+    }
+}

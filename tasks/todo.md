@@ -34,15 +34,15 @@ Plan: [tasks/plan.md](plan.md) · Spec: [spec/SPEC-billing-and-cluster-ledger.md
 **Description:** Add numbered PostgreSQL migration `crates/smsg-store/migrations/postgres/0004_credit_leases_uid_index.sql` creating `idx_credit_leases_uid ON credit_leases (uid)`. In `crates/smsg-store/src/cluster/ledger.rs`, add `lock_user_quota_tx` (`SELECT 1 FROM user_quotas WHERE uid = $1 FOR UPDATE`) and enforce the strict global lock order `user_quotas` (`uid ASC`) → `credit_leases` (`lease_id ASC`) across `flush_and_renew_leases` (preserving post-commit `PendingLeaseClear` on `rows_affected == 0`), `charge_slow`, `sync_user`, `reap_expired_leases` (per-`uid` transactions), `release_all_leases` (per-`uid` transactions in `uid ASC` order), and `apply_quota_change`. Extend `apply_quota_change` to revoke peer `credit_leases` (returning both unspent balance and unspent SMS to `user_quotas` first) when `op` is a negative `QuotaOp::AdjustSmsCount(delta)` or negative `QuotaOp::AdjustBalance(delta)`. Add unit tests for the `0004` migration and peer-lease revocation predicates plus live PG concurrency/deadlock and `AdjustSmsCount(-delta)` peer-lease tests in `crates/smsg-store/src/tests.rs` (`SMSG_TEST_POSTGRES_URL` / ephemeral Docker `postgres:17-alpine`) and `crates/smsg-engine/tests/cluster_ha_and_chaos.rs`.
 
 **Acceptance criteria:**
-- [ ] `crates/smsg-store/migrations/postgres/0004_credit_leases_uid_index.sql` creates `idx_credit_leases_uid ON credit_leases (uid)` and is verified by a unit test.
-- [ ] Every `ClusterLedger` transaction that touches both `user_quotas` and `credit_leases` locks `user_quotas` (`uid ASC`) before `credit_leases` (`lease_id ASC`), with `reap_expired_leases` and `release_all_leases` running per-`uid` transactions in ascending `uid` order.
-- [ ] `apply_quota_change` revokes peer `credit_leases` and returns their unspent balance & SMS to `user_quotas` before applying negative `AdjustSmsCount(delta)` or negative `AdjustBalance(delta)`.
-- [ ] Live PG tests (both in `crates/smsg-store/src/tests.rs` via `SMSG_TEST_POSTGRES_URL` / ephemeral Docker `postgres:17-alpine` and CI Docker-backed in `crates/smsg-engine/tests/cluster_ha_and_chaos.rs`) verify zero deadlocks under concurrent lease operations, unflushed-spend/negative-refund reconciliation, and exact SMS/balance reduction when a peer holds a lease.
+- [x] `crates/smsg-store/migrations/postgres/0004_credit_leases_uid_index.sql` creates `idx_credit_leases_uid ON credit_leases (uid)` and is verified by a unit test.
+- [x] Every `ClusterLedger` transaction that touches both `user_quotas` and `credit_leases` locks `user_quotas` (`uid ASC`) before `credit_leases` (`lease_id ASC`), with `reap_expired_leases` and `release_all_leases` running per-`uid` transactions in ascending `uid` order.
+- [x] `apply_quota_change` revokes peer `credit_leases` and returns their unspent balance & SMS to `user_quotas` before applying negative `AdjustSmsCount(delta)` or negative `AdjustBalance(delta)`.
+- [x] Live PG tests (both in `crates/smsg-store/src/tests.rs` via `SMSG_TEST_POSTGRES_URL` / ephemeral Docker `postgres:17-alpine` and CI Docker-backed in `crates/smsg-engine/tests/cluster_ha_and_chaos.rs`) verify zero deadlocks under concurrent lease operations, unflushed-spend/negative-refund reconciliation, and exact SMS/balance reduction when a peer holds a lease.
 
 **Verification:**
-- [ ] Tests pass: `cargo nextest run -p smsg-store`
-- [ ] Lint clean: `cargo clippy -p smsg-store --all-targets -- -D warnings`
-- [ ] Task gate passes: `node scripts/verify.mjs task`
+- [x] Tests pass: `cargo nextest run -p smsg-store`
+- [x] Lint clean: `cargo clippy -p smsg-store --all-targets -- -D warnings`
+- [x] Task gate passes: `node scripts/verify.mjs task`
 
 **Dependencies:** Task 1
 

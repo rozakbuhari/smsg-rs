@@ -9,7 +9,7 @@ use compact_str::CompactString;
 use parking_lot::{Mutex, RwLock};
 use smsg_core::{GatewayError, Money, MtQuotas, Uid};
 use sqlx::{PgPool, Row};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
@@ -318,13 +318,6 @@ impl ClusterLedger {
         let _guard = self.lease_lock.lock().await;
         let mut tx = self.pool.begin().await?;
 
-        let existing_local = self.users.read().get(uid).cloned();
-        let pending_clear = if let Some(ref existing) = existing_local {
-            return_existing_local_lease_tx(&mut tx, existing, uid).await?
-        } else {
-            None
-        };
-
         sqlx::query(
             "INSERT INTO user_quotas
                 (uid, balance_micros, sms_count, early_percent, http_throughput, smpps_throughput)
@@ -343,6 +336,15 @@ impl ClusterLedger {
         .bind(initial.smpps_throughput)
         .execute(&mut *tx)
         .await?;
+
+        lock_user_quota_tx(&mut tx, uid.as_str()).await?;
+
+        let existing_local = self.users.read().get(uid).cloned();
+        let pending_clear = if let Some(ref existing) = existing_local {
+            return_existing_local_lease_tx(&mut tx, existing, uid).await?
+        } else {
+            None
+        };
 
         let authoritative = fetch_cluster_quotas_tx(&mut tx, uid.as_str())
             .await?
@@ -364,12 +366,13 @@ impl ClusterLedger {
     /// any unflushed spend against `user_quotas`.
     pub async fn flush_and_renew_leases(&self) -> StoreResult<()> {
         let _guard = self.lease_lock.lock().await;
-        let entries: Vec<(Uid, Arc<LocalUserLease>)> = self
+        let mut entries: Vec<(Uid, Arc<LocalUserLease>)> = self
             .users
             .read()
             .iter()
             .map(|(uid, lease)| (uid.clone(), Arc::clone(lease)))
             .collect();
+        entries.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
 
         let ttl_secs = self.credit_lease_ttl.as_secs().max(1) as f64;
 
@@ -388,6 +391,7 @@ impl ClusterLedger {
 
             let tx_res: StoreResult<FlushLeaseOutcome> = async {
                 let mut tx = self.pool.begin().await?;
+                lock_user_quota_tx(&mut tx, uid.as_str()).await?;
                 let res = sqlx::query(
                     "UPDATE credit_leases
                      SET granted_balance = granted_balance - $5,
@@ -506,42 +510,58 @@ impl ClusterLedger {
     }
 
     /// Atomically reaps expired `credit_leases` (`expires_at < now()`, `FOR UPDATE SKIP LOCKED`),
-    /// returns `(granted - spent)` back to `user_quotas`, and deletes the expired lease rows.
+    /// processing each user in a short dedicated transaction in ascending `uid` order (`user_quotas`
+    /// locked before `credit_leases` ordered by `lease_id ASC`), returning `(granted - spent)`
+    /// back to `user_quotas`, and deleting the expired lease rows.
     pub async fn reap_expired_leases(&self) -> StoreResult<usize> {
-        let mut tx = self.pool.begin().await?;
-        let rows = sqlx::query(
-            "SELECT lease_id, uid, granted_balance, spent_balance, granted_sms, spent_sms
+        let expired_uids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT uid
              FROM credit_leases
              WHERE expires_at < now()
-             FOR UPDATE SKIP LOCKED",
+             ORDER BY uid ASC",
         )
-        .fetch_all(&mut *tx)
+        .fetch_all(&self.pool)
         .await?;
 
         let mut reaped = 0usize;
-        for row in rows {
-            let lease_id: Uuid = row.try_get(0)?;
-            let uid: String = row.try_get(1)?;
-            let granted_bal: i64 = row.try_get(2)?;
-            let spent_bal: i64 = row.try_get(3)?;
-            let granted_sms: i64 = row.try_get(4)?;
-            let spent_sms: i64 = row.try_get(5)?;
+        for uid in expired_uids {
+            let mut tx = self.pool.begin().await?;
+            lock_user_quota_tx(&mut tx, &uid).await?;
+            let rows = sqlx::query(
+                "SELECT lease_id, granted_balance, spent_balance, granted_sms, spent_sms
+                 FROM credit_leases
+                 WHERE uid = $1 AND expires_at < now()
+                 ORDER BY lease_id ASC
+                 FOR UPDATE SKIP LOCKED",
+            )
+            .bind(&uid)
+            .fetch_all(&mut *tx)
+            .await?;
 
-            let refund_bal = granted_bal.saturating_sub(spent_bal);
-            let refund_sms = granted_sms.saturating_sub(spent_sms);
+            for row in rows {
+                let lease_id: Uuid = row.try_get(0)?;
+                let granted_bal: i64 = row.try_get(1)?;
+                let spent_bal: i64 = row.try_get(2)?;
+                let granted_sms: i64 = row.try_get(3)?;
+                let spent_sms: i64 = row.try_get(4)?;
 
-            if refund_bal != 0 || refund_sms != 0 {
-                refund_user_quotas_tx(&mut tx, &uid, refund_bal, 0, refund_sms).await?;
+                let refund_bal = granted_bal.saturating_sub(spent_bal);
+                let refund_sms = granted_sms.saturating_sub(spent_sms);
+
+                if refund_bal != 0 || refund_sms != 0 {
+                    refund_user_quotas_tx(&mut tx, &uid, refund_bal, 0, refund_sms).await?;
+                }
+
+                sqlx::query("DELETE FROM credit_leases WHERE lease_id = $1")
+                    .bind(lease_id)
+                    .execute(&mut *tx)
+                    .await?;
+                reaped += 1;
             }
 
-            sqlx::query("DELETE FROM credit_leases WHERE lease_id = $1")
-                .bind(lease_id)
-                .execute(&mut *tx)
-                .await?;
-            reaped += 1;
+            tx.commit().await?;
         }
 
-        tx.commit().await?;
         Ok(reaped)
     }
 
@@ -576,62 +596,85 @@ impl ClusterLedger {
     }
 
     /// Flushes local `spent` deltas, returns all unspent `(granted - spent)` back to `user_quotas`,
-    /// and deletes this node's `credit_leases` rows cleanly on graceful shutdown. Local lease
-    /// state is only cleared AFTER `tx.commit()` succeeds.
+    /// and deletes this node's `credit_leases` rows cleanly on graceful shutdown in ascending `uid`
+    /// order (`user_quotas` locked before `credit_leases`). Local lease state is only cleared AFTER
+    /// its per-`uid` `tx.commit()` succeeds.
     pub async fn release_all_leases(&self) -> StoreResult<()> {
         let _guard = self.lease_lock.lock().await;
 
-        let entries: Vec<(Uid, Arc<LocalUserLease>)> = self
-            .users
-            .read()
-            .iter()
-            .map(|(uid, entry)| (uid.clone(), Arc::clone(entry)))
-            .collect();
-
-        let mut tx = self.pool.begin().await?;
-        let mut pending_clears: Vec<PendingLeaseClear> = Vec::new();
-
-        for (uid, entry) in &entries {
-            if let Some(clear) = return_existing_local_lease_tx(&mut tx, entry, uid).await? {
-                pending_clears.push(clear);
+        let mut uid_map: BTreeMap<String, Option<(Uid, Arc<LocalUserLease>)>> = BTreeMap::new();
+        {
+            let users = self.users.read();
+            for (uid, entry) in users.iter() {
+                uid_map.insert(
+                    uid.as_str().to_owned(),
+                    Some((uid.clone(), Arc::clone(entry))),
+                );
             }
         }
 
-        // Also clean up any remaining rows owned by this node_id.
-        let orphan_rows = sqlx::query(
-            "SELECT lease_id, uid, granted_balance, spent_balance, granted_sms, spent_sms
+        let orphan_uids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT uid
              FROM credit_leases
              WHERE node_id = $1
-             FOR UPDATE",
+             ORDER BY uid ASC",
         )
         .bind(self.node_id.as_str())
-        .fetch_all(&mut *tx)
+        .fetch_all(&self.pool)
         .await?;
 
-        for row in orphan_rows {
-            let lease_id: Uuid = row.try_get(0)?;
-            let uid: String = row.try_get(1)?;
-            let granted_bal: i64 = row.try_get(2)?;
-            let spent_bal: i64 = row.try_get(3)?;
-            let granted_sms: i64 = row.try_get(4)?;
-            let spent_sms: i64 = row.try_get(5)?;
+        for orphan_uid in orphan_uids {
+            uid_map.entry(orphan_uid).or_insert(None);
+        }
 
-            let refund_bal = granted_bal.saturating_sub(spent_bal);
-            let refund_sms = granted_sms.saturating_sub(spent_sms);
-            if refund_bal != 0 || refund_sms != 0 {
-                refund_user_quotas_tx(&mut tx, &uid, refund_bal, 0, refund_sms).await?;
+        for (uid_str, local_opt) in uid_map {
+            let mut tx = self.pool.begin().await?;
+            lock_user_quota_tx(&mut tx, &uid_str).await?;
+
+            let pending_clear = if let Some((ref uid, ref entry)) = local_opt {
+                return_existing_local_lease_tx(&mut tx, entry, uid).await?
+            } else {
+                None
+            };
+
+            // Also clean up any remaining orphan rows owned by this node_id for `uid_str`.
+            let orphan_rows = sqlx::query(
+                "SELECT lease_id, granted_balance, spent_balance, granted_sms, spent_sms
+                 FROM credit_leases
+                 WHERE node_id = $1 AND uid = $2
+                 ORDER BY lease_id ASC
+                 FOR UPDATE",
+            )
+            .bind(self.node_id.as_str())
+            .bind(&uid_str)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            for row in orphan_rows {
+                let lease_id: Uuid = row.try_get(0)?;
+                let granted_bal: i64 = row.try_get(1)?;
+                let spent_bal: i64 = row.try_get(2)?;
+                let granted_sms: i64 = row.try_get(3)?;
+                let spent_sms: i64 = row.try_get(4)?;
+
+                let refund_bal = granted_bal.saturating_sub(spent_bal);
+                let refund_sms = granted_sms.saturating_sub(spent_sms);
+                if refund_bal != 0 || refund_sms != 0 {
+                    refund_user_quotas_tx(&mut tx, &uid_str, refund_bal, 0, refund_sms).await?;
+                }
+                sqlx::query("DELETE FROM credit_leases WHERE lease_id = $1")
+                    .bind(lease_id)
+                    .execute(&mut *tx)
+                    .await?;
             }
-            sqlx::query("DELETE FROM credit_leases WHERE lease_id = $1")
-                .bind(lease_id)
-                .execute(&mut *tx)
-                .await?;
+
+            tx.commit().await?;
+
+            if let Some(clear) = pending_clear {
+                clear.commit();
+            }
         }
 
-        tx.commit().await?;
-
-        for clear in pending_clears {
-            clear.commit();
-        }
         Ok(())
     }
 
@@ -646,6 +689,17 @@ impl ClusterLedger {
             .or_insert_with(|| Arc::new(LocalUserLease::new(quotas)))
             .clone()
     }
+}
+
+async fn lock_user_quota_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    uid: &str,
+) -> StoreResult<()> {
+    sqlx::query("SELECT 1 FROM user_quotas WHERE uid = $1 FOR UPDATE")
+        .bind(uid)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 async fn refund_user_quotas_tx(
@@ -816,6 +870,41 @@ pub(crate) fn compute_next_pg_sms_count(raw_sms: Option<i64>, op: &QuotaOp) -> O
     }
 }
 
+/// Returns `true` when `apply_quota_change` must revoke peer `credit_leases` for `uid`
+/// (absolute overrides and negative balance/SMS adjustments).
+pub(crate) fn should_revoke_peer_leases(op: &QuotaOp) -> bool {
+    match *op {
+        QuotaOp::SetBalance(_) | QuotaOp::SetSmsCount(_) => true,
+        QuotaOp::AdjustSmsCount(delta) => delta < 0,
+        QuotaOp::AdjustBalance(delta) => delta.micros() < 0,
+        QuotaOp::SetEarlyPercent(_)
+        | QuotaOp::SetHttpThroughput(_)
+        | QuotaOp::SetSmppsThroughput(_) => false,
+    }
+}
+
+/// Computes `(refund_bal, refund_sms)` returned to `user_quotas` when revoking a peer
+/// `credit_leases` row during `apply_quota_change`.
+pub(crate) fn peer_lease_refund_amounts(
+    op: &QuotaOp,
+    granted_bal: i64,
+    spent_bal: i64,
+    granted_sms: i64,
+    spent_sms: i64,
+) -> (i64, i64) {
+    let refund_bal = if matches!(op, QuotaOp::SetBalance(_)) {
+        0
+    } else {
+        granted_bal.saturating_sub(spent_bal)
+    };
+    let refund_sms = if matches!(op, QuotaOp::SetSmsCount(_)) {
+        0
+    } else {
+        granted_sms.saturating_sub(spent_sms)
+    };
+    (refund_bal, refund_sms)
+}
+
 fn quotas_from_pg_row(row: &sqlx::postgres::PgRow) -> StoreResult<MtQuotas> {
     let balance_micros: Option<i64> = row.try_get(0)?;
     let sms_count: Option<i64> = row.try_get(1)?;
@@ -884,6 +973,7 @@ impl Ledger for ClusterLedger {
         }
 
         let mut tx = self.pool.begin().await?;
+        lock_user_quota_tx(&mut tx, uid.as_str()).await?;
 
         // If we held a depleted/expired local lease, return its unspent remainder in this tx.
         let existing_local = self.users.read().get(uid).cloned();
@@ -1253,6 +1343,8 @@ impl Ledger for ClusterLedger {
         let _guard = self.lease_lock.lock().await;
         let mut tx = self.pool.begin().await?;
 
+        lock_user_quota_tx(&mut tx, uid.as_str()).await?;
+
         // 1. Immediately return this node's active local lease inside `tx` so balance/SMS
         //    reductions or zeroing take effect immediately without stale local credit remaining.
         let existing_local = self.users.read().get(uid).cloned();
@@ -1262,14 +1354,16 @@ impl Ledger for ClusterLedger {
             None
         };
 
-        // 2. For absolute quota overrides (`SetBalance` / `SetSmsCount`), revoke any peer
-        //    nodes' active `credit_leases` rows for `uid` (preserving the non-overridden quota
-        //    dimension) so returning stale leases cannot resurrect zeroed/overridden credit.
-        if matches!(op, QuotaOp::SetBalance(_) | QuotaOp::SetSmsCount(_)) {
+        // 2. For absolute quota overrides (`SetBalance` / `SetSmsCount`) and negative
+        //    adjustments (`AdjustSmsCount(-d)` / `AdjustBalance(-d)`), revoke any peer
+        //    nodes' active `credit_leases` rows for `uid` in `lease_id ASC` order so returning
+        //    stale leases cannot resurrect zeroed/reduced credit or let `.max(0)` swallow drops.
+        if should_revoke_peer_leases(&op) {
             let peer_leases = sqlx::query(
                 "SELECT lease_id, granted_balance, spent_balance, granted_sms, spent_sms
                  FROM credit_leases
                  WHERE uid = $1
+                 ORDER BY lease_id ASC
                  FOR UPDATE",
             )
             .bind(uid.as_str())
@@ -1283,16 +1377,8 @@ impl Ledger for ClusterLedger {
                 let granted_sms: i64 = row.try_get(3)?;
                 let spent_sms: i64 = row.try_get(4)?;
 
-                let refund_bal = if matches!(op, QuotaOp::SetBalance(_)) {
-                    0
-                } else {
-                    granted_bal.saturating_sub(spent_bal)
-                };
-                let refund_sms = if matches!(op, QuotaOp::SetSmsCount(_)) {
-                    0
-                } else {
-                    granted_sms.saturating_sub(spent_sms)
-                };
+                let (refund_bal, refund_sms) =
+                    peer_lease_refund_amounts(&op, granted_bal, spent_bal, granted_sms, spent_sms);
                 if refund_bal != 0 || refund_sms != 0 {
                     refund_user_quotas_tx(&mut tx, uid.as_str(), refund_bal, 0, refund_sms).await?;
                 }
