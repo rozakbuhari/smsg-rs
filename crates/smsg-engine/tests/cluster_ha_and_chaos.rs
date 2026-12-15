@@ -3,13 +3,13 @@ mod common;
 use bytes::Bytes;
 use compact_str::CompactString;
 use smallvec::SmallVec;
-use smsg_core::{GatewayError, MoConnectorRef, Money};
+use smsg_core::{GatewayError, MoConnectorRef, Money, Uid};
 use smsg_engine::{EngineConfig, GatewayEngine, MtSource, MtSubmitRequest};
 use smsg_router::{MoRoute, MoRouteKind, MtRoute, MtRouteKind};
 use smsg_sim::{SmscSimConfig, SmscSimulator};
 use smsg_smpp::{CommandStatus, SubmitSm, Tlv, find_tlv, tlv_tag};
 use smsg_sms::parse_dlr;
-use smsg_store::{ClusterStoreConfig, ConfigStore};
+use smsg_store::{ClusterStoreConfig, ConfigStore, Ledger, QuotaOp};
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::process::Command;
@@ -1193,4 +1193,189 @@ async fn test5_postgres_tls_require_and_verify_full() {
     assert_eq!(grp.gid.as_str(), "tls-grp");
     engine_vf.shutdown().await;
     eprintln!("[test5] PostgreSQL TLS sslmode=require + sslmode=verify-full verified end-to-end");
+}
+
+#[tokio::test]
+async fn cluster_h23_negative_adjust_sms_revokes_peer_lease_and_concurrent_ops_no_deadlock() {
+    let infra = DockerClusterInfra::start().await;
+    let smsc = SmscSimulator::start(SmscSimConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        dlr_enabled: false,
+        max_binds: Some(1),
+        ..Default::default()
+    })
+    .await
+    .expect("start smsc");
+
+    let node1 =
+        GatewayEngine::open_cluster(infra.cluster_config("node-1"), EngineConfig::default())
+            .await
+            .expect("open node1");
+
+    // 1. Verify 0004 migration created idx_credit_leases_uid on credit_leases(uid).
+    let idx_count = infra
+        .query_pg_scalar(
+            "SELECT COUNT(*) FROM pg_indexes
+             WHERE tablename = 'credit_leases' AND indexname = 'idx_credit_leases_uid'",
+        )
+        .await;
+    assert_eq!(idx_count, "1", "expected idx_credit_leases_uid index");
+
+    // 2. Provision user u1 with 2000 SMS so node2 leases 1000 SMS (leaving 1000 in user_quotas).
+    common::upsert_group_and_user(&node1, "g1", "u1", "alice", "secret", |u| {
+        u.mt.quotas.balance = Some(Money::from_f64_rounded(100.0));
+        u.mt.quotas.submit_sm_count = Some(2_000);
+        u.mt.quotas.early_decrement_percent = None;
+    })
+    .await;
+    let cid = common::upsert_smpp_connector(&node1, "smsc1", smsc.local_addr(), |c| {
+        c.binds = 1;
+    })
+    .await;
+    common::upsert_mt_route(
+        &node1,
+        &MtRoute {
+            order: 0,
+            filters: vec![],
+            kind: MtRouteKind::Default(cid.clone()),
+            rate: Money::from_f64_rounded(0.01),
+        },
+    )
+    .await;
+    node1.reload_snapshot().await.expect("node1 reload");
+
+    common::wait_until(Duration::from_secs(15), || {
+        smsc.stats().snapshot().binds >= 1 && node1.connectors.can_submit(&cid)
+    })
+    .await;
+
+    let node2 =
+        GatewayEngine::open_cluster(infra.cluster_config("node-2"), EngineConfig::default())
+            .await
+            .expect("open node2");
+    common::wait_until(Duration::from_secs(15), || {
+        let snap = node2.snapshots.load_full();
+        snap.users_by_username.contains_key("alice") && !snap.mt_routes.is_empty()
+    })
+    .await;
+
+    // Submit 1 MT on node2: acquires a 1000-SMS lease, leaving 1000 SMS in user_quotas and 999 on node2.
+    submit_mt_retry(
+        &node2,
+        MtSource::Http,
+        http_mt_req("alice", "secret", "6283330001", "lease-seed"),
+        "node2 seed lease submit",
+    )
+    .await;
+    common::wait_until(Duration::from_secs(15), || {
+        smsc.stats().snapshot().submits_ok == 1
+    })
+    .await;
+
+    let lease_count_before = infra
+        .query_pg_scalar(
+            "SELECT COUNT(*) FROM credit_leases WHERE node_id = 'node-2' AND uid = 'u1'",
+        )
+        .await;
+    assert_eq!(lease_count_before, "1");
+
+    // 3. Admin on node1 calls AdjustSmsCount(-1500): must revoke node2's peer lease (returning 999
+    //    unspent SMS to user_quotas' 1000 -> 1999) and reduce total SMS to 499 (not clamped to 0
+    //    with node2 still holding 999).
+    let uid = Uid::new("u1").unwrap();
+    let after = node1
+        .ledger
+        .apply_quota_change(&uid, QuotaOp::AdjustSmsCount(-1_500))
+        .await
+        .expect("apply AdjustSmsCount(-1500)");
+    assert_eq!(after.submit_sm_count, Some(499));
+
+    let lease_count_after = infra
+        .query_pg_scalar("SELECT COUNT(*) FROM credit_leases WHERE uid = 'u1'")
+        .await;
+    assert_eq!(
+        lease_count_after, "0",
+        "peer lease must be revoked on negative AdjustSmsCount"
+    );
+
+    let pg_sms: i64 = infra
+        .query_pg_scalar("SELECT sms_count FROM user_quotas WHERE uid = 'u1'")
+        .await
+        .parse()
+        .expect("parse sms_count");
+    assert_eq!(pg_sms, 499);
+
+    // 4. Verify node2 observes the revocation on its next flush/charge and sees 499 SMS remaining.
+    node2
+        .ledger
+        .checkpoint(0)
+        .await
+        .expect("node2 flush after revocation");
+    assert_eq!(
+        node2
+            .ledger
+            .get_quotas(&uid)
+            .and_then(|q| q.submit_sm_count),
+        Some(499)
+    );
+
+    // 5. Concurrent multi-user quota + ledger stress across node1 and node2 must complete with zero deadlocks.
+    let mut stress_uids = Vec::new();
+    for i in 0..3 {
+        let u = format!("hu{i}");
+        let uname = format!("user_{i}");
+        common::upsert_group_and_user(&node1, "g1", &u, &uname, "secret", |usr| {
+            usr.mt.quotas.balance = Some(Money::from_f64_rounded(1_000.0));
+            usr.mt.quotas.submit_sm_count = Some(100_000);
+        })
+        .await;
+        stress_uids.push(Uid::new(u).unwrap());
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    let l1 = node1.ledger.clone();
+    let l2 = node2.ledger.clone();
+    let u_a = stress_uids.clone();
+    let u_b = stress_uids.clone();
+    set.spawn(async move {
+        for r in 0..15 {
+            for u in &u_a {
+                l1.apply_quota_change(
+                    u,
+                    if r % 2 == 0 {
+                        QuotaOp::AdjustSmsCount(-1)
+                    } else {
+                        QuotaOp::AdjustBalance(Money::from_micros(-1_000))
+                    },
+                )
+                .await
+                .expect("node1 apply_quota_change deadlock-free");
+            }
+            l1.checkpoint(0).await.expect("node1 flush deadlock-free");
+        }
+    });
+    set.spawn(async move {
+        for r in 0..15 {
+            for u in u_b.iter().rev() {
+                l2.apply_quota_change(
+                    u,
+                    if r % 2 == 0 {
+                        QuotaOp::SetSmsCount(Some(100_000))
+                    } else {
+                        QuotaOp::AdjustSmsCount(5)
+                    },
+                )
+                .await
+                .expect("node2 apply_quota_change deadlock-free");
+            }
+            l2.checkpoint(0).await.expect("node2 flush deadlock-free");
+        }
+    });
+    while let Some(res) = set.join_next().await {
+        res.expect("stress task panicked");
+    }
+
+    node1.shutdown().await;
+    node2.shutdown().await;
+    smsc.shutdown();
 }

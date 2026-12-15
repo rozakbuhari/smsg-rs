@@ -10,6 +10,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.6.4] - 2026-12-15
+
+### Fixed
+- **Cluster ledger unflushed-spend reconciliation, unclamped negative refunds & negative `sms_count` decoding (`smsg-store`):** Reconciled unflushed spend/escrow/SMS deltas against `user_quotas` when `return_existing_local_lease_tx` finds a missing `credit_leases` row, fenced and reconciled positive/negative deltas in `flush_and_renew_leases` via post-commit `PendingLeaseClear`, removed `.max(0)`/`GREATEST(0, ...)` debt forgiveness on overspent leases, and fixed negative `sms_count` decoding (`Some(0)` instead of unlimited `None`) with signed overdraft carry-forward in `apply_quota_change` (`C3`).
+- **Global PostgreSQL lock ordering, `credit_leases(uid)` index & peer-lease revocation (`smsg-store`, `smsg-engine`):** Added PostgreSQL migration `0004_credit_leases_uid_index.sql`, enforced strict `user_quotas (uid ASC) → credit_leases (lease_id ASC)` row-lock order across all `ClusterLedger` transactions (with per-`uid` transactions in `reap_expired_leases` and `release_all_leases`), and revoked peer leases before applying negative `AdjustSmsCount` / `AdjustBalance` adjustments (`H23`).
+- **Re-charge by default on DLQ replay with opt-in `complimentary` flag (`smsg-store`, `smsg-engine`, `smsg-http`, `smsg`):** Added `MessageLog::peek_dlq` and `replay_dlq_with_options` across standalone and cluster (with immutable NATS dedup keys, `ack.duplicate` / `10037` handling, and fresh `parent_msg_id`), made `GatewayEngine::replay_dlq` re-charge per-part early/late/SMS quota by default under `ChargeReservationGuard` while keeping opt-in complimentary replay (stripping `ChargeToken`), exposed `?complimentary=true` and `402 Payment Required` on `POST /admin/dlq/{id}/replay` (plus Admin UI button, synced OpenAPI specs, and `smsgctl dlq replay --complimentary`) (`H16`).
+
+---
+
 ## [0.6.3] - 2026-12-15
 
 ### Fixed

@@ -189,6 +189,39 @@ pub struct DlqEntry {
     pub dead_lettered_at: DateTime<Utc>,
 }
 
+/// Lightweight metadata extracted from a DLQ record before replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DlqReplayMeta {
+    pub cid: Cid,
+    pub part_no: u8,
+    pub charge: Option<ChargeToken>,
+}
+
+/// Options controlling how a dead-lettered MT part is re-enqueued on replay.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReplayDlqOptions {
+    /// Optional replacement `parent_msg_id` so `settled_bills` deduplication does not suppress
+    /// late settlement or future permanent-failure refunds on billed replay.
+    pub new_parent_msg_id: Option<Uuid>,
+    /// `Some(override_charge)` replaces the stored `ChargeToken`; `None` preserves legacy behavior
+    /// (standalone zeros `early` and `parts`; cluster retains the stored charge).
+    pub charge: Option<Option<ChargeToken>>,
+    /// When `true`, standalone WAL marks the re-enqueued ingress record so crash recovery never
+    /// re-applies early/escrow charges.
+    pub skip_early_charge_recovery: bool,
+}
+
+impl ReplayDlqOptions {
+    /// Legacy complimentary options used by [`MessageLog::replay_dlq`].
+    pub fn legacy_complimentary() -> Self {
+        Self {
+            new_parent_msg_id: None,
+            charge: None,
+            skip_early_charge_recovery: true,
+        }
+    }
+}
+
 /// Canonical lookup key for correlating carrier `submit_sm_resp` and `deliver_sm` DLR receipts.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct DlrKey {
@@ -474,10 +507,29 @@ pub trait MessageLog: Send + Sync + 'static {
         async { Ok(Vec::new()) }
     }
 
+    /// Peeks lightweight replay metadata (`cid`, `part_no`, `charge`) for the DLQ entry `id`.
+    fn peek_dlq(
+        &self,
+        _id: &str,
+    ) -> impl Future<Output = StoreResult<Option<DlqReplayMeta>>> + Send {
+        async { Ok(None) }
+    }
+
+    /// Re-enqueues the dead-lettered MT entry identified by `id` back into the active log
+    /// and removes it from the DLQ using `opts`. Returns `Ok(true)` if found and replayed,
+    /// `Ok(false)` if missing or deduplicated.
+    fn replay_dlq_with_options(
+        &self,
+        _id: &str,
+        _opts: ReplayDlqOptions,
+    ) -> impl Future<Output = StoreResult<bool>> + Send {
+        async { Ok(false) }
+    }
+
     /// Re-enqueues the dead-lettered MT entry identified by `id` back into the active log
     /// and removes it from the DLQ. Returns `Ok(true)` if found and replayed, `Ok(false)` if missing.
-    fn replay_dlq(&self, _id: &str) -> impl Future<Output = StoreResult<bool>> + Send {
-        async { Ok(false) }
+    fn replay_dlq(&self, id: &str) -> impl Future<Output = StoreResult<bool>> + Send {
+        self.replay_dlq_with_options(id, ReplayDlqOptions::legacy_complimentary())
     }
 
     /// Purges dead-lettered MT entries (for `cid` if `Some`, or all entries if `None`),

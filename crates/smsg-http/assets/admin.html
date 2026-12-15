@@ -3400,7 +3400,13 @@
         type: "button",
         className: "btn btn-sm btn-primary",
         text: "Replay",
-        onClick: () => replayDlq(entry.id),
+        onClick: () => replayDlq(entry.id, false),
+      });
+      const replayFreeBtn = el("button", {
+        type: "button",
+        className: "btn btn-sm btn-warn",
+        text: "Replay (free)",
+        onClick: () => replayDlq(entry.id, true),
       });
       tbody.appendChild(
         el("tr", null,
@@ -3411,16 +3417,20 @@
           el("td", { className: "mono", text: entry.uid }),
           el("td", { text: entry.reason || "-" }),
           el("td", { className: "mono", text: fmtTime(entry.dead_lettered_at) }),
-          el("td", null, el("div", { className: "actions" }, replayBtn)),
+          el("td", null, el("div", { className: "actions" }, replayBtn, replayFreeBtn)),
         )
       );
     }
   }
 
-  async function replayDlq(id) {
+  async function replayDlq(id, complimentary = false) {
+    if (complimentary && !confirm("Replay DLQ entry " + id + " WITHOUT re-charging the user (complimentary)?")) {
+      return;
+    }
     try {
-      await api("POST", "/admin/dlq/" + encodeURIComponent(id) + "/replay");
-      showToast("Replayed DLQ entry " + id, "ok");
+      const path = "/admin/dlq/" + encodeURIComponent(id) + "/replay" + (complimentary ? "?complimentary=true" : "");
+      await api("POST", path);
+      showToast((complimentary ? "Replayed (free) DLQ entry " : "Replayed DLQ entry ") + id, "ok");
       await loadDlq();
     } catch (e) {
       showToast(e.message, "err");

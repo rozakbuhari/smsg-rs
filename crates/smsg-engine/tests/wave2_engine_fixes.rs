@@ -1600,3 +1600,336 @@ async fn reload_revokes_sessions_on_password_bind_ip_changes_unbans_and_readines
     engine.shutdown().await;
     assert!(engine.readiness_check().await.is_err());
 }
+
+// ============================================================================
+// H16: DLQ replay re-charges by default, guards ChargeSpec.parts=0 on no-refund
+//      crash recovery, returns Charging on insufficient balance, and supports
+//      opt-in complimentary replay.
+// ============================================================================
+
+#[tokio::test]
+async fn dlq_replay_recharges_by_default_and_handles_no_refund_and_insufficient_balance() {
+    use smsg_store::QuotaOp;
+
+    // 1. Default `refund_on_permanent_failure = true`: split-billed message dead-letters,
+    //    default `replay_dlq` re-charges early + late escrow + SMS, wakes egress, delivers,
+    //    and settles cleanly (net total = 1 full message). Insufficient balance returns
+    //    `GatewayError::Charging` and leaves the DLQ entry intact.
+    {
+        let smsc = common::CapturingSmsc::start(CommandStatus::EsmeRinvdstadr).await;
+        let (_dir, engine) = common::open_test_engine(EngineConfig::default()).await;
+        let cid =
+            common::upsert_smpp_connector(&engine, "smsc_h16_a", smsc.local_addr, |_| {}).await;
+        common::upsert_mt_route(
+            &engine,
+            &MtRoute {
+                order: 0,
+                filters: vec![],
+                kind: MtRouteKind::Default(cid.clone()),
+                rate: Money::from_f64_rounded(1.0),
+            },
+        )
+        .await;
+        common::upsert_group_and_user(&engine, "g1", "u_h16_a", "h16_a", "pw", |u| {
+            u.mt.quotas.balance = Some(Money::from_f64_rounded(2.0));
+            u.mt.quotas.submit_sm_count = Some(5);
+            u.mt.quotas.early_decrement_percent = Some(40); // 0.40 early, 0.60 late
+        })
+        .await;
+        engine.reload_snapshot().await.unwrap();
+        common::wait_connector_bound(&engine, &cid).await;
+
+        let uid = Uid::new_unchecked("u_h16_a");
+        engine
+            .submit_mt(
+                MtSource::Http,
+                MtSubmitRequest {
+                    username: CompactString::const_new("h16_a"),
+                    password: Some(CompactString::const_new("pw")),
+                    destination_addr: CompactString::const_new("6281110001"),
+                    content: Some("dlq me".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        common::wait_until(Duration::from_secs(5), || {
+            engine.telemetry.dlq_enqueued_total.load(Ordering::Relaxed) >= 1
+        })
+        .await;
+        common::wait_until(Duration::from_secs(5), || {
+            let q = engine.ledger.get_quotas(&uid).unwrap();
+            q.balance == Some(Money::from_f64_rounded(2.0)) && q.submit_sm_count == Some(5)
+        })
+        .await;
+
+        let dlq = engine.list_dlq(Some(&cid), 10).await.unwrap();
+        assert_eq!(dlq.len(), 1);
+        let dlq_id = dlq[0].id.clone();
+
+        // Drain balance below 1.00 -> default replay_dlq must return GatewayError::Charging
+        // and leave the DLQ entry untouched.
+        engine
+            .ledger
+            .apply_quota_change(
+                &uid,
+                QuotaOp::SetBalance(Some(Money::from_f64_rounded(0.5))),
+            )
+            .await
+            .unwrap();
+        let err = engine
+            .replay_dlq(&dlq_id)
+            .await
+            .expect_err("insufficient balance must fail replay_dlq");
+        assert!(
+            matches!(err, GatewayError::Charging(_)),
+            "expected GatewayError::Charging, got {err:?}"
+        );
+        assert_eq!(engine.list_dlq(Some(&cid), 10).await.unwrap().len(), 1);
+
+        // Restore balance to 2.00, flip SMSC to OK, and replay -> re-charges 1.00 & 1 SMS,
+        // wakes egress, delivers, and settles cleanly (net = 1.00, sms = 4).
+        engine
+            .ledger
+            .apply_quota_change(
+                &uid,
+                QuotaOp::SetBalance(Some(Money::from_f64_rounded(2.0))),
+            )
+            .await
+            .unwrap();
+        smsc.set_status(CommandStatus::EsmeRok);
+        assert!(engine.replay_dlq(&dlq_id).await.expect("billed replay"));
+        assert!(engine.list_dlq(Some(&cid), 10).await.unwrap().is_empty());
+
+        common::wait_until(Duration::from_secs(5), || smsc.captured_pdus().len() >= 2).await;
+        common::wait_until(Duration::from_secs(5), || {
+            let q = engine.ledger.get_quotas(&uid).unwrap();
+            q.balance == Some(Money::from_f64_rounded(1.0)) && q.submit_sm_count == Some(4)
+        })
+        .await;
+
+        engine.shutdown().await;
+        smsc.shutdown();
+    }
+
+    // 2. `refund_on_permanent_failure = false`: default `replay_dlq` re-escrows only the
+    //    released `late` charge with `ChargeSpec.parts = 0` (`sms_count = 0`), so standalone
+    //    WAL crash recovery never deducts an extra `submit_sm_count`.
+    {
+        let smsc = common::CapturingSmsc::start(CommandStatus::EsmeRinvdstadr).await;
+        let cfg = EngineConfig {
+            refund_on_permanent_failure: false,
+            ..Default::default()
+        };
+        let (dir, engine) = common::open_test_engine(cfg.clone()).await;
+        let cid = common::upsert_smpp_connector(&engine, "smsc_h16_b", smsc.local_addr, |c| {
+            c.requeue_delay_secs = 1;
+        })
+        .await;
+        common::upsert_mt_route(
+            &engine,
+            &MtRoute {
+                order: 0,
+                filters: vec![],
+                kind: MtRouteKind::Default(cid.clone()),
+                rate: Money::from_f64_rounded(1.0),
+            },
+        )
+        .await;
+        common::upsert_group_and_user(&engine, "g1", "u_h16_b", "h16_b", "pw", |u| {
+            u.mt.quotas.balance = Some(Money::from_f64_rounded(2.0));
+            u.mt.quotas.submit_sm_count = Some(5);
+            u.mt.quotas.early_decrement_percent = Some(40); // 0.40 early, 0.60 late
+        })
+        .await;
+        engine.reload_snapshot().await.unwrap();
+        common::wait_connector_bound(&engine, &cid).await;
+
+        let uid = Uid::new_unchecked("u_h16_b");
+        engine
+            .submit_mt(
+                MtSource::Http,
+                MtSubmitRequest {
+                    username: CompactString::const_new("h16_b"),
+                    password: Some(CompactString::const_new("pw")),
+                    destination_addr: CompactString::const_new("6281110002"),
+                    content: Some("no refund dlq".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        common::wait_until(Duration::from_secs(5), || {
+            engine.telemetry.dlq_enqueued_total.load(Ordering::Relaxed) >= 1
+        })
+        .await;
+        common::wait_until(Duration::from_secs(5), || {
+            let q = engine.ledger.get_quotas(&uid).unwrap();
+            q.balance == Some(Money::from_f64_rounded(1.6)) && q.submit_sm_count == Some(4)
+        })
+        .await;
+
+        let dlq = engine.list_dlq(Some(&cid), 10).await.unwrap();
+        assert_eq!(dlq.len(), 1);
+        let dlq_id = dlq[0].id.clone();
+
+        // Disable connector before replay so the replayed entry stays pending (unleased) in WAL
+        // while we simulate a crash right after `replay_dlq` before checkpoint.
+        let mut conn_cfg = engine
+            .config_store
+            .get_smpp_connector(&cid)
+            .await
+            .unwrap()
+            .unwrap();
+        conn_cfg.enabled = false;
+        engine
+            .config_store
+            .upsert_smpp_connector(&conn_cfg)
+            .await
+            .unwrap();
+        engine.reload_snapshot().await.unwrap();
+
+        assert!(engine.replay_dlq(&dlq_id).await.expect("billed replay"));
+        let q_after_replay = engine.ledger.get_quotas(&uid).unwrap();
+        assert_eq!(q_after_replay.submit_sm_count, Some(4));
+
+        // Simulate crash before checkpoint & reopen with SMSC now returning EsmeRok.
+        smsc.set_status(CommandStatus::EsmeRok);
+        drop(engine);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reopened = loop {
+            match smsg_engine::GatewayEngine::open(dir.path(), cfg.clone()).await {
+                Ok(e) => break e,
+                Err(e) if e.to_string().contains("Locked") && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("reopen failed: {e:?}"),
+            }
+        };
+
+        let q_recovered = reopened.ledger.get_quotas(&uid).unwrap();
+        assert_eq!(
+            q_recovered.submit_sm_count,
+            Some(4),
+            "crash recovery after no-refund billed replay must not deduct an extra submit_sm_count"
+        );
+
+        // Re-enable connector, wait for bind, and verify replayed entry delivers & settles 0.60.
+        conn_cfg.enabled = true;
+        reopened
+            .config_store
+            .upsert_smpp_connector(&conn_cfg)
+            .await
+            .unwrap();
+        reopened.reload_snapshot().await.unwrap();
+        common::wait_connector_bound(&reopened, &cid).await;
+        common::wait_until(Duration::from_secs(5), || smsc.captured_pdus().len() >= 2).await;
+        common::wait_until(Duration::from_secs(5), || {
+            let q = reopened.ledger.get_quotas(&uid).unwrap();
+            q.balance == Some(Money::from_f64_rounded(1.0)) && q.submit_sm_count == Some(4)
+        })
+        .await;
+
+        reopened.shutdown().await;
+        smsc.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn dlq_replay_complimentary_skips_charge_settlement_and_refund() {
+    let smsc = common::CapturingSmsc::start(CommandStatus::EsmeRinvdstadr).await;
+    let (_dir, engine) = common::open_test_engine(EngineConfig::default()).await;
+    let cid =
+        common::upsert_smpp_connector(&engine, "smsc_h16_free", smsc.local_addr, |_| {}).await;
+    common::upsert_mt_route(
+        &engine,
+        &MtRoute {
+            order: 0,
+            filters: vec![],
+            kind: MtRouteKind::Default(cid.clone()),
+            rate: Money::from_f64_rounded(1.0),
+        },
+    )
+    .await;
+    common::upsert_group_and_user(&engine, "g1", "u_h16_free", "h16_free", "pw", |u| {
+        u.mt.quotas.balance = Some(Money::from_f64_rounded(1.0));
+        u.mt.quotas.submit_sm_count = Some(2);
+        u.mt.quotas.early_decrement_percent = Some(40);
+    })
+    .await;
+    engine.reload_snapshot().await.unwrap();
+    common::wait_connector_bound(&engine, &cid).await;
+
+    let uid = Uid::new_unchecked("u_h16_free");
+
+    // 1. Submit msg 1 -> dead-letters -> refunded back to balance=1.0, sms=2.
+    engine
+        .submit_mt(
+            MtSource::Http,
+            MtSubmitRequest {
+                username: CompactString::const_new("h16_free"),
+                password: Some(CompactString::const_new("pw")),
+                destination_addr: CompactString::const_new("6281110003"),
+                content: Some("free replay 1".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    common::wait_until(Duration::from_secs(5), || {
+        engine.telemetry.dlq_enqueued_total.load(Ordering::Relaxed) >= 1
+    })
+    .await;
+    common::wait_until(Duration::from_secs(5), || {
+        let q = engine.ledger.get_quotas(&uid).unwrap();
+        q.balance == Some(Money::from_f64_rounded(1.0)) && q.submit_sm_count == Some(2)
+    })
+    .await;
+    let dlq1 = engine.list_dlq(Some(&cid), 10).await.unwrap();
+    assert_eq!(dlq1.len(), 1);
+    let dlq_id_1 = dlq1[0].id.clone();
+
+    // Complimentary replay while SMSC still fails -> dead-letters again, must NOT refund
+    // (balance stays 1.0, sms stays 2 — zero refund farming).
+    assert!(
+        engine
+            .replay_dlq_with_options(&dlq_id_1, true)
+            .await
+            .expect("complimentary replay")
+    );
+    common::wait_until(Duration::from_secs(5), || {
+        engine.telemetry.dlq_enqueued_total.load(Ordering::Relaxed) >= 2
+    })
+    .await;
+    let q_after_fail = engine.ledger.get_quotas(&uid).unwrap();
+    assert_eq!(q_after_fail.balance, Some(Money::from_f64_rounded(1.0)));
+    assert_eq!(q_after_fail.submit_sm_count, Some(2));
+
+    // Complimentary replay with SMSC OK -> delivers cleanly without charging or settling.
+    let dlq2 = engine.list_dlq(Some(&cid), 10).await.unwrap();
+    assert_eq!(dlq2.len(), 1);
+    smsc.set_status(CommandStatus::EsmeRok);
+    assert!(
+        engine
+            .replay_dlq_with_options(&dlq2[0].id, true)
+            .await
+            .expect("complimentary replay ok")
+    );
+    assert!(engine.list_dlq(Some(&cid), 10).await.unwrap().is_empty());
+    common::wait_until(Duration::from_secs(5), || smsc.captured_pdus().len() >= 3).await;
+    // Allow egress settlement to complete and confirm balance/sms untouched.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let q_final = engine.ledger.get_quotas(&uid).unwrap();
+    assert_eq!(q_final.balance, Some(Money::from_f64_rounded(1.0)));
+    assert_eq!(q_final.submit_sm_count, Some(2));
+
+    // Missing DLQ entry returns Ok(false).
+    assert!(!engine.replay_dlq("missing-dlq-id").await.unwrap());
+
+    engine.shutdown().await;
+    smsc.shutdown();
+}

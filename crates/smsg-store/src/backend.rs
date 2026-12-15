@@ -9,10 +9,11 @@ use crate::standalone::{
 use crate::traits::{
     ApiKeyRecord, ArrivalSignal, BillingEvent, CdrAnalyticsFilter, CdrAnalyticsSummary, CdrBatchOp,
     CdrStore, ChargeReservation, ChargeSpec, ChargeToken, ConfigStore, DailyCdrStats, DlqEntry,
-    DlrKey, DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore, EgressDisposition, FastCharge,
-    FilterRecord, IngressEnvelope, InterceptorDirection, InterceptorRecord, LeasedPart, Ledger,
-    MessageLog, MoRouteRecord, MtRouteRecord, PartitionKey, QuotaOp, RecordId, RefundEvent,
-    SubmitLogEntry, SubmitLogPage, SubmitLogQuery, SubmitLogStatusUpdate, SubmitLogUpsert,
+    DlqReplayMeta, DlrKey, DlrOrigin, DlrReceiptRecord, DlrRegistration, DlrStore,
+    EgressDisposition, FastCharge, FilterRecord, IngressEnvelope, InterceptorDirection,
+    InterceptorRecord, LeasedPart, Ledger, MessageLog, MoRouteRecord, MtRouteRecord, PartitionKey,
+    QuotaOp, RecordId, RefundEvent, ReplayDlqOptions, SubmitLogEntry, SubmitLogPage,
+    SubmitLogQuery, SubmitLogStatusUpdate, SubmitLogUpsert,
 };
 use chrono::{DateTime, Utc};
 use smallvec::SmallVec;
@@ -153,6 +154,20 @@ impl MessageLog for AnyMessageLog {
         match self {
             Self::Standalone(s) => s.list_dlq(cid, limit).await,
             Self::Cluster(c) => c.list_dlq(cid, limit).await,
+        }
+    }
+
+    async fn peek_dlq(&self, id: &str) -> StoreResult<Option<DlqReplayMeta>> {
+        match self {
+            Self::Standalone(s) => s.peek_dlq(id).await,
+            Self::Cluster(c) => c.peek_dlq(id).await,
+        }
+    }
+
+    async fn replay_dlq_with_options(&self, id: &str, opts: ReplayDlqOptions) -> StoreResult<bool> {
+        match self {
+            Self::Standalone(s) => s.replay_dlq_with_options(id, opts).await,
+            Self::Cluster(c) => c.replay_dlq_with_options(id, opts).await,
         }
     }
 

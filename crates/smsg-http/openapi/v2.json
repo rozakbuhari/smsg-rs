@@ -491,6 +491,9 @@
       },
       "DlqReplayResponse": {
         "properties": {
+          "complimentary": {
+            "type": "boolean"
+          },
           "id": {
             "type": "string"
           },
@@ -500,7 +503,8 @@
         },
         "required": [
           "replayed",
-          "id"
+          "id",
+          "complimentary"
         ],
         "type": "object"
       },
@@ -1354,7 +1358,7 @@
     },
     "summary": "High-performance SMS gateway modern REST v2 and Admin Management APIs",
     "title": "smsg-rs HTTP & Admin API",
-    "version": "0.6.3"
+    "version": "0.6.4"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -2376,6 +2380,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "When true, skip re-charging balance/SMS quota and strip billing metadata so the replay cannot settle or refund.",
+            "in": "query",
+            "name": "complimentary",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -2398,6 +2412,16 @@
               }
             },
             "description": "Unauthorized Admin Bearer token"
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminErrorResponse"
+                }
+              }
+            },
+            "description": "Insufficient balance or submit_sm_count quota to re-charge DLQ replay"
           },
           "404": {
             "content": {
