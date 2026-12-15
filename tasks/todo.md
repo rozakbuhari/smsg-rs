@@ -9,15 +9,15 @@ Plan: [tasks/plan.md](plan.md) · Spec: [spec/SPEC-billing-and-cluster-ledger.md
 **Description:** Fix `ClusterLedger` in `crates/smsg-store/src/cluster/ledger.rs` so unflushed spend (`spent_balance_unflushed`, `escrow_balance_unflushed`, `spent_sms_unflushed`) is reconciled against `user_quotas` when `return_existing_local_lease_tx` finds the `credit_leases` row missing (`row.is_none()`), reconcile both positive spend and negative post-flush `abort_charge` deltas in `flush_and_renew_leases` (`rows_affected == 0`) using `PendingLeaseClear` (fencing and peeking `extra_*` before commit, clearing `st.lease_id` only after `tx.commit()` succeeds so PG errors never drop or orphan unflushed deltas) via `refund_user_quotas_tx` without `GREATEST(0, ...)` or `.max(0)` clamping, remove `.max(0)` clamping on `(granted - spent)` lease reconciliation in `return_existing_local_lease_tx`, `reap_expired_leases`, `release_all_leases`, and `apply_quota_change` (non-overridden dimensions), and fix `quotas_from_pg_row` so a temporarily negative `sms_count` decodes to `Some(0)` instead of `None` (unlimited) while `apply_quota_change` computes and binds signed `next_sms_i64: Option<i64>` directly (carrying negative overdrafts forward on `AdjustSmsCount` and preserving negative `raw_sms` untouched across all non-SMS `QuotaOp`s). Put unit and live PG tests in `crates/smsg-store/src/tests.rs` (using `SMSG_TEST_POSTGRES_URL` with an ephemeral Docker `postgres:17-alpine --rm --tmpfs` fallback when Docker is available so `verify.mjs task` covers all changed async SQL lines).
 
 **Acceptance criteria:**
-- [ ] `return_existing_local_lease_tx` reconciles non-zero `(delta_bal, delta_escrow, delta_sms)` against `user_quotas` via `refund_user_quotas_tx(tx, uid, -delta_bal, delta_escrow, -delta_sms)` when `credit_leases` row is missing (`row.is_none()`).
-- [ ] `flush_and_renew_leases` (`rows_affected == 0`) fences via `PendingLeaseClear`, reconciles whenever `lost_bal != 0 || lost_escrow != 0 || lost_sms != 0` without `GREATEST(0, ...)` or `.max(0)` clamping (preserving both positive spend and negative post-flush `abort_charge` deltas), and clears local lease state only after `tx.commit()` succeeds.
-- [ ] Lease return/reap/revoke refund math (`granted - spent`) is unclamped so overspent leases debit `user_quotas` instead of forgiving debt.
-- [ ] `quotas_from_pg_row` maps negative `sms_count` to `Some(0)` (never `None` unlimited), and `apply_quota_change` computes/binds signed `next_sms_i64: Option<i64>` directly so negative overdrafts carry forward on `AdjustSmsCount` top-ups (`-3 + 5 = 2`, `-3 + 2 = -1`) and are preserved untouched by non-SMS `QuotaOp`s, verified by unit and live PG tests in `crates/smsg-store/src/tests.rs`.
+- [x] `return_existing_local_lease_tx` reconciles non-zero `(delta_bal, delta_escrow, delta_sms)` against `user_quotas` via `refund_user_quotas_tx(tx, uid, -delta_bal, delta_escrow, -delta_sms)` when `credit_leases` row is missing (`row.is_none()`).
+- [x] `flush_and_renew_leases` (`rows_affected == 0`) fences via `PendingLeaseClear`, reconciles whenever `lost_bal != 0 || lost_escrow != 0 || lost_sms != 0` without `GREATEST(0, ...)` or `.max(0)` clamping (preserving both positive spend and negative post-flush `abort_charge` deltas), and clears local lease state only after `tx.commit()` succeeds.
+- [x] Lease return/reap/revoke refund math (`granted - spent`) is unclamped so overspent leases debit `user_quotas` instead of forgiving debt.
+- [x] `quotas_from_pg_row` maps negative `sms_count` to `Some(0)` (never `None` unlimited), and `apply_quota_change` computes/binds signed `next_sms_i64: Option<i64>` directly so negative overdrafts carry forward on `AdjustSmsCount` top-ups (`-3 + 5 = 2`, `-3 + 2 = -1`) and are preserved untouched by non-SMS `QuotaOp`s, verified by unit and live PG tests in `crates/smsg-store/src/tests.rs`.
 
 **Verification:**
-- [ ] Tests pass: `cargo nextest run -p smsg-store`
-- [ ] Lint clean: `cargo clippy -p smsg-store --all-targets -- -D warnings`
-- [ ] Task gate passes: `node scripts/verify.mjs task`
+- [x] Tests pass: `cargo nextest run -p smsg-store`
+- [x] Lint clean: `cargo clippy -p smsg-store --all-targets -- -D warnings`
+- [x] Task gate passes: `node scripts/verify.mjs task`
 
 **Dependencies:** None
 

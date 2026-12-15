@@ -227,19 +227,14 @@ impl LocalUserLease {
         st.spent_sms_unflushed = 0;
         st.cached_quotas = synced_quotas;
     }
+}
 
-    fn clear_local_lease(&self) -> (i64, i64, i64) {
-        let mut st = self.state.lock();
-        st.lease_id = None;
-        st.expires_at = None;
-        st.fenced = false;
-        st.remaining_balance = 0;
-        st.remaining_sms = 0;
-        let bal = std::mem::take(&mut st.spent_balance_unflushed);
-        let esc = std::mem::take(&mut st.escrow_balance_unflushed);
-        let sms = std::mem::take(&mut st.spent_sms_unflushed);
-        (bal, esc, sms)
-    }
+enum FlushLeaseOutcome {
+    Renewed(MtQuotas),
+    Missing {
+        pending_clear: PendingLeaseClear,
+        refreshed: Option<MtQuotas>,
+    },
 }
 
 /// RAII guard holding a local lease fenced while a PostgreSQL transaction returns it.
@@ -391,7 +386,7 @@ impl ClusterLedger {
                 (lid, db, de, ds)
             };
 
-            let tx_res: StoreResult<Option<MtQuotas>> = async {
+            let tx_res: StoreResult<FlushLeaseOutcome> = async {
                 let mut tx = self.pool.begin().await?;
                 let res = sqlx::query(
                     "UPDATE credit_leases
@@ -410,8 +405,51 @@ impl ClusterLedger {
                 .await?;
 
                 if res.rows_affected() == 0 {
+                    // Lease row disappeared (reaped by another node or revoked by admin):
+                    // fence the local lease and peek extra unflushed deltas without clearing
+                    // `st.lease_id` until `tx.commit()` succeeds so PG errors never drop spend.
+                    let (pending_clear, extra_bal, extra_escrow, extra_sms) = {
+                        let mut st = entry.state.lock();
+                        st.fenced = true;
+                        (
+                            PendingLeaseClear {
+                                entry: Arc::clone(&entry),
+                                committed: false,
+                            },
+                            st.spent_balance_unflushed,
+                            st.escrow_balance_unflushed,
+                            st.spent_sms_unflushed,
+                        )
+                    };
+                    let lost_bal = delta_bal.saturating_add(extra_bal);
+                    let lost_escrow = delta_escrow.saturating_add(extra_escrow);
+                    let lost_sms = delta_sms.saturating_add(extra_sms);
+
+                    warn!(
+                        uid = %uid,
+                        %lease_id,
+                        lost_bal,
+                        lost_escrow,
+                        lost_sms,
+                        "credit lease row missing on renewal (reaped or revoked); reconciling unflushed spend"
+                    );
+
+                    if lost_bal != 0 || lost_escrow != 0 || lost_sms != 0 {
+                        refund_user_quotas_tx(
+                            &mut tx,
+                            uid.as_str(),
+                            lost_bal.saturating_neg(),
+                            lost_escrow,
+                            lost_sms.saturating_neg(),
+                        )
+                        .await?;
+                    }
+                    let refreshed = fetch_cluster_quotas_tx(&mut tx, uid.as_str()).await?;
                     tx.commit().await?;
-                    return Ok(None);
+                    return Ok(FlushLeaseOutcome::Missing {
+                        pending_clear,
+                        refreshed,
+                    });
                 }
 
                 if delta_escrow != 0 {
@@ -429,12 +467,12 @@ impl ClusterLedger {
 
                 let refreshed = fetch_cluster_quotas_tx(&mut tx, uid.as_str()).await?;
                 tx.commit().await?;
-                Ok(Some(refreshed.unwrap_or_default()))
+                Ok(FlushLeaseOutcome::Renewed(refreshed.unwrap_or_default()))
             }
             .await;
 
             match tx_res {
-                Ok(Some(refreshed_quotas)) => {
+                Ok(FlushLeaseOutcome::Renewed(refreshed_quotas)) => {
                     let mut st = entry.state.lock();
                     if st.lease_id == Some(lease_id) {
                         st.expires_at = Some(new_deadline);
@@ -443,53 +481,13 @@ impl ClusterLedger {
                     st.sms_unlimited = refreshed_quotas.submit_sm_count.is_none();
                     st.cached_quotas = refreshed_quotas;
                 }
-                Ok(None) => {
-                    // Lease row disappeared (reaped by another node or revoked by admin):
-                    // immediately invalidate the local lease and reconcile any unflushed spend.
-                    let (extra_bal, extra_escrow, extra_sms) = entry.clear_local_lease();
-                    let lost_bal = delta_bal.saturating_add(extra_bal);
-                    let lost_escrow = delta_escrow.saturating_add(extra_escrow);
-                    let lost_sms = delta_sms.saturating_add(extra_sms);
-
-                    warn!(
-                        uid = %uid,
-                        %lease_id,
-                        lost_bal,
-                        lost_escrow,
-                        lost_sms,
-                        "credit lease row missing on renewal (reaped or revoked); cleared local lease"
-                    );
-
-                    let mut tx = self.pool.begin().await?;
-                    if lost_bal > 0 || lost_escrow != 0 || lost_sms > 0 {
-                        sqlx::query(
-                            "UPDATE user_quotas
-                             SET balance_micros = CASE
-                                    WHEN balance_micros IS NULL THEN NULL
-                                    ELSE GREATEST(0, balance_micros - $2)
-                                 END,
-                                 escrowed_balance = CASE
-                                    WHEN balance_micros IS NULL THEN 0
-                                    ELSE escrowed_balance + $3
-                                 END,
-                                 sms_count = CASE
-                                    WHEN sms_count IS NULL THEN NULL
-                                    ELSE GREATEST(0, sms_count - $4)
-                                 END
-                             WHERE uid = $1",
-                        )
-                        .bind(uid.as_str())
-                        .bind(lost_bal.max(0))
-                        .bind(lost_escrow)
-                        .bind(lost_sms.max(0))
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    if let Some(fresh) = fetch_cluster_quotas_tx(&mut tx, uid.as_str()).await? {
-                        tx.commit().await?;
+                Ok(FlushLeaseOutcome::Missing {
+                    pending_clear,
+                    refreshed,
+                }) => {
+                    pending_clear.commit();
+                    if let Some(fresh) = refreshed {
                         entry.update_metadata(fresh);
-                    } else {
-                        tx.commit().await?;
                     }
                 }
                 Err(err) => {
@@ -529,10 +527,10 @@ impl ClusterLedger {
             let granted_sms: i64 = row.try_get(4)?;
             let spent_sms: i64 = row.try_get(5)?;
 
-            let refund_bal = (granted_bal - spent_bal).max(0);
-            let refund_sms = (granted_sms - spent_sms).max(0);
+            let refund_bal = granted_bal.saturating_sub(spent_bal);
+            let refund_sms = granted_sms.saturating_sub(spent_sms);
 
-            if refund_bal > 0 || refund_sms > 0 {
+            if refund_bal != 0 || refund_sms != 0 {
                 refund_user_quotas_tx(&mut tx, &uid, refund_bal, 0, refund_sms).await?;
             }
 
@@ -618,9 +616,9 @@ impl ClusterLedger {
             let granted_sms: i64 = row.try_get(4)?;
             let spent_sms: i64 = row.try_get(5)?;
 
-            let refund_bal = (granted_bal - spent_bal).max(0);
-            let refund_sms = (granted_sms - spent_sms).max(0);
-            if refund_bal > 0 || refund_sms > 0 {
+            let refund_bal = granted_bal.saturating_sub(spent_bal);
+            let refund_sms = granted_sms.saturating_sub(spent_sms);
+            if refund_bal != 0 || refund_sms != 0 {
                 refund_user_quotas_tx(&mut tx, &uid, refund_bal, 0, refund_sms).await?;
             }
             sqlx::query("DELETE FROM credit_leases WHERE lease_id = $1")
@@ -725,12 +723,10 @@ async fn return_existing_local_lease_tx(
         let granted_sms: i64 = row.try_get(2)?;
         let spent_sms: i64 = row.try_get(3)?;
 
-        // Any unspent portion of the lease plus any locally-escrowed late billing returns to
-        // `user_quotas.balance_micros`, while `delta_escrow` is recorded in `escrowed_balance`.
-        let effective_granted_bal = granted_bal - delta_escrow;
-        let unspent_bal = (effective_granted_bal - (spent_bal + delta_bal)).max(0);
-        let refund_bal = unspent_bal.saturating_add(delta_escrow);
-        let refund_sms = (granted_sms - (spent_sms + delta_sms)).max(0);
+        // Unclamped `(granted - spent)` reconciliation: overspent leases debit `user_quotas`
+        // instead of forgiving debt, while `delta_escrow` shifts into `escrowed_balance`.
+        let refund_bal = granted_bal.saturating_sub(spent_bal.saturating_add(delta_bal));
+        let refund_sms = granted_sms.saturating_sub(spent_sms.saturating_add(delta_sms));
         if refund_bal != 0 || delta_escrow != 0 || refund_sms != 0 {
             refund_user_quotas_tx(tx, uid.as_str(), refund_bal, delta_escrow, refund_sms).await?;
         }
@@ -738,6 +734,24 @@ async fn return_existing_local_lease_tx(
             .bind(lease_id)
             .execute(&mut **tx)
             .await?;
+    } else if delta_bal != 0 || delta_escrow != 0 || delta_sms != 0 {
+        // Lease was reaped/revoked remotely before local return: reconcile unflushed deltas.
+        warn!(
+            uid = %uid,
+            %lease_id,
+            delta_bal,
+            delta_escrow,
+            delta_sms,
+            "credit lease row missing on local return (reaped or revoked); reconciling unflushed deltas"
+        );
+        refund_user_quotas_tx(
+            tx,
+            uid.as_str(),
+            delta_bal.saturating_neg(),
+            delta_escrow,
+            delta_sms.saturating_neg(),
+        )
+        .await?;
     }
 
     Ok(Some(guard))
@@ -773,6 +787,35 @@ async fn fetch_cluster_quotas_tx(
     }
 }
 
+/// Decodes a PostgreSQL `sms_count` (`BIGINT`) into an API/cache `u64`, clamping any
+/// temporary negative overdraft to `0` so it never decodes as `None` (unlimited).
+pub(crate) fn decode_pg_sms_count(v: i64) -> u64 {
+    u64::try_from(v.max(0)).unwrap_or(0)
+}
+
+/// Computes the next signed PostgreSQL `sms_count` for `apply_quota_change`, carrying
+/// negative overdrafts forward on `AdjustSmsCount` top-ups and preserving raw `sms_count`
+/// untouched across all non-SMS operations.
+pub(crate) fn compute_next_pg_sms_count(raw_sms: Option<i64>, op: &QuotaOp) -> Option<i64> {
+    match *op {
+        QuotaOp::SetSmsCount(None) => None,
+        QuotaOp::SetSmsCount(Some(n)) => Some(i64::try_from(n).unwrap_or(i64::MAX)),
+        QuotaOp::AdjustSmsCount(delta) if delta >= 0 => raw_sms.map(|s| s.saturating_add(delta)),
+        QuotaOp::AdjustSmsCount(delta) => raw_sms.map(|s| {
+            if s < 0 {
+                s
+            } else {
+                s.saturating_add(delta).max(0)
+            }
+        }),
+        QuotaOp::SetBalance(_)
+        | QuotaOp::AdjustBalance(_)
+        | QuotaOp::SetEarlyPercent(_)
+        | QuotaOp::SetHttpThroughput(_)
+        | QuotaOp::SetSmppsThroughput(_) => raw_sms,
+    }
+}
+
 fn quotas_from_pg_row(row: &sqlx::postgres::PgRow) -> StoreResult<MtQuotas> {
     let balance_micros: Option<i64> = row.try_get(0)?;
     let sms_count: Option<i64> = row.try_get(1)?;
@@ -783,7 +826,7 @@ fn quotas_from_pg_row(row: &sqlx::postgres::PgRow) -> StoreResult<MtQuotas> {
     Ok(MtQuotas {
         balance: balance_micros.map(Money::from_micros),
         early_decrement_percent: early_percent.and_then(|v| u8::try_from(v).ok()),
-        submit_sm_count: sms_count.and_then(|v| u64::try_from(v).ok()),
+        submit_sm_count: sms_count.map(decode_pg_sms_count),
         http_throughput,
         smpps_throughput,
     })
@@ -1243,14 +1286,14 @@ impl Ledger for ClusterLedger {
                 let refund_bal = if matches!(op, QuotaOp::SetBalance(_)) {
                     0
                 } else {
-                    (granted_bal - spent_bal).max(0)
+                    granted_bal.saturating_sub(spent_bal)
                 };
                 let refund_sms = if matches!(op, QuotaOp::SetSmsCount(_)) {
                     0
                 } else {
-                    (granted_sms - spent_sms).max(0)
+                    granted_sms.saturating_sub(spent_sms)
                 };
-                if refund_bal > 0 || refund_sms > 0 {
+                if refund_bal != 0 || refund_sms != 0 {
                     refund_user_quotas_tx(&mut tx, uid.as_str(), refund_bal, 0, refund_sms).await?;
                 }
                 sqlx::query("DELETE FROM credit_leases WHERE lease_id = $1")
@@ -1270,11 +1313,15 @@ impl Ledger for ClusterLedger {
         .fetch_optional(&mut *tx)
         .await?;
 
-        let mut quotas = match row {
-            Some(r) => quotas_from_pg_row(&r)?,
-            None => MtQuotas::default(),
+        let (raw_sms, mut quotas) = match row {
+            Some(r) => {
+                let raw_sms: Option<i64> = r.try_get(1)?;
+                (raw_sms, quotas_from_pg_row(&r)?)
+            }
+            None => (None, MtQuotas::default()),
         };
 
+        let next_sms_i64 = compute_next_pg_sms_count(raw_sms, &op);
         apply_quota_op(&mut quotas, &op);
         let reset_escrow = matches!(op, QuotaOp::SetBalance(None));
 
@@ -1292,11 +1339,7 @@ impl Ledger for ClusterLedger {
         )
         .bind(uid.as_str())
         .bind(quotas.balance.map(Money::micros))
-        .bind(
-            quotas
-                .submit_sm_count
-                .map(|c| i64::try_from(c).unwrap_or(i64::MAX)),
-        )
+        .bind(next_sms_i64)
         .bind(quotas.early_decrement_percent.map(i16::from))
         .bind(quotas.http_throughput)
         .bind(quotas.smpps_throughput)

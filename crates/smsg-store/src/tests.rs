@@ -4164,3 +4164,721 @@ fn h22_eviction_leaves_no_stale_cache_entries() {
         }
     }
 }
+
+struct EphemeralPg {
+    pool: sqlx::PgPool,
+    container_name: Option<String>,
+}
+
+impl Drop for EphemeralPg {
+    fn drop(&mut self) {
+        if let Some(name) = &self.container_name {
+            let _ = std::process::Command::new("docker")
+                .args(["rm", "-f", name])
+                .output();
+        }
+    }
+}
+
+async fn connect_test_pg() -> Option<EphemeralPg> {
+    if let Ok(url) = std::env::var("SMSG_TEST_POSTGRES_URL") {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(8)
+            .connect(&url)
+            .await
+            .expect("connect to SMSG_TEST_POSTGRES_URL");
+        return Some(EphemeralPg {
+            pool,
+            container_name: None,
+        });
+    }
+
+    let docker_ok = std::process::Command::new("docker")
+        .args(["info", "--format", "{{.ServerVersion}}"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !docker_ok {
+        return None;
+    }
+
+    let id = Uuid::now_v7().simple().to_string();
+    let name = format!("smsg-store-test-pg-{id}");
+    let out = std::process::Command::new("docker")
+        .args([
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            &name,
+            "--tmpfs",
+            "/var/lib/postgresql/data",
+            "-p",
+            "127.0.0.1:0:5432",
+            "-e",
+            "POSTGRES_USER=smsg",
+            "-e",
+            "POSTGRES_PASSWORD=smsg",
+            "-e",
+            "POSTGRES_DB=smsg",
+            "postgres:17-alpine",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+
+    let mut guard = EphemeralPg {
+        pool: sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy("postgres://smsg:smsg@127.0.0.1:1/smsg")
+            .expect("valid lazy pg url"),
+        container_name: Some(name.clone()),
+    };
+
+    let port_out = std::process::Command::new("docker")
+        .args(["port", &name, "5432/tcp"])
+        .output()
+        .expect("docker port");
+    assert!(
+        port_out.status.success(),
+        "docker port failed: {}",
+        String::from_utf8_lossy(&port_out.stderr)
+    );
+    let port_stdout = String::from_utf8_lossy(&port_out.stdout);
+    let port_str = port_stdout
+        .lines()
+        .next()
+        .expect("docker port line")
+        .trim()
+        .rsplit(':')
+        .next()
+        .expect("host port");
+    let port: u16 = port_str.parse().expect("parse host port");
+    let url = format!("postgres://smsg:smsg@127.0.0.1:{port}/smsg");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(pool) = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(8)
+            .acquire_timeout(Duration::from_secs(2))
+            .connect(&url)
+            .await
+            && sqlx::query_scalar::<_, i32>("SELECT 1")
+                .fetch_one(&pool)
+                .await
+                .is_ok()
+        {
+            guard.pool = pool;
+            return Some(guard);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for ephemeral postgres container {name} on port {port}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn pg_quota_tuple(pool: &sqlx::PgPool, uid: &str) -> (Option<i64>, i64, Option<i64>) {
+    sqlx::query_as(
+        "SELECT balance_micros, escrowed_balance, sms_count
+         FROM user_quotas
+         WHERE uid = $1",
+    )
+    .bind(uid)
+    .fetch_one(pool)
+    .await
+    .expect("fetch user_quotas row")
+}
+
+#[tokio::test]
+async fn c3_cluster_ledger_live_pg_reconciliation_and_negative_refunds() {
+    use crate::ClusterLedger;
+
+    let Some(pg) = connect_test_pg().await else {
+        return;
+    };
+    let pool = pg.pool.clone();
+    let suffix = Uuid::now_v7().simple().to_string();
+    let tag = &suffix[suffix.len() - 6..];
+
+    let ledger = ClusterLedger::new(
+        pool.clone(),
+        CompactString::from(format!("c3-node-a-{tag}")),
+        Money::from_micros(1_000_000),
+        Duration::from_secs(30),
+    )
+    .await
+    .expect("init ClusterLedger");
+
+    // 1a. return_existing_local_lease_tx reconciles positive unflushed spend + escrow when lease row is missing.
+    let uid_ret_pos = Uid::new(format!("c3rp_{tag}")).unwrap();
+    let initial_10m = MtQuotas {
+        balance: Some(Money::from_micros(10_000_000)),
+        submit_sm_count: Some(5_000),
+        ..Default::default()
+    };
+    ledger
+        .ensure_user(&uid_ret_pos, &initial_10m)
+        .await
+        .unwrap();
+    let spec_early = ChargeSpec {
+        required_balance: Money::from_micros(100_000),
+        early_charge: Money::from_micros(100_000),
+        late_charge: Money::ZERO,
+        sms_count: 1,
+        parts: 1,
+    };
+    let _r1 = ledger
+        .charge_slow(&uid_ret_pos, &spec_early)
+        .await
+        .unwrap()
+        .unwrap();
+    let spec_split = ChargeSpec {
+        required_balance: Money::from_micros(300_000),
+        early_charge: Money::from_micros(100_000),
+        late_charge: Money::from_micros(200_000),
+        sms_count: 1,
+        parts: 1,
+    };
+    let FastCharge::Reserved(_r2) = ledger.try_charge_fast(&uid_ret_pos, &spec_split) else {
+        panic!("expected local fast reserve");
+    };
+
+    // Simulate remote reaper reclaiming the lease before local node flushed `r2`.
+    sqlx::query(
+        "UPDATE credit_leases SET expires_at = now() - INTERVAL '10 seconds' WHERE uid = $1",
+    )
+    .bind(uid_ret_pos.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ledger.reap_expired_leases().await.unwrap(), 1);
+
+    // Local return sees `row.is_none()` and must reconcile `delta_bal=100_000, delta_escrow=200_000, delta_sms=1`.
+    ledger.sync_user(&uid_ret_pos, &initial_10m).await.unwrap();
+    assert_eq!(
+        pg_quota_tuple(&pool, uid_ret_pos.as_str()).await,
+        (Some(9_800_000), 200_000, Some(4_998)),
+        "return_existing_local_lease_tx(row.is_none()) must reconcile unflushed spend and escrow"
+    );
+
+    // 1b. return_existing_local_lease_tx reconciles negative post-flush abort_charge delta when lease row is missing.
+    let uid_ret_neg = Uid::new(format!("c3rn_{tag}")).unwrap();
+    ledger
+        .ensure_user(&uid_ret_neg, &initial_10m)
+        .await
+        .unwrap();
+    let _r1 = ledger
+        .charge_slow(&uid_ret_neg, &spec_early)
+        .await
+        .unwrap()
+        .unwrap();
+    let FastCharge::Reserved(r2) = ledger.try_charge_fast(&uid_ret_neg, &spec_split) else {
+        panic!("expected local fast reserve");
+    };
+    ledger.flush_and_renew_leases().await.unwrap();
+    ledger.abort_charge(r2).await.unwrap();
+
+    sqlx::query(
+        "UPDATE credit_leases SET expires_at = now() - INTERVAL '10 seconds' WHERE uid = $1",
+    )
+    .bind(uid_ret_neg.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ledger.reap_expired_leases().await.unwrap(), 1);
+
+    ledger.sync_user(&uid_ret_neg, &initial_10m).await.unwrap();
+    assert_eq!(
+        pg_quota_tuple(&pool, uid_ret_neg.as_str()).await,
+        (Some(9_900_000), 0, Some(4_999)),
+        "return_existing_local_lease_tx(row.is_none()) must credit back negative post-flush abort_charge deltas"
+    );
+
+    // 2a. flush_and_renew_leases (rows_affected == 0) reconciles positive unflushed spend without GREATEST(0, ...) forgiveness.
+    let uid_flush_pos = Uid::new(format!("c3fp_{tag}")).unwrap();
+    let initial_2m = MtQuotas {
+        balance: Some(Money::from_micros(2_000_000)),
+        submit_sm_count: Some(2_000),
+        ..Default::default()
+    };
+    ledger
+        .ensure_user(&uid_flush_pos, &initial_2m)
+        .await
+        .unwrap();
+    let _r1 = ledger
+        .charge_slow(&uid_flush_pos, &spec_early)
+        .await
+        .unwrap()
+        .unwrap();
+    let FastCharge::Reserved(_r2) = ledger.try_charge_fast(&uid_flush_pos, &spec_split) else {
+        panic!("expected local fast reserve");
+    };
+
+    // Delete Node A's lease and simulate Peer B leasing the remaining user_quotas down to 0/0.
+    sqlx::query("DELETE FROM credit_leases WHERE uid = $1")
+        .bind(uid_flush_pos.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE user_quotas SET balance_micros = 0, sms_count = 0 WHERE uid = $1")
+        .bind(uid_flush_pos.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    ledger.flush_and_renew_leases().await.unwrap();
+    assert_eq!(
+        pg_quota_tuple(&pool, uid_flush_pos.as_str()).await,
+        (Some(-100_000), 200_000, Some(-1)),
+        "flush_and_renew_leases(rows_affected==0) must debit unflushed spend without GREATEST(0, ...) clamping"
+    );
+    let q_flush_pos = ledger.get_quotas(&uid_flush_pos).unwrap();
+    assert_eq!(
+        q_flush_pos.submit_sm_count,
+        Some(0),
+        "negative PG sms_count must decode to Some(0), never None (unlimited)"
+    );
+
+    // 2b. flush_and_renew_leases (rows_affected == 0) reconciles negative post-flush abort_charge deltas (both with and without escrow).
+    let uid_flush_neg = Uid::new(format!("c3fn_{tag}")).unwrap();
+    ledger
+        .ensure_user(&uid_flush_neg, &initial_10m)
+        .await
+        .unwrap();
+    let _r1 = ledger
+        .charge_slow(&uid_flush_neg, &spec_early)
+        .await
+        .unwrap()
+        .unwrap();
+    let FastCharge::Reserved(r_abort_early_only) =
+        ledger.try_charge_fast(&uid_flush_neg, &spec_early)
+    else {
+        panic!("expected local fast reserve");
+    };
+    ledger.flush_and_renew_leases().await.unwrap();
+    ledger.abort_charge(r_abort_early_only).await.unwrap();
+
+    sqlx::query(
+        "UPDATE credit_leases SET expires_at = now() - INTERVAL '10 seconds' WHERE uid = $1",
+    )
+    .bind(uid_flush_neg.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ledger.reap_expired_leases().await.unwrap(), 1);
+
+    ledger.flush_and_renew_leases().await.unwrap();
+    assert_eq!(
+        pg_quota_tuple(&pool, uid_flush_neg.as_str()).await,
+        (Some(9_900_000), 0, Some(4_999)),
+        "flush_and_renew_leases(rows_affected==0) must credit back negative abort_charge deltas even when escrow == 0"
+    );
+
+    // 2c. PendingLeaseClear rollback safety: if PG errors during rows_affected == 0 reconciliation, local lease and unflushed spend survive and succeed on retry.
+    let uid_flush_err = Uid::new(format!("c3fe_{tag}")).unwrap();
+    ledger
+        .ensure_user(&uid_flush_err, &initial_10m)
+        .await
+        .unwrap();
+    let _r1 = ledger
+        .charge_slow(&uid_flush_err, &spec_early)
+        .await
+        .unwrap()
+        .unwrap();
+    let FastCharge::Reserved(_r2) = ledger.try_charge_fast(&uid_flush_err, &spec_split) else {
+        panic!("expected local fast reserve");
+    };
+    sqlx::query(
+        "UPDATE credit_leases SET expires_at = now() - INTERVAL '10 seconds' WHERE uid = $1",
+    )
+    .bind(uid_flush_err.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ledger.reap_expired_leases().await.unwrap(), 1);
+
+    let trig_fn = format!("fail_user_quotas_{suffix}");
+    sqlx::query(&format!(
+        "CREATE OR REPLACE FUNCTION {trig_fn}() RETURNS trigger AS $$
+         BEGIN
+             IF NEW.uid = '{}' THEN
+                 RAISE EXCEPTION 'injected pg failure';
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql",
+        uid_flush_err.as_str()
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "CREATE TRIGGER trg_{trig_fn} BEFORE UPDATE ON user_quotas
+         FOR EACH ROW EXECUTE FUNCTION {trig_fn}()"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert!(
+        ledger.flush_and_renew_leases().await.is_err(),
+        "injected trigger must fail flush_and_renew_leases"
+    );
+
+    sqlx::query(&format!("DROP TRIGGER trg_{trig_fn} ON user_quotas"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(&format!("DROP FUNCTION {trig_fn}()"))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Retry must succeed and apply the preserved delta without dropping or orphaning it.
+    ledger.flush_and_renew_leases().await.unwrap();
+    assert_eq!(
+        pg_quota_tuple(&pool, uid_flush_err.as_str()).await,
+        (Some(9_800_000), 200_000, Some(4_998)),
+        "retry after PG error in flush_and_renew_leases must reconcile preserved unflushed spend"
+    );
+
+    // 3. Overspent lease (spent > granted) debits user_quotas without .max(0) clamping across reap/release/return/apply_quota_change.
+    let uid_over_reap = Uid::new(format!("c3or_{tag}")).unwrap();
+    ledger
+        .ensure_user(
+            &uid_over_reap,
+            &MtQuotas {
+                balance: Some(Money::from_micros(500_000)),
+                submit_sm_count: Some(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO credit_leases (lease_id, node_id, uid, granted_balance, spent_balance, granted_sms, spent_sms, expires_at)
+         VALUES ($1, 'peer-x', $2, 100000, 350000, 10, 15, now() - INTERVAL '10 seconds')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(uid_over_reap.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ledger.reap_expired_leases().await.unwrap(), 1);
+    assert_eq!(
+        pg_quota_tuple(&pool, uid_over_reap.as_str()).await,
+        (Some(250_000), 0, Some(5)),
+        "reap_expired_leases must debit overspent lease (granted - spent < 0)"
+    );
+
+    // 3b. release_all_leases orphan overspent row debits user_quotas.
+    let uid_over_rel = Uid::new(format!("c3ol_{tag}")).unwrap();
+    ledger
+        .ensure_user(
+            &uid_over_rel,
+            &MtQuotas {
+                balance: Some(Money::from_micros(500_000)),
+                submit_sm_count: Some(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO credit_leases (lease_id, node_id, uid, granted_balance, spent_balance, granted_sms, spent_sms, expires_at)
+         VALUES ($1, $2, $3, 100000, 350000, 10, 15, now() + INTERVAL '60 seconds')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(format!("c3-node-a-{tag}"))
+    .bind(uid_over_rel.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    ledger.release_all_leases().await.unwrap();
+    assert_eq!(
+        pg_quota_tuple(&pool, uid_over_rel.as_str()).await,
+        (Some(250_000), 0, Some(5)),
+        "release_all_leases must debit overspent orphan lease (granted - spent < 0)"
+    );
+
+    // 3c. return_existing_local_lease_tx overspent local lease debits user_quotas.
+    let uid_over_local = Uid::new(format!("c3oi_{tag}")).unwrap();
+    ledger
+        .ensure_user(&uid_over_local, &initial_10m)
+        .await
+        .unwrap();
+    let _r1 = ledger
+        .charge_slow(&uid_over_local, &spec_early)
+        .await
+        .unwrap()
+        .unwrap();
+    let FastCharge::Reserved(_r2) = ledger.try_charge_fast(&uid_over_local, &spec_early) else {
+        panic!("expected local fast reserve");
+    };
+    // Shrink granted_balance/granted_sms in PG below spent+unflushed to simulate an overspent lease row.
+    sqlx::query("UPDATE credit_leases SET granted_balance = 50000, granted_sms = 1 WHERE uid = $1")
+        .bind(uid_over_local.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    ledger
+        .sync_user(&uid_over_local, &initial_10m)
+        .await
+        .unwrap();
+    // user_quotas was 9_000_000 bal, 4_000 sms. Lease had granted=(50_000, 1), spent+delta=(200_000, 2) -> refund=(-150_000, -1).
+    assert_eq!(
+        pg_quota_tuple(&pool, uid_over_local.as_str()).await,
+        (Some(8_850_000), 0, Some(3_999)),
+        "return_existing_local_lease_tx must debit overspent local lease"
+    );
+
+    // 3d. apply_quota_change revokes peer lease without .max(0) clamping on non-overridden dimensions.
+    let uid_over_peer = Uid::new(format!("c3op_{tag}")).unwrap();
+    ledger
+        .ensure_user(
+            &uid_over_peer,
+            &MtQuotas {
+                balance: Some(Money::from_micros(500_000)),
+                submit_sm_count: Some(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO credit_leases (lease_id, node_id, uid, granted_balance, spent_balance, granted_sms, spent_sms, expires_at)
+         VALUES ($1, 'peer-b', $2, 100000, 350000, 10, 15, now() + INTERVAL '60 seconds')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(uid_over_peer.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let after_set_bal = ledger
+        .apply_quota_change(
+            &uid_over_peer,
+            QuotaOp::SetBalance(Some(Money::from_micros(900_000))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_set_bal.submit_sm_count, Some(5));
+    assert_eq!(
+        pg_quota_tuple(&pool, uid_over_peer.as_str()).await,
+        (Some(900_000), 0, Some(5))
+    );
+
+    sqlx::query(
+        "INSERT INTO credit_leases (lease_id, node_id, uid, granted_balance, spent_balance, granted_sms, spent_sms, expires_at)
+         VALUES ($1, 'peer-b', $2, 100000, 350000, 10, 15, now() + INTERVAL '60 seconds')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(uid_over_peer.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let after_set_sms = ledger
+        .apply_quota_change(&uid_over_peer, QuotaOp::SetSmsCount(Some(100)))
+        .await
+        .unwrap();
+    assert_eq!(after_set_sms.balance, Some(Money::from_micros(650_000)));
+    assert_eq!(
+        pg_quota_tuple(&pool, uid_over_peer.as_str()).await,
+        (Some(650_000), 0, Some(100))
+    );
+
+    // 4. Negative sms_count decoding & signed overdraft carry-forward in apply_quota_change.
+    let uid_neg_sms = Uid::new(format!("c3ns_{tag}")).unwrap();
+    sqlx::query(
+        "INSERT INTO user_quotas (uid, balance_micros, sms_count, early_percent, http_throughput, smpps_throughput, escrowed_balance)
+         VALUES ($1, 1000000, -3, 100, NULL, NULL, 0)",
+    )
+    .bind(uid_neg_sms.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    ledger
+        .sync_user(
+            &uid_neg_sms,
+            &MtQuotas {
+                balance: Some(Money::from_micros(1_000_000)),
+                submit_sm_count: Some(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ledger.get_quotas(&uid_neg_sms).unwrap().submit_sm_count,
+        Some(0),
+        "negative PG sms_count must decode to Some(0), never None"
+    );
+    let deny = ledger.charge_slow(&uid_neg_sms, &spec_early).await.unwrap();
+    assert!(
+        deny.is_err(),
+        "negative PG sms_count must deny charge_slow, not treat as unlimited"
+    );
+
+    // Non-SMS QuotaOps must preserve raw negative sms_count = -3 untouched in PG.
+    for op in [
+        QuotaOp::AdjustBalance(Money::from_micros(500_000)),
+        QuotaOp::SetEarlyPercent(Some(50)),
+        QuotaOp::SetHttpThroughput(Some(25.0)),
+        QuotaOp::SetSmppsThroughput(Some(10.0)),
+    ] {
+        let q = ledger.apply_quota_change(&uid_neg_sms, op).await.unwrap();
+        assert_eq!(q.submit_sm_count, Some(0));
+        assert_eq!(
+            pg_quota_tuple(&pool, uid_neg_sms.as_str()).await.2,
+            Some(-3)
+        );
+    }
+
+    // Negative AdjustSmsCount on an already-negative overdraft preserves -3 without inventing or forgiving debt.
+    let q_neg_adj = ledger
+        .apply_quota_change(&uid_neg_sms, QuotaOp::AdjustSmsCount(-2))
+        .await
+        .unwrap();
+    assert_eq!(q_neg_adj.submit_sm_count, Some(0));
+    assert_eq!(
+        pg_quota_tuple(&pool, uid_neg_sms.as_str()).await.2,
+        Some(-3)
+    );
+
+    // Positive AdjustSmsCount carries negative overdraft forward: -3 + 2 = -1, then -1 + 5 = 4.
+    let q_topup1 = ledger
+        .apply_quota_change(&uid_neg_sms, QuotaOp::AdjustSmsCount(2))
+        .await
+        .unwrap();
+    assert_eq!(q_topup1.submit_sm_count, Some(0));
+    assert_eq!(
+        pg_quota_tuple(&pool, uid_neg_sms.as_str()).await.2,
+        Some(-1)
+    );
+
+    let q_topup2 = ledger
+        .apply_quota_change(&uid_neg_sms, QuotaOp::AdjustSmsCount(5))
+        .await
+        .unwrap();
+    assert_eq!(q_topup2.submit_sm_count, Some(4));
+    assert_eq!(pg_quota_tuple(&pool, uid_neg_sms.as_str()).await.2, Some(4));
+
+    // Negative AdjustSmsCount on positive balance floors at 0.
+    let q_sub = ledger
+        .apply_quota_change(&uid_neg_sms, QuotaOp::AdjustSmsCount(-10))
+        .await
+        .unwrap();
+    assert_eq!(q_sub.submit_sm_count, Some(0));
+    assert_eq!(pg_quota_tuple(&pool, uid_neg_sms.as_str()).await.2, Some(0));
+
+    // SetSmsCount(Some(7)) and SetSmsCount(None).
+    let q_set = ledger
+        .apply_quota_change(&uid_neg_sms, QuotaOp::SetSmsCount(Some(7)))
+        .await
+        .unwrap();
+    assert_eq!(q_set.submit_sm_count, Some(7));
+    let q_unlim = ledger
+        .apply_quota_change(&uid_neg_sms, QuotaOp::SetSmsCount(None))
+        .await
+        .unwrap();
+    assert_eq!(q_unlim.submit_sm_count, None);
+
+    // 5. Missing lease with zero unflushed deltas clears local lease cleanly without altering user_quotas.
+    let uid_zero_missing = Uid::new(format!("c3zm_{tag}")).unwrap();
+    ledger
+        .ensure_user(&uid_zero_missing, &initial_10m)
+        .await
+        .unwrap();
+    let _r1 = ledger
+        .charge_slow(&uid_zero_missing, &spec_early)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query(
+        "UPDATE credit_leases SET expires_at = now() - INTERVAL '10 seconds' WHERE uid = $1",
+    )
+    .bind(uid_zero_missing.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ledger.reap_expired_leases().await.unwrap(), 1);
+    ledger.flush_and_renew_leases().await.unwrap();
+    assert_eq!(
+        pg_quota_tuple(&pool, uid_zero_missing.as_str()).await,
+        (Some(9_900_000), 0, Some(4_999)),
+        "missing lease with zero unflushed deltas must clear cleanly without modifying user_quotas"
+    );
+}
+
+#[test]
+fn c3_decode_and_compute_pg_sms_count_unit() {
+    use crate::cluster::ledger::{compute_next_pg_sms_count, decode_pg_sms_count};
+
+    assert_eq!(decode_pg_sms_count(-5), 0);
+    assert_eq!(decode_pg_sms_count(i64::MIN), 0);
+    assert_eq!(decode_pg_sms_count(0), 0);
+    assert_eq!(decode_pg_sms_count(42), 42);
+
+    assert_eq!(
+        compute_next_pg_sms_count(Some(-3), &QuotaOp::SetSmsCount(None)),
+        None
+    );
+    assert_eq!(
+        compute_next_pg_sms_count(Some(-3), &QuotaOp::SetSmsCount(Some(5))),
+        Some(5)
+    );
+    assert_eq!(
+        compute_next_pg_sms_count(None, &QuotaOp::SetSmsCount(Some(5))),
+        Some(5)
+    );
+    assert_eq!(
+        compute_next_pg_sms_count(Some(-3), &QuotaOp::AdjustSmsCount(5)),
+        Some(2)
+    );
+    assert_eq!(
+        compute_next_pg_sms_count(Some(-3), &QuotaOp::AdjustSmsCount(2)),
+        Some(-1)
+    );
+    assert_eq!(
+        compute_next_pg_sms_count(Some(10), &QuotaOp::AdjustSmsCount(5)),
+        Some(15)
+    );
+    assert_eq!(
+        compute_next_pg_sms_count(Some(-3), &QuotaOp::AdjustSmsCount(-2)),
+        Some(-3)
+    );
+    assert_eq!(
+        compute_next_pg_sms_count(Some(4), &QuotaOp::AdjustSmsCount(-10)),
+        Some(0)
+    );
+    assert_eq!(
+        compute_next_pg_sms_count(None, &QuotaOp::AdjustSmsCount(5)),
+        None
+    );
+    assert_eq!(
+        compute_next_pg_sms_count(Some(-3), &QuotaOp::AdjustBalance(Money::from_micros(100))),
+        Some(-3)
+    );
+    assert_eq!(
+        compute_next_pg_sms_count(
+            Some(-3),
+            &QuotaOp::SetBalance(Some(Money::from_micros(100)))
+        ),
+        Some(-3)
+    );
+    assert_eq!(
+        compute_next_pg_sms_count(Some(-3), &QuotaOp::SetEarlyPercent(Some(50))),
+        Some(-3)
+    );
+    assert_eq!(
+        compute_next_pg_sms_count(Some(-3), &QuotaOp::SetHttpThroughput(Some(10.0))),
+        Some(-3)
+    );
+    assert_eq!(
+        compute_next_pg_sms_count(Some(-3), &QuotaOp::SetSmppsThroughput(Some(10.0))),
+        Some(-3)
+    );
+}
