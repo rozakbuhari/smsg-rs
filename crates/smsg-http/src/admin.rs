@@ -3325,6 +3325,12 @@ struct DlqPurgeQuery {
     cid: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct DlqReplayQuery {
+    #[serde(default)]
+    complimentary: bool,
+}
+
 async fn list_dlq(State(state): State<AdminState>, Query(query): Query<DlqListQuery>) -> Response {
     let cid = match query
         .cid
@@ -3349,9 +3355,15 @@ async fn replay_dlq(
     State(state): State<AdminState>,
     audit_ctx: Option<Extension<AuditContext>>,
     Path(id): Path<String>,
+    Query(query): Query<DlqReplayQuery>,
 ) -> Response {
-    match state.engine.replay_dlq(&id).await {
+    match state
+        .engine
+        .replay_dlq_with_options(&id, query.complimentary)
+        .await
+    {
         Ok(true) => {
+            let detail = query.complimentary.then(|| "complimentary=true".to_owned());
             record_audit(
                 &state,
                 audit_ctx.as_deref(),
@@ -3359,11 +3371,27 @@ async fn replay_dlq(
                 "dlq",
                 id.as_str(),
                 "ok",
-                None,
+                detail,
             );
-            ok_json(serde_json::json!({ "replayed": true, "id": id }))
+            ok_json(serde_json::json!({
+                "replayed": true,
+                "id": id,
+                "complimentary": query.complimentary,
+            }))
         }
         Ok(false) => err_resp(StatusCode::NOT_FOUND, format!("DLQ entry '{id}' not found")),
+        Err(e @ GatewayError::Charging(_)) => {
+            record_audit(
+                &state,
+                audit_ctx.as_deref(),
+                "dlq.replay",
+                "dlq",
+                id.as_str(),
+                "error",
+                Some(e.to_string()),
+            );
+            err_resp(StatusCode::PAYMENT_REQUIRED, e.to_string())
+        }
         Err(e) => {
             record_audit(
                 &state,

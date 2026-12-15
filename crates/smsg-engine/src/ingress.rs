@@ -371,14 +371,18 @@ fn compute_idempotency_fingerprint(
 
 /// Drop guard that automatically rolls back a reserved ledger charge on tokio if the enclosing
 /// future is cancelled between `reserve_charge` and `append_ingress` completion.
-struct ChargeReservationGuard {
+pub(crate) struct ChargeReservationGuard {
     ledger: Arc<AnyLedger>,
     uid: Uid,
     reservation: Option<ChargeReservation>,
 }
 
 impl ChargeReservationGuard {
-    fn new(ledger: Arc<AnyLedger>, uid: Uid, reservation: Option<ChargeReservation>) -> Self {
+    pub(crate) fn new(
+        ledger: Arc<AnyLedger>,
+        uid: Uid,
+        reservation: Option<ChargeReservation>,
+    ) -> Self {
         Self {
             ledger,
             uid,
@@ -386,15 +390,15 @@ impl ChargeReservationGuard {
         }
     }
 
-    fn token(&self) -> Option<smsg_store::ChargeToken> {
+    pub(crate) fn token(&self) -> Option<smsg_store::ChargeToken> {
         self.reservation.as_ref().map(|r| r.token.clone())
     }
 
-    fn take(&mut self) -> Option<ChargeReservation> {
+    pub(crate) fn take(&mut self) -> Option<ChargeReservation> {
         self.reservation.take()
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.reservation = None;
     }
 }
@@ -1775,6 +1779,32 @@ fn compute_expires_at(validity_period: Option<&str>, now: DateTime<Utc>) -> Opti
     None
 }
 
+pub(crate) async fn reserve_charge_spec(
+    ledger: &Arc<AnyLedger>,
+    uid: &Uid,
+    spec: &ChargeSpec,
+) -> Result<Option<ChargeReservation>, GatewayError> {
+    if spec.required_balance <= Money::ZERO
+        && spec.early_charge <= Money::ZERO
+        && spec.late_charge <= Money::ZERO
+        && spec.sms_count == 0
+    {
+        return Ok(None);
+    }
+
+    match ledger.try_charge_fast(uid, spec) {
+        FastCharge::Reserved(res) => Ok(Some(res)),
+        FastCharge::Denied(err) => Err(err),
+        FastCharge::NeedsAsync => match ledger.charge_slow(uid, spec).await {
+            Ok(Ok(res)) => Ok(Some(res)),
+            Ok(Err(err)) => Err(err),
+            Err(store_err) => Err(GatewayError::Internal(format!(
+                "ledger charge failed: {store_err}"
+            ))),
+        },
+    }
+}
+
 async fn reserve_charge(
     ledger: &Arc<AnyLedger>,
     uid: &Uid,
@@ -1791,17 +1821,7 @@ async fn reserve_charge(
         parts: bill.parts.min(u8::MAX as u64) as u8,
     };
 
-    match ledger.try_charge_fast(uid, &spec) {
-        FastCharge::Reserved(res) => Ok(Some(res)),
-        FastCharge::Denied(err) => Err(err),
-        FastCharge::NeedsAsync => match ledger.charge_slow(uid, &spec).await {
-            Ok(Ok(res)) => Ok(Some(res)),
-            Ok(Err(err)) => Err(err),
-            Err(store_err) => Err(GatewayError::Internal(format!(
-                "ledger charge failed: {store_err}"
-            ))),
-        },
-    }
+    reserve_charge_spec(ledger, uid, &spec).await
 }
 
 /// Helper to read `MtQuotas` from live ledger or snapshot fallback.

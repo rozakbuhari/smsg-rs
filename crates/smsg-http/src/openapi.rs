@@ -613,6 +613,13 @@ fn build_admin_core_paths() -> Value {
                         "in": "path",
                         "required": true,
                         "schema": { "type": "string" }
+                    },
+                    {
+                        "name": "complimentary",
+                        "in": "query",
+                        "required": false,
+                        "description": "When true, skip re-charging balance/SMS quota and strip billing metadata so the replay cannot settle or refund.",
+                        "schema": { "type": "boolean", "default": false }
                     }
                 ],
                 "responses": {
@@ -625,6 +632,7 @@ fn build_admin_core_paths() -> Value {
                         }
                     },
                     "401": admin_error_response("Unauthorized Admin Bearer token"),
+                    "402": admin_error_response("Insufficient balance or submit_sm_count quota to re-charge DLQ replay"),
                     "404": admin_error_response("DLQ entry not found")
                 }
             }
@@ -1693,10 +1701,11 @@ fn build_admin_schemas() -> Value {
         },
         "DlqReplayResponse": {
             "type": "object",
-            "required": ["replayed", "id"],
+            "required": ["replayed", "id", "complimentary"],
             "properties": {
                 "replayed": { "type": "boolean" },
-                "id": { "type": "string" }
+                "id": { "type": "string" },
+                "complimentary": { "type": "boolean" }
             }
         },
         "DlqPurgeResponse": {

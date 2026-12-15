@@ -906,6 +906,34 @@ async fn process_leased_part(leased: LeasedPart, ctx: &EgressWorkerCtx) {
         .await;
 }
 
+/// Computes the per-part `(early_amount, late_amount, sms_count)` used both when refunding
+/// a permanently failed/dead-lettered part and when re-charging it on billed DLQ replay.
+pub(crate) fn per_part_recoverable_charge(
+    charge: &smsg_store::ChargeToken,
+    part_no: u8,
+    refund_on_permanent_failure: bool,
+) -> (Money, Money, u64) {
+    let total_parts = i64::from(charge.parts.max(1));
+    let early = if refund_on_permanent_failure && charge.early > Money::ZERO {
+        let base = charge.early.micros() / total_parts;
+        let rem = if part_no == 1 {
+            charge.early.micros() % total_parts
+        } else {
+            0
+        };
+        Money::from_micros(base + rem)
+    } else {
+        Money::ZERO
+    };
+    let late = charge.late;
+    let sms_count = if refund_on_permanent_failure && charge.parts > 0 {
+        1
+    } else {
+        0
+    };
+    (early, late, sms_count)
+}
+
 async fn refund_or_release_on_failure(
     leased: &LeasedPart,
     ledger: &Arc<AnyLedger>,
@@ -915,24 +943,8 @@ async fn refund_or_release_on_failure(
         return;
     };
     let part = &leased.part;
-    let total_parts = i64::from(charge.parts.max(1));
-    let early_refund = if engine_cfg.refund_on_permanent_failure && charge.early > Money::ZERO {
-        let base = charge.early.micros() / total_parts;
-        let rem = if part.part_no == 1 {
-            charge.early.micros() % total_parts
-        } else {
-            0
-        };
-        Money::from_micros(base + rem)
-    } else {
-        Money::ZERO
-    };
-    let late_escrow_release = charge.late;
-    let sms_count = if engine_cfg.refund_on_permanent_failure && charge.parts > 0 {
-        1
-    } else {
-        0
-    };
+    let (early_refund, late_escrow_release, sms_count) =
+        per_part_recoverable_charge(charge, part.part_no, engine_cfg.refund_on_permanent_failure);
     if early_refund <= Money::ZERO && late_escrow_release <= Money::ZERO && sms_count == 0 {
         return;
     }

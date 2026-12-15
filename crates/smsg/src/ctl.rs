@@ -338,7 +338,12 @@ pub enum DlqCommand {
         limit: Option<usize>,
     },
     /// Replay a dead-lettered message back to its connector queue.
-    Replay { id: String },
+    Replay {
+        id: String,
+        /// Replay without re-charging balance or SMS count quota (strips billing metadata).
+        #[arg(long, default_value_t = false)]
+        complimentary: bool,
+    },
     /// Permanently purge dead-lettered messages (requires --yes).
     Purge {
         #[arg(long)]
@@ -583,6 +588,8 @@ struct DlqEntryDto {
 struct DlqReplayResponse {
     replayed: bool,
     id: String,
+    #[serde(default)]
+    complimentary: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -755,6 +762,15 @@ impl AdminClient {
 
     async fn post_empty(&self, segments: &[&str]) -> Result<Value> {
         self.request_json::<()>(Method::POST, segments, &[], None)
+            .await
+    }
+
+    async fn post_empty_with_query(
+        &self,
+        segments: &[&str],
+        query: &[(&str, String)],
+    ) -> Result<Value> {
+        self.request_json::<()>(Method::POST, segments, query, None)
             .await
     }
 
@@ -1431,17 +1447,31 @@ async fn execute_dlq(client: &AdminClient, cmd: &DlqCommand, json: bool) -> Resu
             }
             Ok(table.render_with_empty("Dead-Letter Queue is empty."))
         }
-        DlqCommand::Replay { id } => {
-            let val = client.post_empty(&["admin", "dlq", id, "replay"]).await?;
+        DlqCommand::Replay { id, complimentary } => {
+            let query = if *complimentary {
+                vec![("complimentary", "true".to_owned())]
+            } else {
+                Vec::new()
+            };
+            let val = client
+                .post_empty_with_query(&["admin", "dlq", id, "replay"], &query)
+                .await?;
             if json {
                 return pretty_json(&val);
             }
             let resp: DlqReplayResponse =
                 serde_json::from_value(val).context("failed to decode DLQ replay response")?;
-            Ok(format!(
-                "DLQ message '{}' replayed={}.",
-                resp.id, resp.replayed
-            ))
+            if resp.complimentary {
+                Ok(format!(
+                    "DLQ message '{}' replayed={} (complimentary).",
+                    resp.id, resp.replayed
+                ))
+            } else {
+                Ok(format!(
+                    "DLQ message '{}' replayed={}.",
+                    resp.id, resp.replayed
+                ))
+            }
         }
         DlqCommand::Purge { cid, yes } => {
             if !yes {
@@ -2533,6 +2563,7 @@ mod tests {
             ],
             &["smsgctl", "dlq", "list", "--cid", "smsc1", "--limit", "50"],
             &["smsgctl", "dlq", "replay", "dlq-1"],
+            &["smsgctl", "dlq", "replay", "dlq-1", "--complimentary"],
             &["smsgctl", "dlq", "purge", "--cid", "smsc1", "--yes"],
             &["smsgctl", "shell"],
         ];
@@ -2591,6 +2622,7 @@ mod tests {
         connector_started: Arc<Mutex<Vec<(String, bool)>>>,
         banned_users: Arc<Mutex<Vec<String>>>,
         replayed_ids: Arc<Mutex<Vec<String>>>,
+        replayed_complimentary: Arc<Mutex<Vec<(String, bool)>>>,
         created_groups: Arc<Mutex<Vec<(String, bool)>>>,
         created_users: Arc<Mutex<Vec<Value>>>,
         flushed_mt: Arc<Mutex<usize>>,
@@ -3155,12 +3187,25 @@ mod tests {
                     post(
                         |State(st): State<MockState>,
                          headers: HeaderMap,
-                         Path(id): Path<String>| async move {
+                         Path(id): Path<String>,
+                         Query(q): Query<HashMap<String, String>>| async move {
                             if let Err(r) = check_auth(&headers, &st.expected_token) {
                                 return r;
                             }
+                            let complimentary = q
+                                .get("complimentary")
+                                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
                             st.replayed_ids.lock().unwrap().push(id.clone());
-                            Json(serde_json::json!({ "replayed": true, "id": id })).into_response()
+                            st.replayed_complimentary
+                                .lock()
+                                .unwrap()
+                                .push((id.clone(), complimentary));
+                            Json(serde_json::json!({
+                                "replayed": true,
+                                "id": id,
+                                "complimentary": complimentary,
+                            }))
+                            .into_response()
                         },
                     ),
                 )
@@ -3470,6 +3515,7 @@ mod tests {
             &CtlCommand::Dlq {
                 cmd: DlqCommand::Replay {
                     id: "dlq-001".to_owned(),
+                    complimentary: false,
                 },
             },
             false,
@@ -3477,9 +3523,29 @@ mod tests {
         .await
         .expect("dlq replay");
         assert!(dlq_replay.contains("replayed=true"));
+        assert!(!dlq_replay.contains("complimentary"));
         assert_eq!(
             state.replayed_ids.lock().unwrap().as_slice(),
             &["dlq-001".to_owned()]
+        );
+
+        let dlq_replay_free = execute_command(
+            &client,
+            &CtlCommand::Dlq {
+                cmd: DlqCommand::Replay {
+                    id: "dlq-002".to_owned(),
+                    complimentary: true,
+                },
+            },
+            false,
+        )
+        .await
+        .expect("dlq replay --complimentary");
+        assert!(dlq_replay_free.contains("replayed=true"));
+        assert!(dlq_replay_free.contains("(complimentary)"));
+        assert_eq!(
+            state.replayed_complimentary.lock().unwrap().as_slice(),
+            &[("dlq-001".to_owned(), false), ("dlq-002".to_owned(), true)]
         );
 
         // Purge without --yes must fail before hitting the server.

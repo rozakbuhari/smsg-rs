@@ -2990,4 +2990,214 @@ mod tests {
 
         engine.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn admin_dlq_replay_recharges_by_default_returns_402_and_supports_complimentary() {
+        use bytes::Bytes;
+        use chrono::Utc;
+        use compact_str::CompactString;
+        use smsg_core::{Money, Uid};
+        use smsg_store::{
+            ChargeToken, EgressDisposition, EgressOutcome, IngressEnvelope, MessageLog, MtPart,
+            PartitionKey,
+        };
+        use uuid::Uuid;
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = GatewayEngine::open(dir.path(), EngineConfig::default())
+            .await
+            .unwrap();
+        let cid = Cid::new("smsc1").unwrap();
+        let key = PartitionKey::new(cid.clone(), 0);
+
+        engine
+            .config_store
+            .upsert_group(&Group::new(Gid::new("g1").unwrap()))
+            .await
+            .unwrap();
+        let mut u = User::new(
+            Uid::new("u_dlq_http").unwrap(),
+            Gid::new("g1").unwrap(),
+            "dlq_http_user",
+            PasswordHash::from_legacy_md5_plain("pw"),
+        );
+        u.mt.quotas.balance = Some(Money::from_f64_rounded(1.0));
+        u.mt.quotas.submit_sm_count = Some(5);
+        engine.config_store.upsert_user(&u).await.unwrap();
+        engine.reload_snapshot().await.unwrap();
+
+        // Seed two dead-lettered messages with ChargeToken (early=0.40, late=0.60, parts=1).
+        let uid = Uid::new_unchecked("u_dlq_http");
+        for dst in ["6281110001", "6281110002"] {
+            let parent = Uuid::now_v7();
+            let part = MtPart {
+                parent_msg_id: parent,
+                part_no: 1,
+                total_parts: 1,
+                cid: cid.clone(),
+                priority: 0,
+                source_addr: CompactString::new("ACME"),
+                destination_addr: CompactString::new(dst),
+                short_message: Bytes::from_static(b"hello"),
+                data_coding: 0,
+                esm_class: 0x03,
+                registered_delivery: 0,
+                validity_period: None,
+                schedule_delivery_time: None,
+                protocol_id: 0,
+                replace_if_present_flag: 0,
+                sm_default_msg_id: 0,
+                service_type: CompactString::default(),
+                source_addr_ton: 5,
+                source_addr_npi: 0,
+                dest_addr_ton: 1,
+                dest_addr_npi: 1,
+                custom_tlvs: Default::default(),
+                sar_ref: None,
+                created_at: Utc::now(),
+                expires_at: None,
+                traceparent: None,
+                client_ref: None,
+                uid: Some(CompactString::new("u_dlq_http")),
+                gid: Some(CompactString::new("g1")),
+                source_connector: None,
+                unit_rate_micros: 1_000_000,
+                total_charge_micros: 1_000_000,
+                tags: Default::default(),
+            };
+            engine
+                .message_log
+                .append_ingress(IngressEnvelope {
+                    parent_msg_id: parent,
+                    parts: [part].into_iter().collect(),
+                    charge: Some(ChargeToken {
+                        uid: uid.clone(),
+                        lease_id: Uuid::now_v7(),
+                        lease_seq: 1,
+                        early: Money::from_f64_rounded(0.4),
+                        late: Money::from_f64_rounded(0.6),
+                        parts: 1,
+                    }),
+                    dlr_origin: None,
+                })
+                .await
+                .unwrap();
+        }
+        let leased = engine
+            .message_log
+            .lease(&key, 10, std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(leased.len(), 2);
+        for item in leased {
+            engine
+                .message_log
+                .settle_egress(EgressDisposition {
+                    record_id: item.record_id,
+                    parent_msg_id: item.part.parent_msg_id,
+                    part_no: item.part.part_no,
+                    outcome: EgressOutcome::DeadLetter {
+                        reason: CompactString::new("ESME_RINVDSTADR"),
+                    },
+                    settle_late_bill: None,
+                    lease_generation: 0,
+                })
+                .await
+                .unwrap();
+        }
+
+        let dlq_entries = engine.list_dlq(Some(&cid), 10).await.unwrap();
+        assert_eq!(dlq_entries.len(), 2);
+        let id1 = dlq_entries[0].id.clone();
+        let id2 = dlq_entries[1].id.clone();
+
+        let app = admin_router(engine.clone(), Some("admin-secret".into()), false);
+        let auth = "Bearer admin-secret";
+
+        // 1. Default billed replay succeeds, returns complimentary=false, and deducts 1.00 + 1 SMS.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/admin/dlq/{id1}/replay"))
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(body["replayed"], true);
+        assert_eq!(body["id"], id1);
+        assert_eq!(body["complimentary"], false);
+        let q = engine.ledger.get_quotas(&uid).unwrap();
+        assert_eq!(q.balance, Some(Money::from_f64_rounded(0.6)));
+        assert_eq!(q.submit_sm_count, Some(4));
+
+        // 2. Remaining balance (0.60 - 0.60 escrowed = 0.00 available) is insufficient for id2 -> 402!
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/admin/dlq/{id2}/replay"))
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(engine.list_dlq(Some(&cid), 10).await.unwrap().len(), 1);
+
+        // 3. ?complimentary=true succeeds without charging and returns complimentary=true.
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/admin/dlq/{id2}/replay?complimentary=true"))
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body_str(r).await).unwrap();
+        assert_eq!(body["replayed"], true);
+        assert_eq!(body["id"], id2);
+        assert_eq!(body["complimentary"], true);
+        assert!(engine.list_dlq(Some(&cid), 10).await.unwrap().is_empty());
+
+        // Settle id2 from active queue and verify it has charge == None (cannot settle or refund).
+        let replayed_parts = engine
+            .message_log
+            .lease(&key, 10, std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        let free_part = replayed_parts
+            .iter()
+            .find(|p| p.part.destination_addr == "6281110002")
+            .expect("complimentary part re-enqueued");
+        assert!(
+            free_part.charge.is_none(),
+            "complimentary replay must strip ChargeToken"
+        );
+
+        // 4. Verify embedded admin UI includes the confirmed "Replay (free)" control.
+        let r = app
+            .clone()
+            .oneshot(Request::get("/ui").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let ui_html = body_str(r).await;
+        assert!(ui_html.contains("Replay (free)"));
+        assert!(ui_html.contains("?complimentary=true"));
+
+        engine.shutdown().await;
+    }
 }

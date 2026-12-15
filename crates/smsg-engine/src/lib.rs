@@ -60,11 +60,13 @@ pub use throwers::{
 
 use crate::api_keys::{ApiKeyTouchDebouncer, authenticate_api_key_with_stores};
 use crate::dlr::LiveDlrCache;
+use crate::egress::per_part_recoverable_charge;
+use crate::ingress::{ChargeReservationGuard, reserve_charge_spec};
 use chrono::{DateTime, Utc};
 use compact_str::CompactString;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use smsg_core::{AuthCache, Cid, GatewayError, Uid, User};
+use smsg_core::{AuthCache, Cid, GatewayError, Money, Uid, User};
 use smsg_router::{
     CompiledTable, GatewaySnapshot, InterceptorRule, MoRoute, MtRoute, SnapshotStore,
 };
@@ -72,9 +74,10 @@ use smsg_smpp::{SmppServerRegistry, SmppServerStats};
 use smsg_sms::MoReassembler;
 use smsg_store::{
     AnyCdrStore, AnyConfigStore, AnyDlrStore, AnyLedger, AnyMessageLog, ApiKeyRecord, CdrStore,
-    ClusterCdrStore, ConfigStore, DlqEntry, DlrConfig, DlrStore, InterceptorDirection, MessageLog,
-    NatsClientConfig, StandaloneCdrStore, StandaloneConfigStore, StandaloneDlrStore,
-    StandaloneLedger, StandaloneMessageLog, WalConfig, open_sqlite_pool,
+    ChargeSpec, ClusterCdrStore, ConfigStore, DlqEntry, DlrConfig, DlrStore, InterceptorDirection,
+    Ledger, MessageLog, NatsClientConfig, ReplayDlqOptions, StandaloneCdrStore,
+    StandaloneConfigStore, StandaloneDlrStore, StandaloneLedger, StandaloneMessageLog, WalConfig,
+    open_sqlite_pool,
 };
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -1062,20 +1065,134 @@ impl GatewayEngine {
             .map_err(|e| GatewayError::Internal(format!("list_dlq failed: {e}")))
     }
 
-    /// Replays a dead-lettered MT entry back into the active log and increments
-    /// `telemetry.dlq_replayed_total` on success.
+    /// Replays a dead-lettered MT entry back into the active log, re-charging per-part quota
+    /// by default (`complimentary = false`), and increments `telemetry.dlq_replayed_total` on
+    /// success.
     pub async fn replay_dlq(&self, id: &str) -> Result<bool, GatewayError> {
-        let replayed = self
+        self.replay_dlq_with_options(id, false).await
+    }
+
+    /// Replays a dead-lettered MT entry back into the active log with explicit billing control:
+    /// - `complimentary = false`: re-charges per-part early/late/SMS quota, guards the reservation
+    ///   with [`ChargeReservationGuard`], mints a fresh `parent_msg_id`, and wakes connector egress.
+    /// - `complimentary = true`: skips re-charging and strips `charge` (`None`) so neither late
+    ///   settlement nor future failure refunds can fire, while still waking connector egress.
+    pub async fn replay_dlq_with_options(
+        &self,
+        id: &str,
+        complimentary: bool,
+    ) -> Result<bool, GatewayError> {
+        let Some(meta) = self
             .message_log
-            .replay_dlq(id)
+            .peek_dlq(id)
             .await
-            .map_err(|e| GatewayError::Internal(format!("replay_dlq failed: {e}")))?;
-        if replayed {
-            self.telemetry
-                .dlq_replayed_total
-                .fetch_add(1, Ordering::Relaxed);
+            .map_err(|e| GatewayError::Internal(format!("peek_dlq failed: {e}")))?
+        else {
+            return Ok(false);
+        };
+
+        if complimentary {
+            let replayed = self
+                .message_log
+                .replay_dlq_with_options(
+                    id,
+                    ReplayDlqOptions {
+                        new_parent_msg_id: None,
+                        charge: Some(None),
+                        skip_early_charge_recovery: true,
+                    },
+                )
+                .await
+                .map_err(|e| GatewayError::Internal(format!("replay_dlq failed: {e}")))?;
+            if replayed {
+                self.telemetry
+                    .dlq_replayed_total
+                    .fetch_add(1, Ordering::Relaxed);
+                self.connectors.notify_egress(&meta.cid);
+            }
+            return Ok(replayed);
         }
-        Ok(replayed)
+
+        let mut charge_guard = if let Some(ref orig) = meta.charge {
+            let (early_charge, late_charge, sms_count) = per_part_recoverable_charge(
+                orig,
+                meta.part_no,
+                self.config.refund_on_permanent_failure,
+            );
+            let required_balance =
+                Money::from_micros(early_charge.micros().saturating_add(late_charge.micros()));
+            // Set `parts = 0` when `sms_count == 0` so standalone WAL crash recovery never deducts
+            // an extra `submit_sm_count`, while late-escrow paths still use `parts.max(1)`.
+            let parts = u8::try_from(sms_count).unwrap_or(1);
+            let spec = ChargeSpec {
+                required_balance,
+                early_charge,
+                late_charge,
+                sms_count,
+                parts,
+            };
+            let reservation = reserve_charge_spec(&self.ledger, &orig.uid, &spec).await?;
+            reservation.map(|res| {
+                ChargeReservationGuard::new(Arc::clone(&self.ledger), orig.uid.clone(), Some(res))
+            })
+        } else {
+            None
+        };
+
+        let fresh_parent_id = Uuid::now_v7();
+        let override_charge = charge_guard
+            .as_ref()
+            .and_then(ChargeReservationGuard::token);
+        let res = self
+            .message_log
+            .replay_dlq_with_options(
+                id,
+                ReplayDlqOptions {
+                    new_parent_msg_id: Some(fresh_parent_id),
+                    charge: Some(override_charge),
+                    skip_early_charge_recovery: false,
+                },
+            )
+            .await;
+
+        match res {
+            Ok(true) => {
+                if let Some(ref mut guard) = charge_guard {
+                    guard.disarm();
+                }
+                self.telemetry
+                    .dlq_replayed_total
+                    .fetch_add(1, Ordering::Relaxed);
+                self.connectors.notify_egress(&meta.cid);
+                Ok(true)
+            }
+            Ok(false) => {
+                if let Some(mut guard) = charge_guard
+                    && let Some(reservation) = guard.take()
+                    && let Err(abort_err) = self.ledger.abort_charge(reservation).await
+                {
+                    warn!(
+                        error = %abort_err,
+                        id,
+                        "failed to abort DLQ replay ledger charge after concurrent race"
+                    );
+                }
+                Ok(false)
+            }
+            Err(e) => {
+                if let Some(mut guard) = charge_guard
+                    && let Some(reservation) = guard.take()
+                    && let Err(abort_err) = self.ledger.abort_charge(reservation).await
+                {
+                    warn!(
+                        error = %abort_err,
+                        id,
+                        "failed to abort DLQ replay ledger charge after store error"
+                    );
+                }
+                Err(GatewayError::Internal(format!("replay_dlq failed: {e}")))
+            }
+        }
     }
 
     /// Purges dead-lettered MT entries (optionally scoped to `cid`) and increments
