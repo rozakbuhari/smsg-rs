@@ -74,6 +74,9 @@ struct UserQuotaState {
     checkpointed_version: u64,
     persisted_wal_seq: u64,
     persisted_lease_seq: u32,
+    /// Settled/refunded dedup keys applied to this user since the last SQLite commit.
+    /// Captured atomically alongside `balance_micros`/`escrowed_micros` under `self.state`.
+    pending_settled: Vec<(Uuid, u8, i64)>,
 }
 
 struct UserQuotaAtomics {
@@ -82,14 +85,21 @@ struct UserQuotaAtomics {
 
 struct UserSnapshot {
     quotas: MtQuotas,
+    escrowed_micros: i64,
     dirty_version: u64,
     is_dirty: bool,
     lease_seq: u32,
     persisted_wal_seq: u64,
+    pending_settled: Vec<(Uuid, u8, i64)>,
 }
 
 impl UserQuotaAtomics {
-    fn from_quotas(q: &MtQuotas, persisted_wal_seq: u64, persisted_lease_seq: u32) -> Self {
+    fn from_quotas(
+        q: &MtQuotas,
+        escrowed_micros: i64,
+        persisted_wal_seq: u64,
+        persisted_lease_seq: u32,
+    ) -> Self {
         let mut next_lease_seq = persisted_lease_seq.wrapping_add(1);
         if next_lease_seq == 0 {
             next_lease_seq = 1;
@@ -97,7 +107,11 @@ impl UserQuotaAtomics {
         Self {
             state: Mutex::new(UserQuotaState {
                 balance_micros: q.balance.map(Money::micros),
-                escrowed_micros: 0,
+                escrowed_micros: if q.balance.is_some() {
+                    escrowed_micros.max(0)
+                } else {
+                    0
+                },
                 sms_count: q
                     .submit_sm_count
                     .map(|c| i64::try_from(c).unwrap_or(i64::MAX)),
@@ -110,6 +124,7 @@ impl UserQuotaAtomics {
                 checkpointed_version: 0,
                 persisted_wal_seq,
                 persisted_lease_seq,
+                pending_settled: Vec::new(),
             }),
         }
     }
@@ -130,14 +145,24 @@ impl UserQuotaAtomics {
     }
 
     fn snapshot_for_checkpoint(&self) -> UserSnapshot {
-        let st = self.state.lock();
+        let mut st = self.state.lock();
         UserSnapshot {
             quotas: Self::snapshot_quotas(&st),
+            escrowed_micros: st.escrowed_micros.max(0),
             dirty_version: st.dirty_version,
             is_dirty: st.dirty_version > st.checkpointed_version,
             lease_seq: st.last_issued_lease_seq,
             persisted_wal_seq: st.persisted_wal_seq,
+            pending_settled: std::mem::take(&mut st.pending_settled),
         }
+    }
+
+    fn restore_pending_settled(&self, keys: Vec<(Uuid, u8, i64)>) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock();
+        st.pending_settled.extend(keys);
     }
 
     fn mark_checkpointed(&self, dirty_version: u64, wal_seq: u64, lease_seq: u32) {
@@ -255,21 +280,27 @@ impl UserQuotaAtomics {
         st.dirty_version = st.dirty_version.saturating_add(1);
     }
 
-    fn apply_settle(&self, amount_micros: i64) {
-        if amount_micros == 0 {
-            return;
-        }
+    fn apply_settle_and_record(&self, amount_micros: i64, settled_key: (Uuid, u8, i64)) {
         let mut st = self.state.lock();
-        if let Some(ref mut bal) = st.balance_micros {
-            *bal = bal.saturating_sub(amount_micros);
-            if amount_micros > 0 {
-                st.escrowed_micros = st.escrowed_micros.saturating_sub(amount_micros).max(0);
+        if amount_micros != 0 {
+            if let Some(ref mut bal) = st.balance_micros {
+                *bal = bal.saturating_sub(amount_micros);
+                if amount_micros > 0 {
+                    st.escrowed_micros = st.escrowed_micros.saturating_sub(amount_micros).max(0);
+                }
             }
+            st.dirty_version = st.dirty_version.saturating_add(1);
         }
-        st.dirty_version = st.dirty_version.saturating_add(1);
+        st.pending_settled.push(settled_key);
     }
 
-    fn apply_refund(&self, early_refund: i64, late_escrow_release: i64, sms_refund: i64) {
+    fn apply_refund_and_record(
+        &self,
+        early_refund: i64,
+        late_escrow_release: i64,
+        sms_refund: i64,
+        settled_key: (Uuid, u8, i64),
+    ) {
         let mut st = self.state.lock();
         if let Some(ref mut bal) = st.balance_micros {
             if early_refund > 0 {
@@ -288,6 +319,7 @@ impl UserQuotaAtomics {
             *cnt = cnt.saturating_add(sms_refund).max(0);
         }
         st.dirty_version = st.dirty_version.saturating_add(1);
+        st.pending_settled.push(settled_key);
     }
 
     fn replay_early_charge(&self, seq: u64, charge: &ChargeToken) -> bool {
@@ -301,10 +333,18 @@ impl UserQuotaAtomics {
         }
 
         let early_micros = charge.early.micros();
-        if early_micros > 0
-            && let Some(ref mut bal) = st.balance_micros
-        {
-            *bal = bal.saturating_sub(early_micros);
+        let late_total_micros = charge
+            .late
+            .micros()
+            .saturating_mul(i64::from(charge.parts.max(1)))
+            .max(0);
+        if let Some(ref mut bal) = st.balance_micros {
+            if early_micros > 0 {
+                *bal = bal.saturating_sub(early_micros);
+            }
+            if late_total_micros > 0 {
+                st.escrowed_micros = st.escrowed_micros.saturating_add(late_total_micros);
+            }
         }
         let sms = i64::from(charge.parts);
         if sms > 0
@@ -378,10 +418,42 @@ pub struct StandaloneLedger {
     pool: SqlitePool,
     users: RwLock<HashMap<Uid, Arc<UserQuotaAtomics>>>,
     settled_dedup: Cache<(Uuid, u8), ()>,
-    pending_settled: Mutex<Vec<(Uuid, u8, i64)>>,
+    /// Fallback queue only for settlements/refunds targeting an unknown `uid` (not in `users`).
+    orphan_settled: Mutex<Vec<(Uuid, u8, i64)>>,
     checkpoint_wal_seq: AtomicU64,
     wal_seq_provider: RwLock<Option<WalSeqProvider>>,
     admin_lock: AsyncMutex<()>,
+}
+
+fn atomics_from_sqlite_row(
+    row: &sqlx::sqlite::SqliteRow,
+) -> StoreResult<(u64, Arc<UserQuotaAtomics>)> {
+    let balance_micros: Option<i64> = row.try_get("balance_micros")?;
+    let escrowed_micros: i64 = row.try_get("escrowed_micros")?;
+    let sms_count: Option<i64> = row.try_get("sms_count")?;
+    let early_percent: Option<i64> = row.try_get("early_percent")?;
+    let http_throughput: Option<f64> = row.try_get("http_throughput")?;
+    let smpps_throughput: Option<f64> = row.try_get("smpps_throughput")?;
+    let wal_seq_raw: i64 = row.try_get("wal_seq")?;
+    let lease_seq_raw: i64 = row.try_get("lease_seq")?;
+
+    let user_wal_seq = u64::try_from(wal_seq_raw).unwrap_or(0);
+    let user_lease_seq = u32::try_from(lease_seq_raw.max(0)).unwrap_or(0);
+
+    let quotas = MtQuotas {
+        balance: balance_micros.map(Money::from_micros),
+        early_decrement_percent: early_percent.and_then(|v| u8::try_from(v).ok()),
+        submit_sm_count: sms_count.and_then(|v| u64::try_from(v).ok()),
+        http_throughput,
+        smpps_throughput,
+    };
+    let atomics = Arc::new(UserQuotaAtomics::from_quotas(
+        &quotas,
+        escrowed_micros.max(0),
+        user_wal_seq,
+        user_lease_seq,
+    ));
+    Ok((user_wal_seq, atomics))
 }
 
 impl StandaloneLedger {
@@ -394,7 +466,7 @@ impl StandaloneLedger {
         init_schema(&pool).await?;
 
         let rows = sqlx::query(
-            "SELECT uid, balance_micros, sms_count, early_percent, http_throughput, smpps_throughput, wal_seq, lease_seq
+            "SELECT uid, balance_micros, escrowed_micros, sms_count, early_percent, http_throughput, smpps_throughput, wal_seq, lease_seq
              FROM user_quotas",
         )
         .fetch_all(&pool)
@@ -404,38 +476,15 @@ impl StandaloneLedger {
         let mut min_wal_seq: Option<u64> = None;
 
         for row in rows {
-            let raw_uid: String = row.try_get(0)?;
-            let balance_micros: Option<i64> = row.try_get(1)?;
-            let sms_count: Option<i64> = row.try_get(2)?;
-            let early_percent: Option<i64> = row.try_get(3)?;
-            let http_throughput: Option<f64> = row.try_get(4)?;
-            let smpps_throughput: Option<f64> = row.try_get(5)?;
-            let wal_seq_raw: i64 = row.try_get(6)?;
-            let lease_seq_raw: i64 = row.try_get(7)?;
-
-            let user_wal_seq = u64::try_from(wal_seq_raw).unwrap_or(0);
-            let user_lease_seq = u32::try_from(lease_seq_raw.max(0)).unwrap_or(0);
+            let raw_uid: String = row.try_get("uid")?;
+            let (user_wal_seq, atomics) = atomics_from_sqlite_row(&row)?;
 
             min_wal_seq = Some(match min_wal_seq {
                 Some(cur) => cur.min(user_wal_seq),
                 None => user_wal_seq,
             });
 
-            let quotas = MtQuotas {
-                balance: balance_micros.map(Money::from_micros),
-                early_decrement_percent: early_percent.and_then(|v| u8::try_from(v).ok()),
-                submit_sm_count: sms_count.and_then(|v| u64::try_from(v).ok()),
-                http_throughput,
-                smpps_throughput,
-            };
-            map.insert(
-                Uid::new_unchecked(raw_uid),
-                Arc::new(UserQuotaAtomics::from_quotas(
-                    &quotas,
-                    user_wal_seq,
-                    user_lease_seq,
-                )),
-            );
+            map.insert(Uid::new_unchecked(raw_uid), atomics);
         }
 
         let settled_dedup = Cache::builder().max_capacity(SETTLE_DEDUP_CAPACITY).build();
@@ -464,7 +513,7 @@ impl StandaloneLedger {
             pool,
             users: RwLock::new(map),
             settled_dedup,
-            pending_settled: Mutex::new(Vec::new()),
+            orphan_settled: Mutex::new(Vec::new()),
             checkpoint_wal_seq: AtomicU64::new(min_wal_seq.unwrap_or(0)),
             wal_seq_provider: RwLock::new(None),
             admin_lock: AsyncMutex::new(()),
@@ -503,9 +552,9 @@ impl StandaloneLedger {
             return Ok(());
         }
         let cp = self.checkpoint_wal_seq.load(Ordering::Acquire);
-        let atomics = Arc::new(UserQuotaAtomics::from_quotas(initial, cp, 0));
+        let atomics = Arc::new(UserQuotaAtomics::from_quotas(initial, 0, cp, 0));
         let mut tx = self.pool.begin().await?;
-        upsert_quota_row(&mut tx, uid, initial, cp, 0).await?;
+        upsert_quota_row(&mut tx, uid, initial, 0, cp, 0).await?;
         tx.commit().await?;
         self.users.write().insert(uid.clone(), atomics);
         Ok(())
@@ -530,26 +579,60 @@ impl StandaloneLedger {
         Ok(target_seq.max(self.checkpoint_wal_seq.load(Ordering::Acquire)))
     }
 
+    async fn resolve_user_atomics(&self, uid: &Uid) -> StoreResult<Option<Arc<UserQuotaAtomics>>> {
+        if let Some(atomics) = self.users.read().get(uid).cloned() {
+            return Ok(Some(atomics));
+        }
+        let _guard = self.admin_lock.lock().await;
+        if let Some(atomics) = self.users.read().get(uid).cloned() {
+            return Ok(Some(atomics));
+        }
+        self.load_user_from_sqlite(uid).await
+    }
+
+    async fn record_dedup_settlement(
+        &self,
+        parent_msg_id: Uuid,
+        part_no: u8,
+        uid: &Uid,
+        apply: impl FnOnce(&UserQuotaAtomics, (Uuid, u8, i64)),
+    ) -> StoreResult<(bool, Option<Arc<UserQuotaAtomics>>)> {
+        let dedup_key = (parent_msg_id, part_no);
+        if self.settled_dedup.get(&dedup_key).is_some() {
+            return Ok((false, None));
+        }
+
+        // Resolve user BEFORE committing `settled_dedup` so transient SQLite read failures
+        // never permanently suppress future retries of this settlement/refund.
+        let atomics = self.resolve_user_atomics(uid).await?;
+
+        let mut is_new = false;
+        self.settled_dedup.get_with(dedup_key, || {
+            is_new = true;
+        });
+        if !is_new {
+            return Ok((false, None));
+        }
+
+        let settled_key = (parent_msg_id, part_no, Utc::now().timestamp());
+        if let Some(atomics) = atomics {
+            apply(&atomics, settled_key);
+            Ok((true, Some(atomics)))
+        } else {
+            self.orphan_settled.lock().push(settled_key);
+            Ok((true, None))
+        }
+    }
+
     /// Replays uncheckpointed early charges recovered from the WAL, skipping any charge
     /// already covered by the user's persisted `(wal_seq, lease_seq)` watermark.
     pub async fn replay_early_charges(&self, charges: &[(u64, ChargeToken)]) -> StoreResult<usize> {
         let mut applied = 0usize;
         for (seq, charge) in charges {
-            if charge.early <= Money::ZERO && charge.parts == 0 {
+            if charge.early <= Money::ZERO && charge.late <= Money::ZERO && charge.parts == 0 {
                 continue;
             }
-            let atomics = {
-                let guard = self.users.read();
-                guard.get(&charge.uid).cloned()
-            };
-            let atomics = match atomics {
-                Some(a) => Some(a),
-                None => {
-                    let _guard = self.admin_lock.lock().await;
-                    self.load_user_from_sqlite(&charge.uid).await?
-                }
-            };
-            if let Some(atomics) = atomics
+            if let Some(atomics) = self.resolve_user_atomics(&charge.uid).await?
                 && atomics.replay_early_charge(*seq, charge)
             {
                 applied += 1;
@@ -592,9 +675,9 @@ impl StandaloneLedger {
             })
             .collect();
 
-        let drained_settled: Vec<(Uuid, u8, i64)> = {
-            let mut pending = self.pending_settled.lock();
-            std::mem::take(&mut *pending)
+        let orphan_drained: Vec<(Uuid, u8, i64)> = {
+            let mut orphan = self.orphan_settled.lock();
+            std::mem::take(&mut *orphan)
         };
 
         let commit_res: StoreResult<usize> = async {
@@ -606,30 +689,27 @@ impl StandaloneLedger {
                     || force_uid.is_some_and(|f| f == uid)
                     || target_wal_seq > snap.persisted_wal_seq;
                 if must_write {
-                    upsert_quota_row(&mut tx, uid, &snap.quotas, target_wal_seq, snap.lease_seq)
-                        .await?;
+                    upsert_quota_row(
+                        &mut tx,
+                        uid,
+                        &snap.quotas,
+                        snap.escrowed_micros,
+                        target_wal_seq,
+                        snap.lease_seq,
+                    )
+                    .await?;
                     written += 1;
                 }
             }
 
-            if !drained_settled.is_empty() {
-                for &(msg_id, part_no, settled_at) in &drained_settled {
-                    sqlx::query(
-                        "INSERT OR IGNORE INTO settled_bills (parent_msg_id, part_no, settled_at)
-                         VALUES (?1, ?2, ?3)",
-                    )
-                    .bind(msg_id.to_string())
-                    .bind(i64::from(part_no))
-                    .bind(settled_at)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                let prune_cutoff = Utc::now().timestamp() - SETTLED_BILLS_RETENTION_SECS;
-                sqlx::query("DELETE FROM settled_bills WHERE settled_at < ?1")
-                    .bind(prune_cutoff)
-                    .execute(&mut *tx)
-                    .await?;
-            }
+            persist_settled_bills(
+                &mut tx,
+                snapshots
+                    .iter()
+                    .flat_map(|(_, _, s)| s.pending_settled.iter())
+                    .chain(orphan_drained.iter()),
+            )
+            .await?;
 
             tx.commit().await?;
             Ok(written)
@@ -655,11 +735,57 @@ impl StandaloneLedger {
                 Ok(written)
             }
             Err(err) => {
-                // Restore drained settled keys so they are persisted on the next checkpoint.
-                if !drained_settled.is_empty() {
-                    let mut pending = self.pending_settled.lock();
-                    pending.extend(drained_settled);
+                // Restore drained settled keys back to each user (and orphans) so they are
+                // persisted on the next checkpoint.
+                for (_, atomics, snap) in snapshots {
+                    atomics.restore_pending_settled(snap.pending_settled);
                 }
+                if !orphan_drained.is_empty() {
+                    self.orphan_settled.lock().extend(orphan_drained);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Persists a single user's quota row and pending `settled_bills` keys atomically under
+    /// `admin_lock`, preserving `uid`'s existing `wal_seq` watermark without advancing global
+    /// `checkpoint_wal_seq` or touching other users' rows.
+    async fn persist_single_user_locked(
+        &self,
+        uid: &Uid,
+        atomics: &Arc<UserQuotaAtomics>,
+    ) -> StoreResult<()> {
+        let snap = atomics.snapshot_for_checkpoint();
+
+        let commit_res: StoreResult<()> = async {
+            let mut tx = self.pool.begin().await?;
+            upsert_quota_row(
+                &mut tx,
+                uid,
+                &snap.quotas,
+                snap.escrowed_micros,
+                snap.persisted_wal_seq,
+                snap.lease_seq,
+            )
+            .await?;
+            persist_settled_bills(&mut tx, snap.pending_settled.iter()).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+
+        match commit_res {
+            Ok(()) => {
+                atomics.mark_checkpointed(
+                    snap.dirty_version,
+                    snap.persisted_wal_seq,
+                    snap.lease_seq,
+                );
+                Ok(())
+            }
+            Err(err) => {
+                atomics.restore_pending_settled(snap.pending_settled);
                 Err(err)
             }
         }
@@ -667,7 +793,7 @@ impl StandaloneLedger {
 
     async fn load_user_from_sqlite(&self, uid: &Uid) -> StoreResult<Option<Arc<UserQuotaAtomics>>> {
         let row = sqlx::query(
-            "SELECT balance_micros, sms_count, early_percent, http_throughput, smpps_throughput, wal_seq, lease_seq
+            "SELECT balance_micros, escrowed_micros, sms_count, early_percent, http_throughput, smpps_throughput, wal_seq, lease_seq
              FROM user_quotas WHERE uid = ?1",
         )
         .bind(uid.as_str())
@@ -678,26 +804,7 @@ impl StandaloneLedger {
             return Ok(None);
         };
 
-        let balance_micros: Option<i64> = row.try_get(0)?;
-        let sms_count: Option<i64> = row.try_get(1)?;
-        let early_percent: Option<i64> = row.try_get(2)?;
-        let http_throughput: Option<f64> = row.try_get(3)?;
-        let smpps_throughput: Option<f64> = row.try_get(4)?;
-        let wal_seq_raw: i64 = row.try_get(5)?;
-        let lease_seq_raw: i64 = row.try_get(6)?;
-
-        let quotas = MtQuotas {
-            balance: balance_micros.map(Money::from_micros),
-            early_decrement_percent: early_percent.and_then(|v| u8::try_from(v).ok()),
-            submit_sm_count: sms_count.and_then(|v| u64::try_from(v).ok()),
-            http_throughput,
-            smpps_throughput,
-        };
-        let atomics = Arc::new(UserQuotaAtomics::from_quotas(
-            &quotas,
-            u64::try_from(wal_seq_raw).unwrap_or(0),
-            u32::try_from(lease_seq_raw.max(0)).unwrap_or(0),
-        ));
+        let (_, atomics) = atomics_from_sqlite_row(&row)?;
         self.users.write().insert(uid.clone(), atomics.clone());
         Ok(Some(atomics))
     }
@@ -707,15 +814,17 @@ async fn upsert_quota_row(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     uid: &Uid,
     q: &MtQuotas,
+    escrowed_micros: i64,
     wal_seq: u64,
     lease_seq: u32,
 ) -> StoreResult<()> {
     sqlx::query(
         "INSERT INTO user_quotas
-            (uid, balance_micros, sms_count, early_percent, http_throughput, smpps_throughput, wal_seq, lease_seq)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            (uid, balance_micros, escrowed_micros, sms_count, early_percent, http_throughput, smpps_throughput, wal_seq, lease_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(uid) DO UPDATE SET
             balance_micros = excluded.balance_micros,
+            escrowed_micros = excluded.escrowed_micros,
             sms_count = excluded.sms_count,
             early_percent = excluded.early_percent,
             http_throughput = excluded.http_throughput,
@@ -725,6 +834,11 @@ async fn upsert_quota_row(
     )
     .bind(uid.as_str())
     .bind(q.balance.map(Money::micros))
+    .bind(if q.balance.is_some() {
+        escrowed_micros.max(0)
+    } else {
+        0
+    })
     .bind(q.submit_sm_count.map(|c| i64::try_from(c).unwrap_or(i64::MAX)))
     .bind(q.early_decrement_percent.map(i64::from))
     .bind(q.http_throughput)
@@ -733,6 +847,33 @@ async fn upsert_quota_row(
     .bind(i64::from(lease_seq))
     .execute(&mut **tx)
     .await?;
+    Ok(())
+}
+
+async fn persist_settled_bills<'a>(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    keys: impl Iterator<Item = &'a (Uuid, u8, i64)>,
+) -> StoreResult<()> {
+    let mut any = false;
+    for &(msg_id, part_no, settled_at) in keys {
+        any = true;
+        sqlx::query(
+            "INSERT OR IGNORE INTO settled_bills (parent_msg_id, part_no, settled_at)
+             VALUES (?1, ?2, ?3)",
+        )
+        .bind(msg_id.to_string())
+        .bind(i64::from(part_no))
+        .bind(settled_at)
+        .execute(&mut **tx)
+        .await?;
+    }
+    if any {
+        let prune_cutoff = Utc::now().timestamp() - SETTLED_BILLS_RETENTION_SECS;
+        sqlx::query("DELETE FROM settled_bills WHERE settled_at < ?1")
+            .bind(prune_cutoff)
+            .execute(&mut **tx)
+            .await?;
+    }
     Ok(())
 }
 
@@ -778,82 +919,52 @@ impl Ledger for StandaloneLedger {
     }
 
     async fn abort_charge(&self, reservation: ChargeReservation) -> StoreResult<()> {
-        let atomics = self.users.read().get(&reservation.token.uid).cloned();
-        if let Some(atomics) = atomics {
-            atomics.abort_reservation(&reservation);
-        }
-        Ok(())
+        let Some(atomics) = self.resolve_user_atomics(&reservation.token.uid).await? else {
+            return Ok(());
+        };
+        atomics.abort_reservation(&reservation);
+        let _guard = self.admin_lock.lock().await;
+        self.persist_single_user_locked(&reservation.token.uid, &atomics)
+            .await
     }
 
     async fn settle(&self, event: BillingEvent) -> StoreResult<bool> {
-        let dedup_key = (event.parent_msg_id, event.part_no);
-        let mut is_new = false;
-        self.settled_dedup.get_with(dedup_key, || {
-            is_new = true;
-        });
-        if !is_new {
-            return Ok(false);
-        }
-
-        let atomics = {
-            let guard = self.users.read();
-            guard.get(&event.uid).cloned()
-        };
-        let atomics = match atomics {
-            Some(a) => Some(a),
-            None => {
-                let _guard = self.admin_lock.lock().await;
-                self.load_user_from_sqlite(&event.uid).await?
-            }
-        };
-
-        if let Some(atomics) = atomics {
-            atomics.apply_settle(event.amount.micros());
-        }
-        self.pending_settled.lock().push((
-            event.parent_msg_id,
-            event.part_no,
-            Utc::now().timestamp(),
-        ));
-        Ok(true)
+        let (applied, _) = self
+            .record_dedup_settlement(
+                event.parent_msg_id,
+                event.part_no,
+                &event.uid,
+                |atomics, settled_key| {
+                    atomics.apply_settle_and_record(event.amount.micros(), settled_key);
+                },
+            )
+            .await?;
+        Ok(applied)
     }
 
     async fn refund_charge(&self, event: RefundEvent) -> StoreResult<bool> {
-        let dedup_key = (event.parent_msg_id, event.part_no);
-        let mut is_new = false;
-        self.settled_dedup.get_with(dedup_key, || {
-            is_new = true;
-        });
-        if !is_new {
-            return Ok(false);
+        let sms_refund = i64::try_from(event.sms_count).unwrap_or(i64::MAX);
+        let (applied, atomics) = self
+            .record_dedup_settlement(
+                event.parent_msg_id,
+                event.part_no,
+                &event.uid,
+                |atomics, settled_key| {
+                    atomics.apply_refund_and_record(
+                        event.early_refund.micros(),
+                        event.late_escrow_release.micros(),
+                        sms_refund,
+                        settled_key,
+                    );
+                },
+            )
+            .await?;
+        if applied && let Some(atomics) = atomics {
+            let _guard = self.admin_lock.lock().await;
+            self.persist_single_user_locked(&event.uid, &atomics)
+                .await?;
         }
-
-        let atomics = {
-            let guard = self.users.read();
-            guard.get(&event.uid).cloned()
-        };
-        let atomics = match atomics {
-            Some(a) => Some(a),
-            None => {
-                let _guard = self.admin_lock.lock().await;
-                self.load_user_from_sqlite(&event.uid).await?
-            }
-        };
-
-        if let Some(atomics) = atomics {
-            let sms_refund = i64::try_from(event.sms_count).unwrap_or(i64::MAX);
-            atomics.apply_refund(
-                event.early_refund.micros(),
-                event.late_escrow_release.micros(),
-                sms_refund,
-            );
-        }
-        self.pending_settled.lock().push((
-            event.parent_msg_id,
-            event.part_no,
-            Utc::now().timestamp(),
-        ));
-        Ok(true)
+        Ok(applied)
     }
 
     async fn apply_quota_change(&self, uid: &Uid, op: QuotaOp) -> StoreResult<MtQuotas> {
@@ -864,7 +975,12 @@ impl Ledger for StandaloneLedger {
         } else if let Some(loaded) = self.load_user_from_sqlite(uid).await? {
             loaded
         } else {
-            let fresh = Arc::new(UserQuotaAtomics::from_quotas(&MtQuotas::default(), cp, 0));
+            let fresh = Arc::new(UserQuotaAtomics::from_quotas(
+                &MtQuotas::default(),
+                0,
+                cp,
+                0,
+            ));
             self.users.write().insert(uid.clone(), fresh.clone());
             fresh
         };

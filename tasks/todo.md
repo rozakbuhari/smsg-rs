@@ -1,172 +1,120 @@
-# Tasks: `ingress-lifecycle-and-ci`
+# Tasks: `standalone-storage-durability`
 
-Plan: [tasks/plan.md](plan.md) · Spec: [spec/SPEC-ingress-lifecycle-and-ci.md](../spec/SPEC-ingress-lifecycle-and-ci.md)
+Plan: [tasks/plan.md](plan.md) · Spec: [spec/SPEC-standalone-storage-durability.md](../spec/SPEC-standalone-storage-durability.md)
 
 ---
 
-## Task 1: Unify byte-safe trusted-proxy client IP extraction across `smsg-core`, `smsg-http`, and `smsg-grpc` (`H6`)
+## Task 1: Make `StandaloneLedger` checkpointing atomic per-user and persist/recover `escrowed_micros` (`C4`)
 
-**Description:** Add canonical byte-safe `extract_forwarded_client_ip` and `parse_forwarded_ip_token` helpers in `crates/smsg-core/src/proxy.rs` (scanning `X-Forwarded-For` raw bytes right-to-left, tolerating `[IPv6]` and `:port`, never falling back to `X-Real-IP` when any `X-Forwarded-For` header is present, reading rightmost `X-Real-IP` when XFF is absent, and matching both raw and canonical IPv4 against `trusted_proxies`). Delegate `crates/smsg-http/src/proxy.rs` and `crates/smsg-grpc/src/service.rs` to it.
+**Description:** Move `pending_settled` inside each user's `UserQuotaState` mutex (with a fallback `orphan_settled` for unknown users) so `settle`/`refund_charge` mutations + dedup-key recording and `snapshot_for_checkpoint()` are atomic per user (rolling back `settled_dedup` if `load_user_from_sqlite` errors, and restoring `pending_settled` on SQLite commit failure). Add SQLite migration `0003_standalone_ledger_escrow.sql` adding `escrowed_micros INTEGER NOT NULL DEFAULT 0` to `user_quotas`, persist/reload `escrowed_micros` in `StandaloneLedger`, and restore uncheckpointed late escrow during WAL `replay_early_charges` (including 0%-early / 100%-late charges in `StandaloneMessageLog`).
 
 **Acceptance criteria:**
-- [x] `X-Forwarded-For: \x80, 198.51.100.7` alongside `X-Real-IP: 10.0.0.99` extracts `198.51.100.7` in both HTTP and gRPC.
-- [x] A fully malformed `X-Forwarded-For` header with `X-Real-IP` present falls back to canonical `peer_ip`, never `X-Real-IP`.
-- [x] `[2001:db8::1]:443`, `[2001:db8::1]`, and `203.0.113.5:54321` parse cleanly.
-- [x] When no `X-Forwarded-For` header exists and multiple `X-Real-IP` headers exist, the rightmost `X-Real-IP` is used.
-- [x] IPv4-mapped IPv6 CIDRs (`::ffff:10.0.0.0/104`) in `trusted_proxies` match in both HTTP and gRPC.
+- [x] Concurrent `settle()` + `checkpoint_to_sqlite()` stress test never persists a `settled_bills` key without its corresponding balance deduction or vice versa.
+- [x] Split-billed reservations (`50%` early / `50%` late) persist `escrowed_micros` across SQLite reopen and reject overdraft submissions after restart.
+- [x] Uncheckpointed split-billed (and 0%-early / 100%-late) WAL `Ingress` entries restore `escrowed_micros` during `replay_early_charges`, and subsequent `replay_billing_events` deducts it cleanly.
+- [x] Migration `0003_standalone_ledger_escrow.sql` upgrades a pre-existing `user_quotas` table cleanly with `escrowed_micros = 0`.
 
 **Verification:**
-- [x] Tests pass: `cargo nextest run -p smsg-core -p smsg-http -p smsg-grpc`
-- [x] WASM check: `cargo check -p smsg-wasm --target wasm32-unknown-unknown`
-- [x] Lint clean: `cargo clippy -p smsg-core -p smsg-http -p smsg-grpc --all-targets -- -D warnings`
+- [x] Tests pass: `cargo nextest run -p smsg-store`
+- [x] Lint clean: `cargo clippy -p smsg-store --all-targets -- -D warnings`
+- [x] Task gate passes: `node scripts/verify.mjs task`
 
 **Dependencies:** None
 
 **Files likely touched:**
-- `crates/smsg-core/src/proxy.rs`
-- `crates/smsg-core/src/lib.rs`
-- `crates/smsg-http/src/proxy.rs`
-- `crates/smsg-grpc/src/service.rs`
+- `crates/smsg-store/migrations/sqlite/0003_standalone_ledger_escrow.sql`
+- `crates/smsg-store/src/standalone/ledger.rs`
+- `crates/smsg-store/src/standalone/log.rs`
+- `crates/smsg-store/src/tests.rs`
 
 **Estimated scope:** Medium (4 files)
 
 ---
 
-## Task 2: Eliminate `/secure/sendbatch` memory amplification OOM and make batch workers cancel-aware (`C2`)
+## Task 2: Persist `refund_charge` and `abort_charge` durably per-user in `StandaloneLedger` (`C5`)
 
-**Description:** Harden `handle_secure_sendbatch` in `crates/smsg-http/src/rest.rs` to acquire `batch_semaphore` before parsing/storing recipients, cap `content` (`64 KiB`) and `hex_content` (`128 KiB`), replace eager `Vec<MtSubmitRequest>` cloning with `Arc`-shared `BatchGroup` templates + lazy per-recipient expansion (capped at `16 MiB` estimated bytes), and honor `engine.cancel.cancelled()` in `schedule_at` sleep and the dispatch loop.
+**Description:** Add `persist_single_user_locked(&self, uid, atomics)` under `admin_lock` in `crates/smsg-store/src/standalone/ledger.rs` to atomically upsert `uid`'s `user_quotas` row (with `wal_seq = snap.persisted_wal_seq`, never advancing global `checkpoint_wal_seq` or touching other users) and insert `uid`'s `pending_settled` into `settled_bills` in one SQLite transaction, restoring `pending_settled` on commit error. Invoke it before returning from `StandaloneLedger::refund_charge` and `StandaloneLedger::abort_charge`.
 
 **Acceptance criteria:**
-- [x] A `/secure/sendbatch` request with `globals.content` > `64 KiB` (or `hex_content` > `128 KiB`) is rejected with `400 Bad Request` before expansion.
-- [x] When `batch_semaphore` is saturated, `/secure/sendbatch` returns `429 Too Many Requests` before parsing/expanding `payload.messages`.
-- [x] A 10,000-recipient batch with `Arc`-shared template succeeds cleanly without multiplying template memory by 10,000×.
-- [x] Triggering `engine.cancel.cancel()` exits a sleeping `schedule_at` batch task immediately and releases its `batch_semaphore` permit.
+- [x] `refund_charge` followed by a simulated crash (drop without periodic checkpoint) + reopen preserves the refunded balance, released `escrowed_micros`, restored `sms_count`, and `settled_bills` dedup key (preventing double-refund on replay).
+- [x] `abort_charge` after a mid-flight checkpoint followed by a simulated crash + reopen preserves the restored balance, `escrowed_micros`, and `sms_count`.
+- [x] Persisting a single user via `refund_charge` or `abort_charge` does NOT advance global `checkpoint_wal_seq` or skip another user's uncheckpointed WAL early charges on recovery.
 
 **Verification:**
-- [x] Tests pass: `cargo nextest run -p smsg-http`
-- [x] Lint clean: `cargo clippy -p smsg-http --all-targets -- -D warnings`
+- [x] Tests pass: `cargo nextest run -p smsg-store`
+- [x] Lint clean: `cargo clippy -p smsg-store --all-targets -- -D warnings`
+- [x] Task gate passes: `node scripts/verify.mjs task`
 
-**Dependencies:** None
+**Dependencies:** Task 1
 
 **Files likely touched:**
-- `crates/smsg-http/src/rest.rs`
-- `crates/smsg-http/tests/wave3_http_fixes.rs` (or `crates/smsg-http/src/lib.rs` tests)
+- `crates/smsg-store/src/standalone/ledger.rs`
+- `crates/smsg-store/src/tests.rs`
 
 **Estimated scope:** Small (2 files)
 
 ---
 
-## Task 3: Fix GitHub Actions command injection in `release.yml` and scope workflow permissions (`H8`)
+## Checkpoint: After Tasks 1–2
+- [ ] `cargo nextest run -p smsg-store` passes
+- [ ] `cargo clippy -p smsg-store --all-targets -- -D warnings` passes
 
-**Description:** Replace all direct `${{ inputs.* }}` and `${{ steps.*.outputs.* }}` bash interpolations in `.github/workflows/release.yml` with `env:` variables, enforce strict semver tag validation (`^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$`), scope write permissions down to per-job minimal sets in `release.yml`, and add top-level `permissions: { contents: read }` to `.github/workflows/ci.yml`.
+---
+
+## Task 3: Add generation-fenced `settle_egress`, commit `settling` guard, and safe retry promotion in `StandaloneMessageLog` (`H21`)
+
+**Description:** Add `#[serde(default)] pub lease_generation: u64` to `LeasedPart` and `EgressDisposition` in `crates/smsg-store/src/traits.rs` and propagate `leased.lease_generation` in `crates/smsg-engine/src/egress.rs` (updating test struct literals with `lease_generation: 0`). In `crates/smsg-store/src/standalone/log.rs`, assign `lease_generation >= 1` on `lease`, fence stale `settle_egress` calls (returning `Ok(())` no-op with `warn!`) both on entry and inside `flush_batch`, add an `InFlightEntry::settling` guard during `fjall` commit/persist (clearing and re-arming on error), fence `DelayCommand::CancelLease` by generation, and guard `DelayedWork::Retry` promotion with `retry_keys` + `record_to_segment` / `in_flight` liveness checks.
 
 **Acceptance criteria:**
-- [x] Zero `${{ inputs.` or `${{ steps.` interpolations remain inside `run:` blocks in `.github/workflows/release.yml`.
-- [x] Invalid `inputs.tag` values (shell metacharacters or non-semver) fail fast during tag resolution.
-- [x] `release.yml` top-level permissions are `contents: read`, with `packages: write` only on Docker jobs and `contents: write` only on `publish-release`.
-- [x] `ci.yml` defines top-level `permissions: { contents: read }`.
+- [x] When Worker A's lease (`gen=1`) expires and Worker B leases the same part (`gen=2`), Worker A calling `settle_egress` (`Ack`, `RetryAt`, or `DeadLetter`) with `gen=1` returns `Ok(())` as a fenced no-op without removing Worker B's `in_flight` entry, cancelling Worker B's lease timer, or writing a duplicate/DLQ-less WAL entry.
+- [x] Worker B (`gen=2`) subsequently settles cleanly and drops the record from `in_flight` and `record_to_segment`.
+- [x] A stale `DelayedWork::Retry` timer firing after terminal `Ack`/`DeadLetter` does NOT resurrect the record into ready queues.
 
 **Verification:**
-- [x] Static check: YAML parse validation (`python3 -c 'import yaml; ...'`) and grep confirming zero `${{ inputs.`/`${{ steps.` inside `run:` blocks.
+- [x] Tests pass: `cargo nextest run -p smsg-store -p smsg-engine -p smsg-http`
+- [x] Lint clean: `cargo clippy -p smsg-store -p smsg-engine -p smsg-http --all-targets -- -D warnings`
+- [x] Task gate passes: `node scripts/verify.mjs task`
 
 **Dependencies:** None
 
 **Files likely touched:**
-- `.github/workflows/release.yml`
-- `.github/workflows/ci.yml`
-
-**Estimated scope:** Small (2 files)
-
----
-
-## Checkpoint: After Tasks 1–3
-- [ ] `cargo nextest run -p smsg-core -p smsg-http -p smsg-grpc` passes
-- [ ] `cargo check -p smsg-wasm --target wasm32-unknown-unknown` passes
-- [ ] `cargo clippy -p smsg-core -p smsg-http -p smsg-grpc --all-targets -- -D warnings` passes
-
----
-
-## Task 4: Add Hyper HTTP/1 header-read timeout, HTTP/2 keep-alive, connection cap, and bounded graceful drain in `smsg-http` (`H7` HTTP)
-
-**Description:** Promote already-locked `hyper` and `hyper-util` (MIT) to direct dependencies of `smsg-http` and replace bare `axum::serve` in `crates/smsg-http/src/tls.rs` with a unified `serve_listener_hardened` driver using `hyper_util::server::conn::auto::Builder` + `TokioTimer` + `GracefulShutdown` (`10s` header-read timeout, `30s`/`15s` HTTP/2 keep-alive, `4096` connection semaphore, `10s` bounded drain timeout) while preserving `ConnectInfo<SocketAddr>` and TLS hot-reload.
-
-**Acceptance criteria:**
-- [x] A Slowloris TCP peer sending incomplete HTTP/1 headers (`GET /ping HTTP/1.1\r\n`) is disconnected automatically when `header_read_timeout` expires.
-- [x] An open stalled HTTP connection does not hang `serve_http*` shutdown past `drain_timeout`.
-- [x] `ConnectInfo<SocketAddr>` and reloadable TLS continue working identically across all existing `smsg-http` tests.
-- [x] `cargo deny check` passes with zero new external crates added to `Cargo.lock`.
-
-**Verification:**
-- [x] Tests pass: `cargo nextest run -p smsg-http`
-- [x] Audit clean: `cargo deny check`
-- [x] Lint clean: `cargo clippy -p smsg-http --all-targets -- -D warnings`
-
-**Dependencies:** None
-
-**Files likely touched:**
-- `Cargo.toml`
-- `crates/smsg-http/Cargo.toml`
-- `crates/smsg-http/src/tls.rs`
+- `crates/smsg-store/src/traits.rs`
+- `crates/smsg-store/src/standalone/log.rs`
+- `crates/smsg-engine/src/egress.rs`
+- `crates/smsg-store/src/tests.rs`
 - `crates/smsg-http/src/lib.rs`
+- `crates/smsg-http/tests/v2_api_and_metrics.rs`
 
-**Estimated scope:** Medium (4 files)
-
----
-
-## Task 5: Add gRPC `StreamSubmit` concurrency/idle/cancel guards and bounded concurrent shutdown drain in `smsg` (`H7` gRPC & main)
-
-**Description:** Configure HTTP/2 keep-alives (`30s`/`15s`) in `crates/smsg-grpc/src/lib.rs`, add `max_concurrent_streams` (`512` default) and `stream_idle_timeout` (`300s` default) to `GrpcServerConfig`/`SmsgGatewayServiceConfig`, enforce the concurrency permit, idle timeout, and `engine.cancel.cancelled()` termination inside `stream_submit` (`crates/smsg-grpc/src/service.rs`), and drain all listener tasks concurrently under a `15s` cap before `engine.shutdown().await` in `crates/smsg/src/main.rs`.
-
-**Acceptance criteria:**
-- [x] Opening more than `max_concurrent_streams` concurrent `StreamSubmit` streams returns `Status::resource_exhausted`, and closing a stream releases its permit.
-- [x] An open idle `StreamSubmit` stream terminates immediately when `engine.cancel.cancel()` fires (and when `stream_idle_timeout` elapses).
-- [x] `smsg` shutdown drains all listener tasks concurrently within `15s` and aborts stragglers so `engine.shutdown().await` always executes.
-
-**Verification:**
-- [x] Tests pass: `cargo nextest run -p smsg-grpc -p smsg`
-- [x] Lint clean: `cargo clippy -p smsg-grpc -p smsg --all-targets -- -D warnings`
-
-**Dependencies:** Task 4
-
-**Files likely touched:**
-- `crates/smsg-grpc/src/lib.rs`
-- `crates/smsg-grpc/src/service.rs`
-- `crates/smsg-grpc/tests/grpc_api_tests.rs`
-- `crates/smsg/src/main.rs`
-
-**Estimated scope:** Medium (4 files)
+**Estimated scope:** Medium (4–6 files; `smsg-http` changes are 2 test struct-literal lines)
 
 ---
 
-## Task 6: Fix OTLP distributed tracing Tokio-reactor panic (`reqwest-blocking-client`) and verify loopback export (`H13`)
+## Task 4: Synchronize `evict_hours_before` against concurrent reads/writes in `StandaloneDlrStore` (`H22`)
 
-**Description:** Switch `opentelemetry-otlp` in workspace `Cargo.toml` from `reqwest-client` to `reqwest-blocking-client` (with `reqwest-rustls`), ensure `TelemetryGuard` construction and `shutdown()` are safe when invoked from an async Tokio context (`crates/smsg/src/main.rs`), and add a regression test verifying real OTLP span export to a local loopback TCP listener with zero panics.
+**Description:** Synchronize `evict_hours_before` in `crates/smsg-store/src/standalone/dlr.rs` by holding `hour_keyspaces.write()` across `min_valid_hour` bump, `db.delete_keyspace(ks)` (removing from `hour_keyspaces` only on `Ok(())` so failed deletes retry cleanly), and `moka` cache invalidation + `run_pending_tasks()`. Hold `hour_keyspaces` (`read()` fast path, `write()` on bucket creation with re-check of `min_valid_hour`) across `ks.get` / `ks.insert` and `self.cache.insert` in `load_entry` and `write_entry` (preserving strict lock order `shards[i]` → `hour_keyspaces`).
 
 **Acceptance criteria:**
-- [x] Initializing OTLP tracing against a local loopback HTTP listener, recording a span, and shutting down succeeds inside a Tokio runtime with zero `no reactor running` panic and delivers a `POST /v1/traces` request.
-- [x] `cargo deny check` and workspace clippy/tests pass cleanly.
+- [x] Multi-threaded stress test running concurrent `on_submit_resp_at_hour`, `on_receipt_at_time`, and `evict_hours_before` across overlapping hour buckets completes with zero `fjall` deleted-keyspace errors and zero deadlocks.
+- [x] Already-evicted hour keyspaces (`hour < min_valid_hour`) are never re-created by `get_or_create_hour_ks` / `write_entry`.
+- [x] Post-eviction lookups never return stale cached entries with `hour_bucket < cutoff_hour`.
 
 **Verification:**
-- [x] Tests pass: `cargo nextest run -p smsg`
-- [x] Audit clean: `cargo deny check`
+- [x] Tests pass: `cargo nextest run -p smsg-store`
+- [x] Lint clean: `cargo clippy -p smsg-store --all-targets -- -D warnings`
+- [x] Task gate passes: `node scripts/verify.mjs task`
 
 **Dependencies:** None
 
 **Files likely touched:**
-- `Cargo.toml`
-- `Cargo.lock`
-- `crates/smsg/src/main.rs`
+- `crates/smsg-store/src/standalone/dlr.rs`
+- `crates/smsg-store/src/tests.rs`
 
-**Estimated scope:** Small (3 files)
+**Estimated scope:** Small (2 files)
 
 ---
 
-## Checkpoint: Complete (`ingress-lifecycle-and-ci`)
-- [ ] All Tasks 1–6 checked off with TDD regression tests
-- [ ] `cargo nextest run --workspace -E 'not binary(cluster_ha_and_chaos)'` passes
-- [ ] `cargo check -p smsg-wasm --target wasm32-unknown-unknown` passes
-- [ ] `cargo fmt --all --check` passes
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes
-- [ ] `cargo deny check` passes
-- [ ] Fresh-context 5-axis adversarial code review of `main..HEAD` completed with all Critical/Required issues resolved
-- [ ] Ready for patch release **`v0.6.2`**
+## Checkpoint: Complete (`standalone-storage-durability`)
+- [ ] All Tasks 1–4 checked off with TDD regression tests
+- [ ] `node scripts/verify.mjs pr` passes cleanly
+- [ ] Fresh-context adversarial review of `origin/main..HEAD` completes with zero blocking issues
+- [ ] Ready-for-review PR opened targeting `main` for patch release **`v0.6.3`**

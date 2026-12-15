@@ -1014,6 +1014,7 @@ async fn openapi_endpoints_and_metrics_histograms_and_dlq_counters() {
                     reason: CompactString::new("ESME_RINVDSTADR"),
                 },
                 settle_late_bill: None,
+                lease_generation: 0,
             })
             .await
             .unwrap();

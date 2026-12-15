@@ -130,6 +130,7 @@ async fn rotating_wal_drops_completed_segments_without_tombstones() {
                 status: 0,
             },
             settle_late_bill: None,
+            lease_generation: 0,
         })
         .await
         .unwrap();
@@ -208,6 +209,7 @@ async fn rotating_wal_concurrent_batch_does_not_reap_uncommitted_segments() {
                     status: 0,
                 },
                 settle_late_bill: None,
+                lease_generation: 0,
             })
             .await
             .unwrap();
@@ -268,6 +270,7 @@ async fn wal_crash_recovery_restores_pending_retries_and_uncheckpointed_billing(
                 status: 0,
             },
             settle_late_bill: Some((uid.clone(), Money::from_micros(750_000))),
+            lease_generation: 0,
         })
         .await
         .unwrap();
@@ -284,6 +287,7 @@ async fn wal_crash_recovery_restores_pending_retries_and_uncheckpointed_billing(
                 reason: CompactString::new("throttled"),
             },
             settle_late_bill: None,
+            lease_generation: 0,
         })
         .await
         .unwrap();
@@ -747,6 +751,7 @@ async fn standalone_dlq_list_filter_replay_and_purge() {
                 reason: CompactString::from(format!("ESME_RINVNUM_{idx}")),
             },
             settle_late_bill: None,
+            lease_generation: 0,
         })
         .await
         .unwrap();
@@ -763,6 +768,7 @@ async fn standalone_dlq_list_filter_replay_and_purge() {
             reason: CompactString::new("ESME_RTHROTTLED_MAX"),
         },
         settle_late_bill: None,
+        lease_generation: 0,
     })
     .await
     .unwrap();
@@ -1706,6 +1712,7 @@ async fn standalone_replay_dlq_zeros_early_charge_and_refreshes_timestamps() {
                 reason: CompactString::new("validity_expired"),
             },
             settle_late_bill: None,
+            lease_generation: 0,
         })
         .await
         .unwrap();
@@ -1806,6 +1813,7 @@ async fn standalone_delay_queue_cancels_on_settle_and_enforces_max_queue_depth()
                 status: 0,
             },
             settle_late_bill: None,
+            lease_generation: 0,
         })
         .await
         .unwrap();
@@ -2224,6 +2232,7 @@ fn wire_roundtrip_forward_compat_and_version_rejection() {
         kind: Some(WireWalEntryKind::Ingress(WireWalIngress {
             base_record_id: 777,
             env: Some(WireIngressEnvelope::from(&env)),
+            skip_early_recovery: false,
         })),
     };
     let mut wal_bytes = wire_wal.encode_wal();
@@ -2577,12 +2586,18 @@ async fn v053_sqlite_database_upgrades_cleanly_to_v060_without_sqlx_migrations()
             .unwrap();
     assert_eq!(updated_margin, (Some(7000), Some(3000)));
 
-    // 5. Verify `_sqlx_migrations` recorded both 0001 and 0002.
-    let applied_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+    // 5. Verify `_sqlx_migrations` recorded both 0001 and 0002 (plus subsequent migrations).
+    let applied_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version <= 2")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(applied_count, 2);
+    let total_migrations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(applied_count, 2);
+    assert!(total_migrations >= 3);
 
     // 6. Verify `api_keys` CRUD works end-to-end.
     let key = ApiKeyRecord {
@@ -2747,4 +2762,1405 @@ fn cluster_store_config_serde_defaults_for_v060_governance() {
     assert_eq!(cfg.dlr_ttl_hours, 72);
     assert_eq!(cfg.dlr_pending_ttl_hours, 24);
     assert_eq!(cfg.pg_max_connections, 32);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c4_concurrent_settle_and_checkpoint_never_splits_balance_from_settled_bills() {
+    use sqlx::Row;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("c4_race.db");
+    let ledger = Arc::new(StandaloneLedger::open(&db_path).await.unwrap());
+    let uid = Uid::new("c4_race_user").unwrap();
+    let initial_balance_micros: i64 = 1_000_000_000;
+    let settle_amount_micros: i64 = 1_000;
+
+    ledger
+        .ensure_user(
+            &uid,
+            &MtQuotas {
+                balance: Some(Money::from_micros(initial_balance_micros)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    ledger.checkpoint_to_sqlite(1).await.unwrap();
+
+    let inspect_pool = open_sqlite_pool(&db_path).await.unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+
+    let mut settlers = Vec::new();
+    for worker in 0..4usize {
+        let l = Arc::clone(&ledger);
+        let u = uid.clone();
+        settlers.push(tokio::spawn(async move {
+            for i in 0..750u64 {
+                let ev = BillingEvent {
+                    parent_msg_id: Uuid::from_u128(((worker as u128) << 64) | u128::from(i + 1)),
+                    part_no: 1,
+                    uid: u.clone(),
+                    amount: Money::from_micros(settle_amount_micros),
+                };
+                assert!(l.settle(ev).await.unwrap());
+                if i % 8 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }));
+    }
+
+    let cp_ledger = Arc::clone(&ledger);
+    let cp_done = Arc::clone(&done);
+    let cp_uid = uid.clone();
+    let cp_pool = inspect_pool.clone();
+    let checkpointer = tokio::spawn(async move {
+        let mut seq = 2u64;
+        while !cp_done.load(Ordering::Acquire) {
+            cp_ledger.checkpoint_to_sqlite(seq).await.unwrap();
+            seq += 1;
+
+            let bal_row = sqlx::query("SELECT balance_micros FROM user_quotas WHERE uid = ?1")
+                .bind(cp_uid.as_str())
+                .fetch_one(&cp_pool)
+                .await
+                .unwrap();
+            let persisted_bal: i64 = bal_row.try_get(0).unwrap();
+            let settled_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settled_bills")
+                .fetch_one(&cp_pool)
+                .await
+                .unwrap();
+
+            let deducted = initial_balance_micros - persisted_bal;
+            assert_eq!(
+                deducted,
+                settled_count * settle_amount_micros,
+                "SQLite persisted balance deduction ({deducted}) diverged from settled_bills count ({settled_count})"
+            );
+        }
+    });
+
+    for s in settlers {
+        s.await.unwrap();
+    }
+    done.store(true, Ordering::Release);
+    checkpointer.await.unwrap();
+
+    // Final checkpoint must reconcile 100% of all 3,000 settlements.
+    ledger.checkpoint_to_sqlite(10_000).await.unwrap();
+    let final_bal: i64 =
+        sqlx::query_scalar("SELECT balance_micros FROM user_quotas WHERE uid = ?1")
+            .bind(uid.as_str())
+            .fetch_one(&inspect_pool)
+            .await
+            .unwrap();
+    let final_settled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settled_bills")
+        .fetch_one(&inspect_pool)
+        .await
+        .unwrap();
+    assert_eq!(final_settled, 3_000);
+    assert_eq!(
+        final_bal,
+        initial_balance_micros - 3_000 * settle_amount_micros
+    );
+}
+
+#[tokio::test]
+async fn c4_split_billing_persists_escrow_across_reopen_and_rejects_overdraft() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("c4_escrow_persist.db");
+    let uid = Uid::new("c4_split_user").unwrap();
+    let spec = ChargeSpec {
+        required_balance: Money::from_micros(1_000_000), // $1.00
+        early_charge: Money::from_micros(500_000),       // $0.50 early
+        late_charge: Money::from_micros(500_000),        // $0.50 late (escrowed)
+        sms_count: 1,
+        parts: 1,
+    };
+
+    {
+        let ledger = StandaloneLedger::open(&db_path).await.unwrap();
+        ledger
+            .ensure_user(
+                &uid,
+                &MtQuotas {
+                    balance: Some(Money::from_micros(1_500_000)), // $1.50
+                    early_decrement_percent: Some(50),
+                    submit_sm_count: Some(5),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            ledger.try_charge_fast(&uid, &spec),
+            FastCharge::Reserved(_)
+        ));
+        assert_eq!(
+            ledger.escrowed_balance(&uid),
+            Some(Money::from_micros(500_000))
+        );
+        ledger.checkpoint_to_sqlite(1).await.unwrap();
+    }
+
+    // Reopen from SQLite: escrowed_micros MUST survive restart and block overdraft.
+    let ledger2 = StandaloneLedger::open(&db_path).await.unwrap();
+    assert_eq!(
+        ledger2.get_quotas(&uid).unwrap().balance,
+        Some(Money::from_micros(1_000_000))
+    );
+    assert_eq!(
+        ledger2.escrowed_balance(&uid),
+        Some(Money::from_micros(500_000))
+    );
+    assert!(
+        matches!(ledger2.try_charge_fast(&uid, &spec), FastCharge::Denied(_)),
+        "reopened ledger must preserve escrowed_micros and reject overdraft submission"
+    );
+}
+
+#[tokio::test]
+async fn c4_wal_recovery_restores_escrowed_micros_for_split_and_zero_early_charges() {
+    use crate::ChargeToken;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("c4_wal_escrow.db");
+    let wal_dir = dir.path().join("wal");
+    let uid_split = Uid::new("c4_wal_split").unwrap();
+    let uid_zero_early = Uid::new("c4_wal_zero").unwrap();
+    let zero_early_parent = Uuid::now_v7();
+
+    {
+        let ledger = StandaloneLedger::open(&db_path).await.unwrap();
+        let (log, _) = StandaloneMessageLog::open(&wal_dir, WalConfig::default(), 0).unwrap();
+
+        ledger
+            .ensure_user(
+                &uid_split,
+                &MtQuotas {
+                    balance: Some(Money::from_micros(1_500_000)), // $1.50
+                    early_decrement_percent: Some(50),
+                    submit_sm_count: Some(5),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        ledger
+            .ensure_user(
+                &uid_zero_early,
+                &MtQuotas {
+                    balance: Some(Money::from_micros(1_000_000)), // $1.00
+                    early_decrement_percent: Some(1),
+                    submit_sm_count: Some(5),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Checkpoint initial users at WAL seq 0.
+        ledger.checkpoint_to_sqlite(0).await.unwrap();
+
+        // 1. Split-billed reservation (50% early / 50% late), uncheckpointed in WAL.
+        let split_spec = ChargeSpec {
+            required_balance: Money::from_micros(1_000_000),
+            early_charge: Money::from_micros(500_000),
+            late_charge: Money::from_micros(500_000),
+            sms_count: 1,
+            parts: 1,
+        };
+        let split_res = match ledger.try_charge_fast(&uid_split, &split_spec) {
+            FastCharge::Reserved(r) => r,
+            other => panic!("expected Reserved, got {other:?}"),
+        };
+        let p_split = Uuid::now_v7();
+        log.append_ingress(IngressEnvelope {
+            parent_msg_id: p_split,
+            parts: smallvec![sample_part("smpp_01", 0, p_split, 1)],
+            charge: Some(split_res.token),
+            dlr_origin: None,
+        })
+        .await
+        .unwrap();
+
+        // 2. 0%-early / 100%-late charge (including parts = 0 edge case) + uncheckpointed Terminal Ack.
+        let zero_early_token = ChargeToken {
+            uid: uid_zero_early.clone(),
+            lease_id: Uuid::now_v7(),
+            lease_seq: 1,
+            early: Money::ZERO,
+            late: Money::from_micros(600_000),
+            parts: 0,
+        };
+        let rid = log
+            .append_ingress(IngressEnvelope {
+                parent_msg_id: zero_early_parent,
+                parts: smallvec![sample_part("smpp_01", 0, zero_early_parent, 1)],
+                charge: Some(zero_early_token),
+                dlr_origin: None,
+            })
+            .await
+            .unwrap();
+        let key = PartitionKey::new(Cid::new("smpp_01").unwrap(), 0);
+        let _leased = log.lease(&key, 2, Duration::from_secs(30)).await.unwrap();
+        log.settle_egress(EgressDisposition {
+            record_id: rid,
+            parent_msg_id: zero_early_parent,
+            part_no: 1,
+            outcome: EgressOutcome::Ack {
+                smsc_msg_id: Some(CompactString::new("smsc-z")),
+                status: 0,
+            },
+            settle_late_bill: Some((uid_zero_early.clone(), Money::from_micros(600_000))),
+            lease_generation: 0,
+        })
+        .await
+        .unwrap();
+
+        log.shutdown().await.unwrap();
+    }
+
+    // Reopen after crash and replay WAL.
+    let ledger2 = StandaloneLedger::open(&db_path).await.unwrap();
+    let (_log2, report) = StandaloneMessageLog::open_with_watermarks(
+        &wal_dir,
+        WalConfig::default(),
+        ledger2.checkpoint_wal_seq(),
+        &ledger2.user_checkpoint_watermarks(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        report.uncheckpointed_early_charges.len(),
+        2,
+        "both split-billed and 0%-early/100%-late WAL Ingress entries must be recovered"
+    );
+    let early_replayed = ledger2
+        .replay_early_charges(&report.uncheckpointed_early_charges)
+        .await
+        .unwrap();
+    assert_eq!(early_replayed, 2);
+
+    // Split-billed user must have balance $1.00 and escrow $0.50, blocking another $1.00 submit.
+    assert_eq!(
+        ledger2.get_quotas(&uid_split).unwrap().balance,
+        Some(Money::from_micros(1_000_000))
+    );
+    assert_eq!(
+        ledger2.escrowed_balance(&uid_split),
+        Some(Money::from_micros(500_000))
+    );
+    let overdraft_spec = ChargeSpec {
+        required_balance: Money::from_micros(1_000_000),
+        early_charge: Money::from_micros(500_000),
+        late_charge: Money::from_micros(500_000),
+        sms_count: 1,
+        parts: 1,
+    };
+    assert!(matches!(
+        ledger2.try_charge_fast(&uid_split, &overdraft_spec),
+        FastCharge::Denied(_)
+    ));
+
+    // 0%-early / 100%-late user must have escrow $0.60 before billing replay, then $0.40 bal / $0 escrow after.
+    assert_eq!(
+        ledger2.escrowed_balance(&uid_zero_early),
+        Some(Money::from_micros(600_000))
+    );
+    assert_eq!(report.uncheckpointed_billing.len(), 1);
+    let late_replayed = ledger2
+        .replay_billing_events(&report.uncheckpointed_billing)
+        .await
+        .unwrap();
+    assert_eq!(late_replayed, 1);
+    assert_eq!(
+        ledger2.get_quotas(&uid_zero_early).unwrap().balance,
+        Some(Money::from_micros(400_000))
+    );
+    assert_eq!(ledger2.escrowed_balance(&uid_zero_early), Some(Money::ZERO));
+}
+
+#[tokio::test]
+async fn c4_migration_0003_upgrades_preexisting_user_quotas_with_zero_escrow() {
+    use sqlx::Row;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("c4_pre0003.db");
+
+    // Create a pre-0003 SQLite database (with lease_seq but WITHOUT escrowed_micros).
+    let opts = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE user_quotas (
+            uid TEXT PRIMARY KEY NOT NULL,
+            balance_micros INTEGER,
+            sms_count INTEGER,
+            early_percent INTEGER,
+            http_throughput REAL,
+            smpps_throughput REAL,
+            wal_seq INTEGER NOT NULL DEFAULT 0,
+            lease_seq INTEGER NOT NULL DEFAULT 0
+        )",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_quotas (uid, balance_micros, sms_count, wal_seq, lease_seq)
+         VALUES ('pre_0003_user', 3000000, 7, 5, 2)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let ledger = StandaloneLedger::from_pool(pool.clone()).await.unwrap();
+    let uid = Uid::new("pre_0003_user").unwrap();
+    assert_eq!(
+        ledger.get_quotas(&uid).unwrap().balance,
+        Some(Money::from_micros(3_000_000))
+    );
+    assert_eq!(ledger.escrowed_balance(&uid), Some(Money::ZERO));
+
+    let persisted_escrow: i64 =
+        sqlx::query_scalar("SELECT escrowed_micros FROM user_quotas WHERE uid = 'pre_0003_user'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(persisted_escrow, 0);
+
+    // Ensure subsequent 0003 column updates work cleanly.
+    let spec = ChargeSpec {
+        required_balance: Money::from_micros(1_000_000),
+        early_charge: Money::from_micros(500_000),
+        late_charge: Money::from_micros(500_000),
+        sms_count: 1,
+        parts: 1,
+    };
+    assert!(matches!(
+        ledger.try_charge_fast(&uid, &spec),
+        FastCharge::Reserved(_)
+    ));
+    ledger.checkpoint_to_sqlite(6).await.unwrap();
+    let updated_row =
+        sqlx::query("SELECT balance_micros, escrowed_micros FROM user_quotas WHERE uid = ?1")
+            .bind(uid.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(updated_row.try_get::<i64, _>(0).unwrap(), 2_500_000);
+    assert_eq!(updated_row.try_get::<i64, _>(1).unwrap(), 500_000);
+}
+
+#[tokio::test]
+async fn c4_settle_load_error_does_not_poison_settled_dedup() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("c4_dedup_err.db");
+    let ledger = StandaloneLedger::open(&db_path).await.unwrap();
+    let admin_pool = open_sqlite_pool(&db_path).await.unwrap();
+
+    let uid = Uid::new("c4_err_user").unwrap();
+    let msg_id = Uuid::now_v7();
+
+    // Force `load_user_from_sqlite` to fail transiently by temporarily renaming `user_quotas`.
+    sqlx::query("ALTER TABLE user_quotas RENAME TO user_quotas_bak")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+
+    let ev = BillingEvent {
+        parent_msg_id: msg_id,
+        part_no: 1,
+        uid: uid.clone(),
+        amount: Money::from_micros(250_000),
+    };
+    let err = ledger
+        .settle(ev.clone())
+        .await
+        .expect_err("missing user_quotas table must return Err");
+    let _ = err;
+
+    // Restore table and seed the user row; retrying the same settlement MUST succeed.
+    sqlx::query("ALTER TABLE user_quotas_bak RENAME TO user_quotas")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO user_quotas (uid, balance_micros, wal_seq, lease_seq) VALUES (?1, 1000000, 0, 0)")
+        .bind(uid.as_str())
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+
+    assert!(
+        ledger.settle(ev).await.unwrap(),
+        "transient load_user_from_sqlite failure must not poison settled_dedup"
+    );
+    assert_eq!(
+        ledger.get_quotas(&uid).unwrap().balance,
+        Some(Money::from_micros(750_000))
+    );
+}
+
+#[tokio::test]
+async fn c4_checkpoint_failure_restores_pending_settled_and_orphan_settled() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("c4_cp_err.db");
+    let ledger = StandaloneLedger::open(&db_path).await.unwrap();
+    let admin_pool = open_sqlite_pool(&db_path).await.unwrap();
+
+    let known_uid = Uid::new("c4_known_cp").unwrap();
+    let unknown_uid = Uid::new("c4_unknown_cp").unwrap();
+    ledger
+        .ensure_user(
+            &known_uid,
+            &MtQuotas {
+                balance: Some(Money::from_micros(1_000_000)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let msg_known = Uuid::now_v7();
+    let msg_unknown = Uuid::now_v7();
+    assert!(
+        ledger
+            .settle(BillingEvent {
+                parent_msg_id: msg_known,
+                part_no: 1,
+                uid: known_uid.clone(),
+                amount: Money::from_micros(200_000),
+            })
+            .await
+            .unwrap()
+    );
+    assert!(
+        ledger
+            .settle(BillingEvent {
+                parent_msg_id: msg_unknown,
+                part_no: 1,
+                uid: unknown_uid,
+                amount: Money::from_micros(100_000),
+            })
+            .await
+            .unwrap()
+    );
+
+    // Force SQLite transaction in `persist_all_dirty_locked` to fail by renaming `settled_bills`.
+    sqlx::query("ALTER TABLE settled_bills RENAME TO settled_bills_bak")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    assert!(ledger.checkpoint_to_sqlite(1).await.is_err());
+
+    // Restore `settled_bills` and retry checkpoint: both known and orphan keys MUST be persisted!
+    sqlx::query("ALTER TABLE settled_bills_bak RENAME TO settled_bills")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    ledger.checkpoint_to_sqlite(2).await.unwrap();
+
+    let settled_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settled_bills")
+        .fetch_one(&admin_pool)
+        .await
+        .unwrap();
+    assert_eq!(settled_count, 2);
+}
+
+#[tokio::test]
+async fn c5_refund_charge_persists_across_crash_without_advancing_other_user_wal_seq() {
+    use crate::RefundEvent;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("c5_refund_crash.db");
+    let wal_dir = dir.path().join("wal");
+
+    let uid_a = Uid::new("c5_refund_a").unwrap();
+    let uid_b = Uid::new("c5_refund_b").unwrap();
+    let failed_msg = Uuid::now_v7();
+    let other_msg = Uuid::now_v7();
+
+    {
+        let ledger = StandaloneLedger::open(&db_path).await.unwrap();
+        let (log, _) = StandaloneMessageLog::open(&wal_dir, WalConfig::default(), 0).unwrap();
+
+        for uid in [&uid_a, &uid_b] {
+            ledger
+                .ensure_user(
+                    uid,
+                    &MtQuotas {
+                        balance: Some(Money::from_micros(2_000_000)),
+                        submit_sm_count: Some(5),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        ledger.checkpoint_to_sqlite(0).await.unwrap();
+
+        // User A submits a split-billed message ($0.50 early, $0.50 late, 1 sms).
+        let spec_a = ChargeSpec {
+            required_balance: Money::from_micros(1_000_000),
+            early_charge: Money::from_micros(500_000),
+            late_charge: Money::from_micros(500_000),
+            sms_count: 1,
+            parts: 1,
+        };
+        let res_a = match ledger.try_charge_fast(&uid_a, &spec_a) {
+            FastCharge::Reserved(r) => r,
+            other => panic!("expected Reserved for uid_a, got {other:?}"),
+        };
+        log.append_ingress(IngressEnvelope {
+            parent_msg_id: failed_msg,
+            parts: smallvec![sample_part("smpp_01", 0, failed_msg, 1)],
+            charge: Some(res_a.token),
+            dlr_origin: None,
+        })
+        .await
+        .unwrap();
+
+        // Mid-flight checkpoint persists User A's deducted/escrowed state ($1.50, $0.50 escrow, 4 sms) at wal_seq = 1.
+        ledger.checkpoint_to_sqlite(1).await.unwrap();
+
+        // User B submits an uncheckpointed charge ($1.00 early, 1 sms) in the WAL after wal_seq = 1.
+        let spec_b = ChargeSpec {
+            required_balance: Money::from_micros(1_000_000),
+            early_charge: Money::from_micros(1_000_000),
+            late_charge: Money::ZERO,
+            sms_count: 1,
+            parts: 1,
+        };
+        let res_b = match ledger.try_charge_fast(&uid_b, &spec_b) {
+            FastCharge::Reserved(r) => r,
+            other => panic!("expected Reserved for uid_b, got {other:?}"),
+        };
+        log.append_ingress(IngressEnvelope {
+            parent_msg_id: other_msg,
+            parts: smallvec![sample_part("smpp_01", 0, other_msg, 1)],
+            charge: Some(res_b.token),
+            dlr_origin: None,
+        })
+        .await
+        .unwrap();
+
+        // Permanent failure refund for User A MUST persist durably without a periodic checkpoint.
+        let refund = RefundEvent {
+            parent_msg_id: failed_msg,
+            part_no: 1,
+            uid: uid_a.clone(),
+            early_refund: Money::from_micros(500_000),
+            late_escrow_release: Money::from_micros(500_000),
+            sms_count: 1,
+        };
+        assert!(ledger.refund_charge(refund).await.unwrap());
+
+        // Simulate crash: drop ledger without calling checkpoint_to_sqlite.
+        log.shutdown().await.unwrap();
+    }
+
+    // Reopen after crash.
+    let ledger2 = StandaloneLedger::open(&db_path).await.unwrap();
+    let (_log2, report) = StandaloneMessageLog::open_with_watermarks(
+        &wal_dir,
+        WalConfig::default(),
+        ledger2.checkpoint_wal_seq(),
+        &ledger2.user_checkpoint_watermarks(),
+    )
+    .unwrap();
+
+    // Global checkpoint_wal_seq MUST NOT have advanced past 1.
+    assert_eq!(ledger2.checkpoint_wal_seq(), 1);
+    assert_eq!(ledger2.user_checkpoint_watermarks()[&uid_a].wal_seq, 1);
+    assert_eq!(ledger2.user_checkpoint_watermarks()[&uid_b].wal_seq, 1);
+
+    // User A's refunded balance, released escrow, restored sms_count, and settled_bills dedup key MUST survive.
+    assert_eq!(
+        ledger2.get_quotas(&uid_a).unwrap().balance,
+        Some(Money::from_micros(2_000_000))
+    );
+    assert_eq!(ledger2.escrowed_balance(&uid_a), Some(Money::ZERO));
+    assert_eq!(ledger2.get_quotas(&uid_a).unwrap().submit_sm_count, Some(5));
+
+    // Replaying the same refund or settle after reopen MUST be deduplicated (no double-refund).
+    assert!(
+        !ledger2
+            .refund_charge(RefundEvent {
+                parent_msg_id: failed_msg,
+                part_no: 1,
+                uid: uid_a.clone(),
+                early_refund: Money::from_micros(500_000),
+                late_escrow_release: Money::from_micros(500_000),
+                sms_count: 1,
+            })
+            .await
+            .unwrap()
+    );
+    assert!(
+        !ledger2
+            .settle(BillingEvent {
+                parent_msg_id: failed_msg,
+                part_no: 1,
+                uid: uid_a.clone(),
+                amount: Money::from_micros(500_000),
+            })
+            .await
+            .unwrap()
+    );
+
+    // User B's uncheckpointed WAL early charge MUST NOT be skipped on recovery.
+    assert!(
+        report
+            .uncheckpointed_early_charges
+            .iter()
+            .any(|(_, tok)| tok.uid == uid_b),
+        "uid_b's uncheckpointed WAL early charge must be recovered"
+    );
+    let replayed = ledger2
+        .replay_early_charges(&report.uncheckpointed_early_charges)
+        .await
+        .unwrap();
+    assert_eq!(
+        replayed, 1,
+        "only uid_b's uncheckpointed charge should replay"
+    );
+    assert_eq!(
+        ledger2.get_quotas(&uid_b).unwrap().balance,
+        Some(Money::from_micros(1_000_000))
+    );
+    assert_eq!(ledger2.get_quotas(&uid_b).unwrap().submit_sm_count, Some(4));
+    assert_eq!(
+        ledger2.get_quotas(&uid_a).unwrap().balance,
+        Some(Money::from_micros(2_000_000))
+    );
+}
+
+#[tokio::test]
+async fn c5_abort_charge_after_midflight_checkpoint_persists_across_crash() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("c5_abort_crash.db");
+    let uid = Uid::new("c5_abort_user").unwrap();
+
+    {
+        let ledger = StandaloneLedger::open(&db_path).await.unwrap();
+        ledger
+            .ensure_user(
+                &uid,
+                &MtQuotas {
+                    balance: Some(Money::from_micros(2_000_000)),
+                    submit_sm_count: Some(5),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let spec = ChargeSpec {
+            required_balance: Money::from_micros(1_000_000),
+            early_charge: Money::from_micros(500_000),
+            late_charge: Money::from_micros(500_000),
+            sms_count: 1,
+            parts: 1,
+        };
+        let res = match ledger.try_charge_fast(&uid, &spec) {
+            FastCharge::Reserved(r) => r,
+            other => panic!("expected Reserved, got {other:?}"),
+        };
+
+        // Mid-flight checkpoint captures the reserved (deducted + escrowed) state at wal_seq = 5.
+        ledger.checkpoint_to_sqlite(5).await.unwrap();
+
+        // Ingress fails and calls abort_charge, then crashes before any subsequent periodic checkpoint.
+        ledger.abort_charge(res).await.unwrap();
+    }
+
+    let ledger2 = StandaloneLedger::open(&db_path).await.unwrap();
+    assert_eq!(
+        ledger2.get_quotas(&uid).unwrap().balance,
+        Some(Money::from_micros(2_000_000))
+    );
+    assert_eq!(ledger2.escrowed_balance(&uid), Some(Money::ZERO));
+    assert_eq!(ledger2.get_quotas(&uid).unwrap().submit_sm_count, Some(5));
+    assert_eq!(ledger2.user_checkpoint_watermarks()[&uid].wal_seq, 5);
+}
+
+#[tokio::test]
+async fn c5_persist_single_user_failure_restores_pending_settled() {
+    use crate::RefundEvent;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("c5_err_restore.db");
+    let ledger = StandaloneLedger::open(&db_path).await.unwrap();
+    let admin_pool = open_sqlite_pool(&db_path).await.unwrap();
+
+    let uid = Uid::new("c5_err_user").unwrap();
+    ledger
+        .ensure_user(
+            &uid,
+            &MtQuotas {
+                balance: Some(Money::from_micros(1_000_000)),
+                submit_sm_count: Some(3),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let msg_id = Uuid::now_v7();
+
+    // Force persist_single_user_locked inside refund_charge to fail by renaming `settled_bills`.
+    sqlx::query("ALTER TABLE settled_bills RENAME TO settled_bills_bak")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+
+    let err = ledger
+        .refund_charge(RefundEvent {
+            parent_msg_id: msg_id,
+            part_no: 1,
+            uid: uid.clone(),
+            early_refund: Money::from_micros(250_000),
+            late_escrow_release: Money::ZERO,
+            sms_count: 1,
+        })
+        .await
+        .expect_err("missing settled_bills table must fail refund_charge commit");
+    let _ = err;
+
+    // Restore `settled_bills` and run checkpoint: restored `pending_settled` key MUST be persisted.
+    sqlx::query("ALTER TABLE settled_bills_bak RENAME TO settled_bills")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    ledger.checkpoint_to_sqlite(1).await.unwrap();
+
+    let settled_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settled_bills")
+        .fetch_one(&admin_pool)
+        .await
+        .unwrap();
+    assert_eq!(settled_count, 1);
+}
+
+#[tokio::test]
+async fn h21_stale_lease_settle_egress_fenced_across_ack_retry_and_dlq() {
+    let dir = tempdir().unwrap();
+    let (log, _) = StandaloneMessageLog::open(dir.path(), WalConfig::default(), 0).unwrap();
+    let key = PartitionKey::new(Cid::new("smpp_01").unwrap(), 0);
+
+    for _ in 0..3 {
+        log.append_ingress(sample_envelope("smpp_01", 0))
+            .await
+            .unwrap();
+    }
+
+    // Worker A leases all 3 parts with a short 50ms TTL.
+    let leased_a = log.lease(&key, 3, Duration::from_millis(50)).await.unwrap();
+    assert_eq!(leased_a.len(), 3);
+    for item in &leased_a {
+        assert!(
+            item.lease_generation >= 1,
+            "StandaloneMessageLog::lease must assign lease_generation >= 1, got {}",
+            item.lease_generation
+        );
+    }
+
+    // Wait for Worker A's leases to expire and re-enqueue.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while log.pending_count(&key) < 3 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Worker A's leases to expire"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Worker B leases all 3 parts with a fresh 60s TTL.
+    let leased_b = log.lease(&key, 3, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(leased_b.len(), 3);
+    for (a, b) in leased_a.iter().zip(leased_b.iter()) {
+        assert_eq!(a.record_id, b.record_id);
+        assert!(
+            b.lease_generation > a.lease_generation,
+            "Worker B generation ({}) must exceed Worker A generation ({})",
+            b.lease_generation,
+            a.lease_generation
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(log.active_delay_timer_count(), 3);
+
+    // Stale Worker A calls settle_egress with Ack, RetryAt, and DeadLetter using gen A.
+    log.settle_egress(EgressDisposition {
+        record_id: leased_a[0].record_id,
+        parent_msg_id: leased_a[0].part.parent_msg_id,
+        part_no: leased_a[0].part.part_no,
+        outcome: EgressOutcome::Ack {
+            smsc_msg_id: Some(CompactString::new("stale-ack")),
+            status: 0,
+        },
+        settle_late_bill: None,
+        lease_generation: leased_a[0].lease_generation,
+    })
+    .await
+    .unwrap();
+
+    log.settle_egress(EgressDisposition {
+        record_id: leased_a[1].record_id,
+        parent_msg_id: leased_a[1].part.parent_msg_id,
+        part_no: leased_a[1].part.part_no,
+        outcome: EgressOutcome::RetryAt {
+            due: Utc::now(),
+            reason: CompactString::new("stale-retry"),
+        },
+        settle_late_bill: None,
+        lease_generation: leased_a[1].lease_generation,
+    })
+    .await
+    .unwrap();
+
+    log.settle_egress(EgressDisposition {
+        record_id: leased_a[2].record_id,
+        parent_msg_id: leased_a[2].part.parent_msg_id,
+        part_no: leased_a[2].part.part_no,
+        outcome: EgressOutcome::DeadLetter {
+            reason: CompactString::new("stale-dlq"),
+        },
+        settle_late_bill: None,
+        lease_generation: leased_a[2].lease_generation,
+    })
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Stale settles must be fenced no-ops:
+    // - no DLQ written
+    // - no retry re-enqueued
+    // - Worker B's lease timers still active
+    // - Worker B's in_flight entries still alive
+    assert!(
+        log.list_dlq(None, 10).await.unwrap().is_empty(),
+        "stale DeadLetter must not write to DLQ"
+    );
+    assert_eq!(
+        log.pending_count(&key),
+        0,
+        "stale RetryAt must not re-enqueue into ready queue"
+    );
+    assert_eq!(
+        log.active_delay_timer_count(),
+        3,
+        "stale settle_egress must not cancel Worker B's lease timers"
+    );
+    for b in &leased_b {
+        assert!(
+            log.extend_lease(b.record_id, Duration::from_secs(60))
+                .await
+                .unwrap(),
+            "Worker B's in_flight entry {:?} must remain alive after stale settle",
+            b.record_id
+        );
+    }
+
+    // Worker B now settles all 3 cleanly with generation B (Ack, Ack, DeadLetter).
+    for (idx, b) in leased_b.iter().enumerate() {
+        let outcome = if idx == 2 {
+            EgressOutcome::DeadLetter {
+                reason: CompactString::new("worker-b-dlq"),
+            }
+        } else {
+            EgressOutcome::Ack {
+                smsc_msg_id: Some(CompactString::new("worker-b-ok")),
+                status: 0,
+            }
+        };
+        log.settle_egress(EgressDisposition {
+            record_id: b.record_id,
+            parent_msg_id: b.part.parent_msg_id,
+            part_no: b.part.part_no,
+            outcome,
+            settle_late_bill: None,
+            lease_generation: b.lease_generation,
+        })
+        .await
+        .unwrap();
+    }
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let dlq = log.list_dlq(None, 10).await.unwrap();
+    assert_eq!(dlq.len(), 1);
+    assert_eq!(dlq[0].reason, "worker-b-dlq");
+    assert_eq!(log.active_delay_timer_count(), 0);
+    for b in &leased_b {
+        assert!(
+            !log.extend_lease(b.record_id, Duration::from_secs(60))
+                .await
+                .unwrap(),
+            "settled record {:?} must be dropped from in_flight",
+            b.record_id
+        );
+    }
+
+    log.shutdown().await.unwrap();
+    drop(log);
+
+    // Reopen WAL to verify zero resurrected/unsettled records on disk.
+    let (log2, report) = StandaloneMessageLog::open(dir.path(), WalConfig::default(), 0).unwrap();
+    assert_eq!(report.recovered_pending, 0);
+    assert_eq!(report.recovered_retries, 0);
+    log2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn h21_stale_retry_timer_after_terminal_settle_does_not_resurrect() {
+    let dir = tempdir().unwrap();
+    let (log, _) = StandaloneMessageLog::open(dir.path(), WalConfig::default(), 0).unwrap();
+    let key = PartitionKey::new(Cid::new("smpp_01").unwrap(), 0);
+
+    log.append_ingress(sample_envelope("smpp_01", 0))
+        .await
+        .unwrap();
+
+    let leased = log.lease(&key, 1, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(leased.len(), 1);
+    let item = &leased[0];
+    assert!(item.lease_generation >= 1);
+
+    // Schedule a retry 120ms in the future.
+    log.settle_egress(EgressDisposition {
+        record_id: item.record_id,
+        parent_msg_id: item.part.parent_msg_id,
+        part_no: item.part.part_no,
+        outcome: EgressOutcome::RetryAt {
+            due: Utc::now() + ChronoDuration::milliseconds(120),
+            reason: CompactString::new("throttled"),
+        },
+        settle_late_bill: None,
+        lease_generation: item.lease_generation,
+    })
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(log.active_delay_timer_count(), 1);
+    assert_eq!(log.pending_count(&key), 0);
+
+    // Before the retry timer fires, terminally settle the record via legacy Ack (gen=0).
+    log.settle_egress(EgressDisposition {
+        record_id: item.record_id,
+        parent_msg_id: item.part.parent_msg_id,
+        part_no: item.part.part_no,
+        outcome: EgressOutcome::Ack {
+            smsc_msg_id: Some(CompactString::new("late-ack")),
+            status: 0,
+        },
+        settle_late_bill: None,
+        lease_generation: 0,
+    })
+    .await
+    .unwrap();
+
+    // Wait well past the 120ms retry due time; record must NOT resurrect.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        log.active_delay_timer_count(),
+        0,
+        "terminal settle must cancel any pending retry timer"
+    );
+    assert_eq!(
+        log.pending_count(&key),
+        0,
+        "stale retry timer must not resurrect terminally settled record"
+    );
+
+    log.shutdown().await.unwrap();
+    drop(log);
+
+    let (log2, report) = StandaloneMessageLog::open(dir.path(), WalConfig::default(), 0).unwrap();
+    assert_eq!(report.recovered_pending, 0);
+    assert_eq!(report.recovered_retries, 0);
+    log2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn h21_extend_lease_preserves_generation_for_settle() {
+    let dir = tempdir().unwrap();
+    let (log, _) = StandaloneMessageLog::open(dir.path(), WalConfig::default(), 0).unwrap();
+    let key = PartitionKey::new(Cid::new("smpp_01").unwrap(), 0);
+
+    log.append_ingress(sample_envelope("smpp_01", 0))
+        .await
+        .unwrap();
+
+    let leased = log.lease(&key, 1, Duration::from_millis(80)).await.unwrap();
+    assert_eq!(leased.len(), 1);
+    let item = &leased[0];
+    assert!(item.lease_generation >= 1);
+
+    assert!(
+        log.extend_lease(item.record_id, Duration::from_secs(30))
+            .await
+            .unwrap()
+    );
+
+    // Settling with the original `leased.lease_generation` must still succeed after `extend_lease`.
+    log.settle_egress(EgressDisposition {
+        record_id: item.record_id,
+        parent_msg_id: item.part.parent_msg_id,
+        part_no: item.part.part_no,
+        outcome: EgressOutcome::Ack {
+            smsc_msg_id: Some(CompactString::new("extended-ack")),
+            status: 0,
+        },
+        settle_late_bill: None,
+        lease_generation: item.lease_generation,
+    })
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(log.active_delay_timer_count(), 0);
+    assert!(
+        !log.extend_lease(item.record_id, Duration::from_secs(30))
+            .await
+            .unwrap()
+    );
+
+    log.shutdown().await.unwrap();
+}
+
+#[test]
+fn h22_concurrent_eviction_reads_writes_no_deleted_keyspace_errors_or_deadlocks() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempdir().unwrap();
+    let db = fjall::Database::builder(dir.path()).open().unwrap();
+    let store = Arc::new(
+        StandaloneDlrStore::open_with_db(
+            db.clone(),
+            DlrConfig {
+                moka_max_capacity: 10_000,
+                ..DlrConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let cid = Cid::new("smpp_01").unwrap();
+    let base_hour: i64 = 1_000;
+    let max_hour: i64 = 1_120;
+    let final_cutoff: i64 = max_hour + 10;
+    let frontier = Arc::new(AtomicI64::new(base_hour));
+    let done = Arc::new(AtomicBool::new(false));
+    let worker_threads = 6usize;
+    let evictor_threads = 1usize;
+    let barrier = Arc::new(Barrier::new(worker_threads + evictor_threads));
+
+    let mut handles = Vec::with_capacity(worker_threads + evictor_threads);
+
+    for tid in 0..worker_threads {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let frontier = Arc::clone(&frontier);
+        let done = Arc::clone(&done);
+        let cid = cid.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let mut iter = 0i64;
+            while !done.load(Ordering::Acquire) {
+                let f = frontier.load(Ordering::Acquire);
+                let hour = (f + (iter % 10)).min(max_hour);
+                let msg_id_str = format!("H22-W{tid}-{}", iter % 40);
+                let key = DlrKey::new(cid.clone(), &msg_id_str);
+                let reg = DlrRegistration {
+                    parent_msg_id: Uuid::now_v7(),
+                    origin: sample_dlr_origin("smpp_01"),
+                    expiry_secs: 3600,
+                    cdr_meta: None,
+                };
+                store
+                    .on_submit_resp_at_hour(key.clone(), reg, hour)
+                    .unwrap();
+
+                // Exercise `load_entry` scanning across multiple hours and `moka` cache hits.
+                let receipt_ts = hour * 3600 + 30;
+                store
+                    .on_receipt_at_time(
+                        key,
+                        sample_receipt(&msg_id_str, "DELIVRD", iter % 2 == 0),
+                        receipt_ts,
+                    )
+                    .unwrap();
+                iter += 1;
+            }
+        }));
+    }
+
+    {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let frontier = Arc::clone(&frontier);
+        let done = Arc::clone(&done);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            // Advance in multi-bucket sweeps so workers actively read/write across
+            // the full range of buckets while `evict_hours_before` deletes them.
+            for sweep_end in (base_hour + 10..=max_hour).step_by(10) {
+                std::thread::sleep(Duration::from_millis(5));
+                store.evict_hours_before(sweep_end).unwrap();
+                frontier.store(sweep_end, Ordering::Release);
+            }
+            done.store(true, Ordering::Release);
+        }));
+    }
+
+    for handle in handles {
+        handle.join().expect("worker/evictor thread must not panic");
+    }
+
+    // Final eviction sweeps all buckets < final_cutoff.
+    store.evict_hours_before(final_cutoff).unwrap();
+    assert_eq!(store.active_hour_keyspace_count(), 0);
+
+    for name in db.list_keyspace_names() {
+        let s: &str = name.as_ref();
+        if let Some(suffix) = s.strip_prefix("dlr_")
+            && let Ok(hour) = suffix.parse::<i64>()
+        {
+            assert!(
+                hour >= final_cutoff,
+                "evicted hour keyspace {s} must not exist or be resurrected in fjall"
+            );
+        }
+    }
+
+    // Post-eviction lookups must never return stale cached entries from < final_cutoff.
+    let post_evict_ts = final_cutoff * 3600 + 60;
+    for tid in 0..worker_threads {
+        for slot in 0..40i64 {
+            let msg_id_str = format!("H22-W{tid}-{slot}");
+            let key = DlrKey::new(cid.clone(), &msg_id_str);
+            let matched = store
+                .on_receipt_at_time(
+                    key,
+                    sample_receipt(&msg_id_str, "DELIVRD", true),
+                    post_evict_ts,
+                )
+                .unwrap();
+            assert!(
+                matched.is_none(),
+                "post-eviction lookup for {msg_id_str} must not match stale entry from < {final_cutoff}"
+            );
+        }
+    }
+}
+
+#[test]
+fn h22_evicted_hour_keyspaces_never_recreated_by_stale_writes() {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempdir().unwrap();
+    let db = fjall::Database::builder(dir.path()).open().unwrap();
+    let store =
+        Arc::new(StandaloneDlrStore::open_with_db(db.clone(), DlrConfig::default()).unwrap());
+    let cid = Cid::new("smpp_01").unwrap();
+    let current_hour = Arc::new(AtomicI64::new(500));
+    let active_ops = Arc::new(AtomicUsize::new(0));
+
+    let writer_threads = 4usize;
+    let total_rounds = 150i64;
+    let barrier = Arc::new(Barrier::new(writer_threads + 1));
+
+    let mut handles = Vec::with_capacity(writer_threads + 1);
+    for tid in 0..writer_threads {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let current_hour = Arc::clone(&current_hour);
+        let active_ops = Arc::clone(&active_ops);
+        let cid = cid.clone();
+        handles.push(std::thread::spawn(move || {
+            for round in 0..total_rounds {
+                barrier.wait();
+                let h = current_hour.load(Ordering::Acquire);
+                for iter in 0..30 {
+                    active_ops.fetch_add(1, Ordering::Release);
+                    let key = DlrKey::new(cid.clone(), format!("STALE-{round}-{tid}-{iter}"));
+                    let reg = DlrRegistration {
+                        parent_msg_id: Uuid::now_v7(),
+                        origin: sample_dlr_origin("smpp_01"),
+                        expiry_secs: 3600,
+                        cdr_meta: None,
+                    };
+                    store.on_submit_resp_at_hour(key, reg, h).unwrap();
+
+                    let r_key = DlrKey::new(cid.clone(), format!("STALE-R-{round}-{tid}-{iter}"));
+                    store
+                        .on_receipt_at_time(
+                            r_key,
+                            sample_receipt(
+                                &format!("STALE-R-{round}-{tid}-{iter}"),
+                                "DELIVRD",
+                                true,
+                            ),
+                            h * 3600 + 10,
+                        )
+                        .unwrap();
+                }
+                barrier.wait();
+            }
+        }));
+    }
+
+    {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let current_hour = Arc::clone(&current_hour);
+        let active_ops = Arc::clone(&active_ops);
+        let db = db.clone();
+        let cid = cid.clone();
+        handles.push(std::thread::spawn(move || {
+            for round in 0..total_rounds {
+                let h = 500 + round;
+                // Pre-create `dlr_<h>` so writers immediately hit the fast path in `write_entry`.
+                let seed_key = DlrKey::new(cid.clone(), format!("SEED-{round}"));
+                let seed_reg = DlrRegistration {
+                    parent_msg_id: Uuid::now_v7(),
+                    origin: sample_dlr_origin("smpp_01"),
+                    expiry_secs: 3600,
+                    cdr_meta: None,
+                };
+                store.on_submit_resp_at_hour(seed_key, seed_reg, h).unwrap();
+
+                current_hour.store(h, Ordering::Release);
+                let target_ops = active_ops.load(Ordering::Acquire) + 8;
+                barrier.wait();
+                while active_ops.load(Ordering::Acquire) < target_ops {
+                    std::hint::spin_loop();
+                }
+                store.evict_hours_before(h + 1).unwrap();
+                barrier.wait();
+
+                // After all writers and evictor finish round `h`, `dlr_<=h` must never exist.
+                for name in db.list_keyspace_names() {
+                    let s: &str = name.as_ref();
+                    if let Some(suffix) = s.strip_prefix("dlr_")
+                        && let Ok(hour) = suffix.parse::<i64>()
+                    {
+                        assert!(
+                            hour > h,
+                            "round {round}: stale hour keyspace {s} (<= {h}) must not exist or be resurrected after eviction"
+                        );
+                    }
+                }
+            }
+        }));
+    }
+
+    for handle in handles {
+        handle.join().expect("thread must not panic");
+    }
+
+    // Post-eviction write to an already-evicted hour must never recreate `dlr_500`.
+    let post_key = DlrKey::new(cid, "POST-EVICT-500");
+    let post_reg = DlrRegistration {
+        parent_msg_id: Uuid::now_v7(),
+        origin: sample_dlr_origin("smpp_01"),
+        expiry_secs: 3600,
+        cdr_meta: None,
+    };
+    store
+        .on_submit_resp_at_hour(post_key, post_reg, 500)
+        .unwrap();
+    for name in db.list_keyspace_names() {
+        let s: &str = name.as_ref();
+        if let Some(suffix) = s.strip_prefix("dlr_")
+            && let Ok(hour) = suffix.parse::<i64>()
+        {
+            assert!(
+                hour >= 500 + total_rounds,
+                "post-eviction write must never recreate stale hour keyspace {s}"
+            );
+        }
+    }
+}
+
+#[test]
+fn h22_eviction_leaves_no_stale_cache_entries() {
+    use std::sync::{Arc, Barrier};
+
+    let cid = Cid::new("smpp_01").unwrap();
+    for round in 0..20i64 {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(StandaloneDlrStore::open(dir.path(), DlrConfig::default()).unwrap());
+
+        let target_key = DlrKey::new(cid.clone(), format!("CACHE-RACE-{round}"));
+        let reg = DlrRegistration {
+            parent_msg_id: Uuid::now_v7(),
+            origin: sample_dlr_origin("smpp_01"),
+            expiry_secs: 3600,
+            cdr_meta: None,
+        };
+        store
+            .on_submit_resp_at_hour(target_key.clone(), reg, 1000)
+            .unwrap();
+
+        // Populate 40 newer buckets and clear `moka` so `load_entry` must scan keyspaces
+        // `1040..=1000` on disk.
+        for h in 1001..=1040 {
+            let dummy = DlrKey::new(cid.clone(), format!("DUMMY-{round}-{h}"));
+            let dummy_reg = DlrRegistration {
+                parent_msg_id: Uuid::now_v7(),
+                origin: sample_dlr_origin("smpp_01"),
+                expiry_secs: 3600,
+                cdr_meta: None,
+            };
+            store.on_submit_resp_at_hour(dummy, dummy_reg, h).unwrap();
+        }
+        store.clear_cache_for_test();
+        assert!(store.min_cached_hour_bucket().is_none());
+
+        let barrier = Arc::new(Barrier::new(2));
+        let s1 = Arc::clone(&store);
+        let b1 = Arc::clone(&barrier);
+        let k1 = target_key.clone();
+        let reader = std::thread::spawn(move || {
+            b1.wait();
+            s1.on_receipt_at_time(
+                k1,
+                sample_receipt("CACHE-RACE", "ACCEPTD", false),
+                1040 * 3600 + 10,
+            )
+            .unwrap();
+        });
+
+        let s2 = Arc::clone(&store);
+        let b2 = Arc::clone(&barrier);
+        let evictor = std::thread::spawn(move || {
+            b2.wait();
+            std::thread::sleep(Duration::from_micros(30));
+            s2.evict_hours_before(1041).unwrap();
+        });
+
+        reader.join().unwrap();
+        evictor.join().unwrap();
+
+        if let Some(min_cached) = store.min_cached_hour_bucket() {
+            assert!(
+                min_cached >= 1041,
+                "round {round}: stale cache entry from hour {min_cached} (< 1041) survived eviction"
+            );
+        }
+    }
 }

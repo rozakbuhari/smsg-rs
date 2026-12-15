@@ -129,6 +129,7 @@ enum WalEntry {
     Ingress {
         base_record_id: u64,
         env: Box<IngressEnvelope>,
+        skip_early_recovery: bool,
     },
     Retry {
         record_id: u64,
@@ -151,9 +152,11 @@ impl WalEntry {
             Self::Ingress {
                 base_record_id,
                 env,
+                skip_early_recovery,
             } => WireWalEntryKind::Ingress(WireWalIngress {
                 base_record_id: *base_record_id,
                 env: Some(WireIngressEnvelope::from(env.as_ref())),
+                skip_early_recovery: *skip_early_recovery,
             }),
             Self::Retry {
                 record_id,
@@ -210,6 +213,7 @@ impl WalEntry {
                 Ok(Self::Ingress {
                     base_record_id: ing.base_record_id,
                     env: Box::new(env),
+                    skip_early_recovery: ing.skip_early_recovery,
                 })
             }
             Some(WireWalEntryKind::Retry(r)) => Ok(Self::Retry {
@@ -296,6 +300,9 @@ impl SegmentState {
 struct InFlightEntry {
     part: LeasedPart,
     generation: u64,
+    timer_generation: u64,
+    settling: bool,
+    lease_expired_while_settling: bool,
 }
 
 enum DelayedWork {
@@ -315,16 +322,22 @@ enum DelayCommand {
     },
     CancelLease {
         record_id: u64,
+        generation: u64,
+    },
+    CancelRetry {
+        record_id: u64,
     },
 }
 
 enum WalCommand {
     Ingress {
         env: Box<IngressEnvelope>,
+        skip_early_recovery: bool,
         reply: oneshot::Sender<StoreResult<RecordId>>,
     },
     Settle {
         disp: EgressDisposition,
+        expected_generation: Option<u64>,
         retry_part: Option<Box<LeasedPart>>,
         dlq_part: Option<Box<LeasedPart>>,
         reply: oneshot::Sender<StoreResult<()>>,
@@ -592,9 +605,13 @@ impl StandaloneMessageLog {
                     WalEntry::Ingress {
                         base_record_id,
                         env,
+                        skip_early_recovery,
                     } => {
-                        if let Some(ref charge) = env.charge
-                            && (charge.early > Money::ZERO || charge.parts > 0)
+                        if !skip_early_recovery
+                            && let Some(ref charge) = env.charge
+                            && (charge.early > Money::ZERO
+                                || charge.late > Money::ZERO
+                                || charge.parts > 0)
                         {
                             let needs_replay = match user_watermarks.get(&charge.uid) {
                                 Some(wm) => !wm.covers_early_charge(seq, charge.lease_seq),
@@ -619,6 +636,7 @@ impl StandaloneMessageLog {
                                 charge: env.charge.clone(),
                                 dlr_origin: env.dlr_origin.clone(),
                                 attempts: 0,
+                                lease_generation: 0,
                             };
                             seg.live_entries.fetch_add(1, Ordering::Relaxed);
                             pending.insert(rid, (*seg_id, leased, None));
@@ -820,19 +838,11 @@ impl StandaloneMessageLog {
             .cloned()
             .ok_or(StoreError::ChannelClosed)
     }
-}
-
-impl Drop for StandaloneMessageLog {
-    fn drop(&mut self) {
-        self.cmd_tx.lock().take();
-        if let Some(h) = self.delay_handle.lock().take() {
-            h.abort();
-        }
-    }
-}
-
-impl MessageLog for StandaloneMessageLog {
-    async fn append_ingress(&self, env: IngressEnvelope) -> StoreResult<RecordId> {
+    async fn append_ingress_with_options(
+        &self,
+        env: IngressEnvelope,
+        skip_early_recovery: bool,
+    ) -> StoreResult<RecordId> {
         let max_depth = self.shared.config.max_queue_depth;
         if max_depth > 0 {
             let current = self.shared.total_queued.load(Ordering::Acquire);
@@ -848,11 +858,27 @@ impl MessageLog for StandaloneMessageLog {
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(WalCommand::Ingress {
             env: Box::new(env),
+            skip_early_recovery,
             reply: reply_tx,
         })
         .await
         .map_err(|_| StoreError::ChannelClosed)?;
         reply_rx.await.map_err(|_| StoreError::ChannelClosed)?
+    }
+}
+
+impl Drop for StandaloneMessageLog {
+    fn drop(&mut self) {
+        self.cmd_tx.lock().take();
+        if let Some(h) = self.delay_handle.lock().take() {
+            h.abort();
+        }
+    }
+}
+
+impl MessageLog for StandaloneMessageLog {
+    async fn append_ingress(&self, env: IngressEnvelope) -> StoreResult<RecordId> {
+        self.append_ingress_with_options(env, false).await
     }
 
     async fn lease(
@@ -885,13 +911,17 @@ impl MessageLog for StandaloneMessageLog {
                 .total_queued
                 .fetch_sub(leased.len(), Ordering::AcqRel);
             let mut in_flight = self.shared.in_flight.lock();
-            for item in &leased {
+            for item in &mut leased {
                 let lease_gen = self.shared.next_lease_gen.fetch_add(1, Ordering::Relaxed);
+                item.lease_generation = lease_gen;
                 in_flight.insert(
                     item.record_id.0,
                     InFlightEntry {
                         part: item.clone(),
                         generation: lease_gen,
+                        timer_generation: lease_gen,
+                        settling: false,
+                        lease_expired_while_settling: false,
                     },
                 );
                 let _ = self.shared.delay_tx.send(DelayCommand::ScheduleLease {
@@ -906,55 +936,86 @@ impl MessageLog for StandaloneMessageLog {
     }
 
     async fn extend_lease(&self, record_id: RecordId, ttl: Duration) -> StoreResult<bool> {
-        let new_gen = {
-            let mut in_flight = self.shared.in_flight.lock();
-            let Some(entry) = in_flight.get_mut(&record_id.0) else {
-                return Ok(false);
-            };
-            let lease_gen = self.shared.next_lease_gen.fetch_add(1, Ordering::Relaxed);
-            entry.generation = lease_gen;
-            lease_gen
+        let mut in_flight = self.shared.in_flight.lock();
+        let Some(entry) = in_flight.get_mut(&record_id.0) else {
+            return Ok(false);
         };
+        if entry.settling {
+            return Ok(false);
+        }
+        let timer_gen = self.shared.next_lease_gen.fetch_add(1, Ordering::Relaxed);
+        entry.timer_generation = timer_gen;
+        entry.lease_expired_while_settling = false;
         let _ = self.shared.delay_tx.send(DelayCommand::ScheduleLease {
             record_id: record_id.0,
-            generation: new_gen,
+            generation: timer_gen,
             delay: ttl,
         });
         Ok(true)
     }
 
     async fn settle_egress(&self, disp: EgressDisposition) -> StoreResult<()> {
-        // Peek (do NOT remove) from `in_flight` until `fjall` commit + persist succeed inside
-        // `flush_batch`, so I/O failures never silently drop leased parts from `in_flight`.
-        let (retry_part, dlq_part) = match &disp.outcome {
-            EgressOutcome::RetryAt { .. } => {
-                let mut part = self
-                    .shared
-                    .in_flight
-                    .lock()
-                    .get(&disp.record_id.0)
-                    .map(|e| Box::new(e.part.clone()));
-                if let Some(ref mut p) = part {
-                    p.attempts = p.attempts.saturating_add(1);
+        // Inspect `in_flight` under lock without removing the entry until `fjall` commit + persist
+        // succeed inside `flush_batch`, fencing stale lease generations immediately.
+        let (expected_generation, retry_part, dlq_part) = {
+            let in_flight = self.shared.in_flight.lock();
+            let entry = in_flight.get(&disp.record_id.0);
+
+            let expected_generation = if disp.lease_generation != 0 {
+                match entry {
+                    Some(e) if e.generation == disp.lease_generation => Some(e.generation),
+                    other => {
+                        warn!(
+                            record_id = disp.record_id.0,
+                            disp_gen = disp.lease_generation,
+                            current_gen = ?other.map(|e| e.generation),
+                            "fencing stale settle_egress disposition"
+                        );
+                        return Ok(());
+                    }
                 }
-                (part, None)
+            } else {
+                match entry {
+                    Some(e) => Some(e.generation),
+                    None => {
+                        if matches!(
+                            disp.outcome,
+                            EgressOutcome::RetryAt { .. } | EgressOutcome::DeadLetter { .. }
+                        ) {
+                            warn!(
+                                record_id = disp.record_id.0,
+                                "ignoring legacy RetryAt/DeadLetter settle_egress for non-in-flight record"
+                            );
+                            return Ok(());
+                        }
+                        None
+                    }
+                }
+            };
+
+            match &disp.outcome {
+                EgressOutcome::RetryAt { .. } => {
+                    let part = entry.map(|e| {
+                        let mut p = Box::new(e.part.clone());
+                        p.attempts = p.attempts.saturating_add(1);
+                        p.lease_generation = 0;
+                        p
+                    });
+                    (expected_generation, part, None)
+                }
+                EgressOutcome::DeadLetter { .. } => {
+                    let part = entry.map(|e| Box::new(e.part.clone()));
+                    (expected_generation, None, part)
+                }
+                EgressOutcome::Ack { .. } => (expected_generation, None, None),
             }
-            EgressOutcome::DeadLetter { .. } => {
-                let part = self
-                    .shared
-                    .in_flight
-                    .lock()
-                    .get(&disp.record_id.0)
-                    .map(|e| Box::new(e.part.clone()));
-                (None, part)
-            }
-            EgressOutcome::Ack { .. } => (None, None),
         };
 
         let tx = self.sender()?;
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(WalCommand::Settle {
             disp,
+            expected_generation,
             retry_part,
             dlq_part,
             reply: reply_tx,
@@ -1036,7 +1097,7 @@ impl MessageLog for StandaloneMessageLog {
             charge: replay_charge,
             dlr_origin: rec.dlr_origin,
         };
-        self.append_ingress(env).await?;
+        self.append_ingress_with_options(env, true).await?;
 
         let shared = self.shared.clone();
         let key_bytes = id.as_bytes().to_vec();
@@ -1139,6 +1200,8 @@ enum PendingReply {
     Settle {
         reply: oneshot::Sender<StoreResult<()>>,
         record_id: u64,
+        expected_generation: Option<u64>,
+        timer_generation: Option<u64>,
         seg: Arc<SegmentState>,
         seq: u64,
         encoded_bytes: u64,
@@ -1173,7 +1236,11 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
 
     for cmd in batch.drain(..) {
         match cmd {
-            WalCommand::Ingress { env, reply } => {
+            WalCommand::Ingress {
+                env,
+                skip_early_recovery,
+                reply,
+            } => {
                 if max_depth > 0 {
                     let current = shared
                         .total_queued
@@ -1209,14 +1276,15 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                 let base_rid = shared
                     .next_record_id
                     .fetch_add(part_count, Ordering::AcqRel);
-                let has_billing = env
-                    .charge
-                    .as_ref()
-                    .is_some_and(|c| c.early > Money::ZERO || c.parts > 0);
+                let has_billing = !skip_early_recovery
+                    && env.charge.as_ref().is_some_and(|c| {
+                        c.early > Money::ZERO || c.late > Money::ZERO || c.parts > 0
+                    });
 
                 let wal_entry = WalEntry::Ingress {
                     base_record_id: base_rid,
                     env: env.clone(),
+                    skip_early_recovery,
                 };
                 let encoded = wal_entry.encode();
 
@@ -1239,6 +1307,7 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                         charge: env.charge.clone(),
                         dlr_origin: env.dlr_origin.clone(),
                         attempts: 0,
+                        lease_generation: 0,
                     });
                 }
 
@@ -1254,10 +1323,55 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
             }
             WalCommand::Settle {
                 disp,
+                expected_generation,
                 retry_part,
                 dlq_part,
                 reply,
             } => {
+                let record_id = disp.record_id.0;
+                let (settled_gen, settled_timer_gen) = match expected_generation {
+                    Some(expected_gen) => {
+                        let mut in_flight = shared.in_flight.lock();
+                        let Some(entry) = in_flight.get_mut(&record_id) else {
+                            warn!(
+                                record_id,
+                                expected_gen,
+                                "fencing stale settle_egress in flusher: record no longer in flight"
+                            );
+                            let _ = reply.send(Ok(()));
+                            continue;
+                        };
+                        if entry.generation != expected_gen || entry.settling {
+                            warn!(
+                                record_id,
+                                expected_gen,
+                                current_gen = entry.generation,
+                                settling = entry.settling,
+                                "fencing stale or duplicate settle_egress in flusher"
+                            );
+                            let _ = reply.send(Ok(()));
+                            continue;
+                        }
+                        entry.settling = true;
+                        (Some(expected_gen), Some(entry.timer_generation))
+                    }
+                    None => {
+                        // Lock `record_to_segment` before `in_flight` to preserve the global
+                        // `record_to_segment -> segments -> in_flight -> queues` lock order.
+                        let r2s = shared.record_to_segment.lock();
+                        let in_flight = shared.in_flight.lock();
+                        if !r2s.contains_key(&record_id) || in_flight.contains_key(&record_id) {
+                            warn!(
+                                record_id,
+                                "fencing duplicate or stale legacy settle_egress in flusher"
+                            );
+                            let _ = reply.send(Ok(()));
+                            continue;
+                        }
+                        (None, None)
+                    }
+                };
+
                 let active_id = shared.active_seg_id.load(Ordering::Acquire);
                 let (staged_e, staged_b) =
                     staged_seg_stats.get(&active_id).copied().unwrap_or((0, 0));
@@ -1269,6 +1383,7 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                         s
                     }
                     Err(e) => {
+                        clear_settling_and_rearm(shared, record_id, settled_gen);
                         let _ = reply.send(Err(e));
                         continue;
                     }
@@ -1277,7 +1392,6 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                 let seq = shared.next_wal_seq.fetch_add(1, Ordering::AcqRel);
                 let mut retry_schedule = None;
                 let has_late_bill = disp.settle_late_bill.is_some();
-                let record_id = disp.record_id.0;
                 let is_terminal = !matches!(disp.outcome, EgressOutcome::RetryAt { .. });
 
                 let wal_entry = match disp.outcome {
@@ -1361,6 +1475,8 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                 replies.push(PendingReply::Settle {
                     reply,
                     record_id,
+                    expected_generation: settled_gen,
+                    timer_generation: settled_timer_gen,
                     seg,
                     seq,
                     encoded_bytes: entry_bytes,
@@ -1399,7 +1515,13 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                 PendingReply::Ingress { reply, .. } => {
                     let _ = reply.send(Err(e));
                 }
-                PendingReply::Settle { reply, .. } => {
+                PendingReply::Settle {
+                    reply,
+                    record_id,
+                    expected_generation,
+                    ..
+                } => {
+                    clear_settling_and_rearm(shared, record_id, expected_generation);
                     let _ = reply.send(Err(e));
                 }
                 PendingReply::Flush { reply } => {
@@ -1449,6 +1571,8 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
             PendingReply::Settle {
                 reply,
                 record_id,
+                expected_generation,
+                timer_generation,
                 seg,
                 seq,
                 encoded_bytes,
@@ -1462,21 +1586,51 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
                 seg.entry_count.fetch_add(1, Ordering::Relaxed);
                 seg.byte_count.fetch_add(encoded_bytes, Ordering::Relaxed);
 
-                // Remove from `in_flight` and cancel the DelayQueue lease timer only after commit.
-                shared.in_flight.lock().remove(&record_id);
-                let _ = shared
-                    .delay_tx
-                    .send(DelayCommand::CancelLease { record_id });
-
-                if is_terminal
-                    && let Some(origin_seg_id) = shared.record_to_segment.lock().remove(&record_id)
-                    && let Some(origin_seg) = shared.segments.lock().get(&origin_seg_id).cloned()
-                {
-                    origin_seg.live_entries.fetch_sub(1, Ordering::AcqRel);
-                    decremented_segments = true;
+                // Remove from `record_to_segment` BEFORE `in_flight` so `DelayedWork::Retry`
+                // cannot observe `r2s.contains(id) && !in_flight.contains(id)` mid-settle, and
+                // drop `in_flight` only if the generation still matches.
+                if is_terminal {
+                    let mut r2s = shared.record_to_segment.lock();
+                    if let Some(origin_seg_id) = r2s.remove(&record_id)
+                        && let Some(origin_seg) =
+                            shared.segments.lock().get(&origin_seg_id).cloned()
+                    {
+                        origin_seg.live_entries.fetch_sub(1, Ordering::AcqRel);
+                        decremented_segments = true;
+                    }
+                    if let Some(expected_gen) = expected_generation {
+                        let mut inf = shared.in_flight.lock();
+                        if inf
+                            .get(&record_id)
+                            .is_some_and(|e| e.generation == expected_gen)
+                        {
+                            inf.remove(&record_id);
+                        }
+                    }
+                } else if let Some(expected_gen) = expected_generation {
+                    let mut inf = shared.in_flight.lock();
+                    if inf
+                        .get(&record_id)
+                        .is_some_and(|e| e.generation == expected_gen)
+                    {
+                        inf.remove(&record_id);
+                    }
                 }
 
-                if let Some((part, due)) = retry_schedule {
+                if let Some(timer_gen) = timer_generation {
+                    let _ = shared.delay_tx.send(DelayCommand::CancelLease {
+                        record_id,
+                        generation: timer_gen,
+                    });
+                }
+                if is_terminal {
+                    let _ = shared
+                        .delay_tx
+                        .send(DelayCommand::CancelRetry { record_id });
+                }
+
+                if let Some((mut part, due)) = retry_schedule {
+                    part.lease_generation = 0;
                     if due <= now {
                         shared.enqueue_ready(*part);
                     } else {
@@ -1535,66 +1689,715 @@ fn flush_batch(shared: &SharedState, mut batch: Vec<WalCommand>) -> Vec<WalComma
     batch
 }
 
+fn clear_settling_and_rearm(
+    shared: &SharedState,
+    record_id: u64,
+    expected_generation: Option<u64>,
+) {
+    let Some(expected_gen) = expected_generation else {
+        return;
+    };
+    let mut in_flight = shared.in_flight.lock();
+    if let Some(entry) = in_flight.get_mut(&record_id)
+        && entry.generation == expected_gen
+    {
+        entry.settling = false;
+        if entry.lease_expired_while_settling {
+            entry.lease_expired_while_settling = false;
+            let _ = shared.delay_tx.send(DelayCommand::ScheduleLease {
+                record_id,
+                generation: entry.timer_generation,
+                delay: Duration::ZERO,
+            });
+        }
+    }
+}
+
+fn handle_delay_command(
+    shared: &SharedState,
+    delay_queue: &mut DelayQueue<DelayedWork>,
+    lease_keys: &mut HashMap<u64, (delay_queue::Key, u64)>,
+    retry_keys: &mut HashMap<u64, delay_queue::Key>,
+    cmd: DelayCommand,
+) {
+    match cmd {
+        DelayCommand::ScheduleRetry { delay, part } => {
+            let rid = part.record_id.0;
+            if let Some(old_key) = retry_keys.remove(&rid) {
+                let _ = delay_queue.try_remove(&old_key);
+            }
+            let key = delay_queue.insert(DelayedWork::Retry { part }, delay);
+            retry_keys.insert(rid, key);
+        }
+        DelayCommand::ScheduleLease {
+            record_id,
+            generation,
+            delay,
+        } => {
+            if lease_keys
+                .get(&record_id)
+                .is_some_and(|&(_, stored_gen)| generation < stored_gen)
+            {
+                return;
+            }
+            if let Some((old_key, _)) = lease_keys.remove(&record_id) {
+                let _ = delay_queue.try_remove(&old_key);
+            }
+            let key = delay_queue.insert(
+                DelayedWork::LeaseExpiry {
+                    record_id,
+                    generation,
+                },
+                delay,
+            );
+            lease_keys.insert(record_id, (key, generation));
+        }
+        DelayCommand::CancelLease {
+            record_id,
+            generation,
+        } => {
+            if lease_keys
+                .get(&record_id)
+                .is_some_and(|&(_, stored_gen)| stored_gen == generation)
+                && let Some((old_key, _)) = lease_keys.remove(&record_id)
+            {
+                let _ = delay_queue.try_remove(&old_key);
+            }
+        }
+        DelayCommand::CancelRetry { record_id } => {
+            if let Some(old_key) = retry_keys.remove(&record_id) {
+                let _ = delay_queue.try_remove(&old_key);
+            }
+        }
+    }
+    shared
+        .active_delay_timers
+        .store(delay_queue.len(), Ordering::Release);
+}
+
+fn handle_expired_delay(
+    shared: &SharedState,
+    lease_keys: &mut HashMap<u64, (delay_queue::Key, u64)>,
+    retry_keys: &mut HashMap<u64, delay_queue::Key>,
+    expired_key: delay_queue::Key,
+    work: DelayedWork,
+) {
+    match work {
+        DelayedWork::Retry { part } => {
+            let rid = part.record_id.0;
+            if retry_keys.get(&rid).copied() == Some(expired_key) {
+                retry_keys.remove(&rid);
+            }
+            let mut part = *part;
+            part.lease_generation = 0;
+            let r2s = shared.record_to_segment.lock();
+            let inf = shared.in_flight.lock();
+            if r2s.contains_key(&rid) && !inf.contains_key(&rid) {
+                shared.enqueue_ready(part);
+            } else {
+                debug!(
+                    record_id = rid,
+                    "skipping stale DelayedWork::Retry promotion"
+                );
+            }
+        }
+        DelayedWork::LeaseExpiry {
+            record_id,
+            generation,
+        } => {
+            if lease_keys
+                .get(&record_id)
+                .is_some_and(|&(k, _)| k == expired_key)
+            {
+                lease_keys.remove(&record_id);
+            }
+            let expired_part = {
+                let mut in_flight = shared.in_flight.lock();
+                if let Some(entry) = in_flight.get_mut(&record_id)
+                    && entry.timer_generation == generation
+                {
+                    if entry.settling {
+                        entry.lease_expired_while_settling = true;
+                        None
+                    } else {
+                        in_flight.remove(&record_id).map(|e| e.part)
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(mut part) = expired_part {
+                part.lease_generation = 0;
+                shared.enqueue_front(part);
+            }
+        }
+    }
+}
+
 async fn run_delay_promoter(
     shared: Arc<SharedState>,
     mut delay_rx: mpsc::UnboundedReceiver<DelayCommand>,
 ) {
     let mut delay_queue: DelayQueue<DelayedWork> = DelayQueue::new();
-    let mut lease_keys: HashMap<u64, delay_queue::Key> = HashMap::new();
+    let mut lease_keys: HashMap<u64, (delay_queue::Key, u64)> = HashMap::new();
+    let mut retry_keys: HashMap<u64, delay_queue::Key> = HashMap::new();
 
     loop {
         tokio::select! {
             maybe_cmd = delay_rx.recv() => {
                 match maybe_cmd {
-                    Some(DelayCommand::ScheduleRetry { delay, part }) => {
-                        delay_queue.insert(DelayedWork::Retry { part }, delay);
-                        shared.active_delay_timers.store(delay_queue.len(), Ordering::Release);
-                    }
-                    Some(DelayCommand::ScheduleLease { record_id, generation, delay }) => {
-                        if let Some(old_key) = lease_keys.remove(&record_id) {
-                            let _ = delay_queue.try_remove(&old_key);
-                        }
-                        let key = delay_queue.insert(
-                            DelayedWork::LeaseExpiry { record_id, generation },
-                            delay,
-                        );
-                        lease_keys.insert(record_id, key);
-                        shared.active_delay_timers.store(delay_queue.len(), Ordering::Release);
-                    }
-                    Some(DelayCommand::CancelLease { record_id }) => {
-                        if let Some(old_key) = lease_keys.remove(&record_id) {
-                            let _ = delay_queue.try_remove(&old_key);
-                        }
-                        shared.active_delay_timers.store(delay_queue.len(), Ordering::Release);
-                    }
+                    Some(cmd) => handle_delay_command(
+                        &shared,
+                        &mut delay_queue,
+                        &mut lease_keys,
+                        &mut retry_keys,
+                        cmd,
+                    ),
                     None => break,
                 }
             }
             Some(expired) = poll_fn(|cx| delay_queue.poll_expired(cx)), if !delay_queue.is_empty() => {
                 let expired_key = expired.key();
-                match expired.into_inner() {
-                    DelayedWork::Retry { part } => {
-                        shared.enqueue_ready(*part);
-                    }
-                    DelayedWork::LeaseExpiry { record_id, generation } => {
-                        if lease_keys.get(&record_id).copied() == Some(expired_key) {
-                            lease_keys.remove(&record_id);
-                        }
-                        let expired_part = {
-                            let mut in_flight = shared.in_flight.lock();
-                            if in_flight.get(&record_id).is_some_and(|e| e.generation == generation) {
-                                in_flight.remove(&record_id).map(|e| e.part)
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(part) = expired_part {
-                            shared.enqueue_front(part);
-                        }
-                    }
-                }
+                handle_expired_delay(
+                    &shared,
+                    &mut lease_keys,
+                    &mut retry_keys,
+                    expired_key,
+                    expired.into_inner(),
+                );
                 shared.active_delay_timers.store(delay_queue.len(), Ordering::Release);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod h21_internal_tests {
+    use super::*;
+    use bytes::Bytes;
+    use tempfile::tempdir;
+
+    fn sample_part(cid: &str, parent_msg_id: Uuid) -> MtPart {
+        MtPart {
+            parent_msg_id,
+            part_no: 1,
+            total_parts: 1,
+            cid: Cid::new_unchecked(cid),
+            priority: 0,
+            source_addr: CompactString::const_new("ACME"),
+            destination_addr: CompactString::const_new("628123"),
+            short_message: Bytes::from_static(b"hi"),
+            data_coding: 0,
+            esm_class: 0,
+            registered_delivery: 0,
+            validity_period: None,
+            schedule_delivery_time: None,
+            protocol_id: 0,
+            replace_if_present_flag: 0,
+            sm_default_msg_id: 0,
+            service_type: CompactString::default(),
+            source_addr_ton: 5,
+            source_addr_npi: 0,
+            dest_addr_ton: 1,
+            dest_addr_npi: 1,
+            custom_tlvs: smallvec![],
+            sar_ref: None,
+            created_at: Utc::now(),
+            expires_at: None,
+            traceparent: None,
+            client_ref: None,
+            uid: None,
+            gid: None,
+            source_connector: None,
+            unit_rate_micros: 0,
+            total_charge_micros: 0,
+            tags: smallvec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn h21_settling_guard_fences_expiry_extend_and_rearms_on_error() {
+        let dir = tempdir().unwrap();
+        let (log, _) = StandaloneMessageLog::open(dir.path(), WalConfig::default(), 0).unwrap();
+        let key = PartitionKey::new(Cid::new("smpp_01").unwrap(), 0);
+        let parent = Uuid::now_v7();
+        let rid = log
+            .append_ingress(IngressEnvelope {
+                parent_msg_id: parent,
+                parts: smallvec![sample_part("smpp_01", parent)],
+                charge: None,
+                dlr_origin: None,
+            })
+            .await
+            .unwrap();
+
+        let leased = log.lease(&key, 1, Duration::from_secs(30)).await.unwrap();
+        let item = &leased[0];
+
+        // Mark `settling = true` to simulate an active `flush_batch` commit.
+        let timer_gen = {
+            let mut inf = log.shared.in_flight.lock();
+            let e = inf.get_mut(&rid.0).unwrap();
+            e.settling = true;
+            e.timer_generation
+        };
+
+        // `extend_lease` returns false while settling.
+        assert!(
+            !log.extend_lease(rid, Duration::from_secs(60))
+                .await
+                .unwrap()
+        );
+
+        // `LeaseExpiry` firing while `settling == true` marks `lease_expired_while_settling`
+        // without dropping `in_flight` or re-enqueuing.
+        let mut dq = DelayQueue::new();
+        let mut lease_keys = HashMap::new();
+        let mut retry_keys = HashMap::new();
+        let dq_key = dq.insert(
+            DelayedWork::LeaseExpiry {
+                record_id: rid.0,
+                generation: timer_gen,
+            },
+            Duration::from_secs(10),
+        );
+        lease_keys.insert(rid.0, (dq_key, timer_gen));
+
+        handle_expired_delay(
+            &log.shared,
+            &mut lease_keys,
+            &mut retry_keys,
+            dq_key,
+            DelayedWork::LeaseExpiry {
+                record_id: rid.0,
+                generation: timer_gen,
+            },
+        );
+        assert!(log.shared.in_flight.lock().contains_key(&rid.0));
+        assert!(
+            log.shared
+                .in_flight
+                .lock()
+                .get(&rid.0)
+                .unwrap()
+                .lease_expired_while_settling
+        );
+        assert_eq!(log.pending_count(&key), 0);
+
+        // `CancelLease` with mismatched generation must NOT remove a newer timer.
+        handle_delay_command(
+            &log.shared,
+            &mut dq,
+            &mut lease_keys,
+            &mut retry_keys,
+            DelayCommand::ScheduleLease {
+                record_id: rid.0,
+                generation: timer_gen + 10,
+                delay: Duration::from_secs(30),
+            },
+        );
+        handle_delay_command(
+            &log.shared,
+            &mut dq,
+            &mut lease_keys,
+            &mut retry_keys,
+            DelayCommand::CancelLease {
+                record_id: rid.0,
+                generation: timer_gen,
+            },
+        );
+        assert!(lease_keys.contains_key(&rid.0));
+
+        // Commit failure handler clears `settling`, resets `lease_expired_while_settling`,
+        // and re-arms lease expiry.
+        clear_settling_and_rearm(&log.shared, rid.0, Some(item.lease_generation));
+        {
+            let inf = log.shared.in_flight.lock();
+            let e = inf.get(&rid.0).unwrap();
+            assert!(!e.settling);
+            assert!(!e.lease_expired_while_settling);
+        }
+
+        // Wait briefly for the re-armed zero-delay lease expiry to re-enqueue the part.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while log.pending_count(&key) == 0 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Legacy `RetryAt` / `DeadLetter` with `lease_generation = 0` when not in `in_flight` is a no-op.
+        log.settle_egress(EgressDisposition {
+            record_id: rid,
+            parent_msg_id: parent,
+            part_no: 1,
+            outcome: EgressOutcome::DeadLetter {
+                reason: CompactString::new("legacy-not-in-flight"),
+            },
+            settle_late_bill: None,
+            lease_generation: 0,
+        })
+        .await
+        .unwrap();
+        assert!(log.list_dlq(None, 10).await.unwrap().is_empty());
+
+        log.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn h21_flusher_fences_stale_and_duplicate_settles_and_retry_promotion_guards() {
+        let dir = tempdir().unwrap();
+        let (log, _) = StandaloneMessageLog::open(dir.path(), WalConfig::default(), 0).unwrap();
+        let key = PartitionKey::new(Cid::new("smpp_01").unwrap(), 0);
+        let parent = Uuid::now_v7();
+        let rid = log
+            .append_ingress(IngressEnvelope {
+                parent_msg_id: parent,
+                parts: smallvec![sample_part("smpp_01", parent)],
+                charge: None,
+                dlr_origin: None,
+            })
+            .await
+            .unwrap();
+
+        let leased = log.lease(&key, 1, Duration::from_secs(30)).await.unwrap();
+        let item = leased[0].clone();
+
+        // Directly run `flush_batch` with:
+        // 1) wrong expected_generation (stale worker queued before expiry)
+        // 2) expected_generation = None while still in_flight
+        // 3) duplicate valid settle in the same batch (second sees `settling == true`)
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        let (tx3, rx3) = oneshot::channel();
+        let (tx4, rx4) = oneshot::channel();
+        let mk_ack = |gen_val| EgressDisposition {
+            record_id: rid,
+            parent_msg_id: parent,
+            part_no: 1,
+            outcome: EgressOutcome::Ack {
+                smsc_msg_id: Some(CompactString::new("ok")),
+                status: 0,
+            },
+            settle_late_bill: None,
+            lease_generation: gen_val,
+        };
+        let batch = vec![
+            WalCommand::Settle {
+                disp: mk_ack(999),
+                expected_generation: Some(999),
+                retry_part: None,
+                dlq_part: None,
+                reply: tx1,
+            },
+            WalCommand::Settle {
+                disp: mk_ack(0),
+                expected_generation: None,
+                retry_part: None,
+                dlq_part: None,
+                reply: tx2,
+            },
+            WalCommand::Settle {
+                disp: mk_ack(item.lease_generation),
+                expected_generation: Some(item.lease_generation),
+                retry_part: None,
+                dlq_part: None,
+                reply: tx3,
+            },
+            WalCommand::Settle {
+                disp: mk_ack(item.lease_generation),
+                expected_generation: Some(item.lease_generation),
+                retry_part: None,
+                dlq_part: None,
+                reply: tx4,
+            },
+        ];
+        flush_batch(&log.shared, batch);
+        rx1.await.unwrap().unwrap();
+        rx2.await.unwrap().unwrap();
+        rx3.await.unwrap().unwrap();
+        rx4.await.unwrap().unwrap();
+
+        // Also test `DelayedWork::Retry` skip guard when `record_to_segment` no longer contains rid.
+        let mut dq = DelayQueue::new();
+        let mut lease_keys = HashMap::new();
+        let mut retry_keys = HashMap::new();
+        let dq_key = dq.insert(
+            DelayedWork::Retry {
+                part: Box::new(item.clone()),
+            },
+            Duration::from_secs(10),
+        );
+        retry_keys.insert(rid.0, dq_key);
+        handle_expired_delay(
+            &log.shared,
+            &mut lease_keys,
+            &mut retry_keys,
+            dq_key,
+            DelayedWork::Retry {
+                part: Box::new(item),
+            },
+        );
+        assert_eq!(log.pending_count(&key), 0);
+
+        log.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn h21_legacy_settle_flush_batch_respects_r2s_before_in_flight_lock_order() {
+        let dir = tempdir().unwrap();
+        let (log, _) = StandaloneMessageLog::open(dir.path(), WalConfig::default(), 0).unwrap();
+        let parent = Uuid::now_v7();
+        let rid = log
+            .append_ingress(IngressEnvelope {
+                parent_msg_id: parent,
+                parts: smallvec![sample_part("smpp_01", parent)],
+                charge: None,
+                dlr_origin: None,
+            })
+            .await
+            .unwrap();
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let shared = log.shared.clone();
+        let disp = EgressDisposition {
+            record_id: rid,
+            parent_msg_id: parent,
+            part_no: 1,
+            outcome: EgressOutcome::Ack {
+                smsc_msg_id: Some(CompactString::new("ok")),
+                status: 0,
+            },
+            settle_late_bill: None,
+            lease_generation: 0,
+        };
+
+        // Hold `record_to_segment` on this thread to simulate `handle_expired_delay` (`Retry`),
+        // then run `flush_batch` (`Settle` with `expected_generation: None`) on another thread.
+        // If `flush_batch` obeys `record_to_segment -> in_flight`, it will block on `r2s`
+        // without holding `in_flight`, so `try_lock_for` on `in_flight` will succeed.
+        let r2s = log.shared.record_to_segment.lock();
+        let handle = std::thread::spawn(move || {
+            let _ = ready_tx.send(());
+            flush_batch(
+                &shared,
+                vec![WalCommand::Settle {
+                    disp,
+                    expected_generation: None,
+                    retry_part: None,
+                    dlq_part: None,
+                    reply: reply_tx,
+                }],
+            );
+        });
+
+        ready_rx.recv().unwrap();
+        for _ in 0..25 {
+            if log.shared.in_flight.is_locked() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let got_in_flight = log
+            .shared
+            .in_flight
+            .try_lock_for(Duration::from_millis(100))
+            .is_some();
+        drop(r2s);
+
+        handle.join().unwrap();
+        reply_rx.await.unwrap().unwrap();
+        assert!(
+            got_in_flight,
+            "flush_batch(Settle, expected_generation=None) locked in_flight before record_to_segment"
+        );
+
+        log.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn h21_out_of_order_schedule_lease_does_not_cancel_newer_timer() {
+        let dir = tempdir().unwrap();
+        let (log, _) = StandaloneMessageLog::open(dir.path(), WalConfig::default(), 0).unwrap();
+        let key = PartitionKey::new(Cid::new("smpp_01").unwrap(), 0);
+        let parent = Uuid::now_v7();
+        let rid = log
+            .append_ingress(IngressEnvelope {
+                parent_msg_id: parent,
+                parts: smallvec![sample_part("smpp_01", parent)],
+                charge: None,
+                dlr_origin: None,
+            })
+            .await
+            .unwrap();
+
+        let leased = log.lease(&key, 1, Duration::from_secs(30)).await.unwrap();
+        let item = leased[0].clone();
+        let newer_gen = item.lease_generation + 5;
+        {
+            let mut inf = log.shared.in_flight.lock();
+            inf.get_mut(&rid.0).unwrap().timer_generation = newer_gen;
+        }
+
+        let mut dq = DelayQueue::new();
+        let mut lease_keys = HashMap::new();
+        let mut retry_keys = HashMap::new();
+
+        // Install newer timer generation first, then deliver a stale lower-generation command.
+        handle_delay_command(
+            &log.shared,
+            &mut dq,
+            &mut lease_keys,
+            &mut retry_keys,
+            DelayCommand::ScheduleLease {
+                record_id: rid.0,
+                generation: newer_gen,
+                delay: Duration::from_secs(30),
+            },
+        );
+        handle_delay_command(
+            &log.shared,
+            &mut dq,
+            &mut lease_keys,
+            &mut retry_keys,
+            DelayCommand::ScheduleLease {
+                record_id: rid.0,
+                generation: item.lease_generation,
+                delay: Duration::from_millis(5),
+            },
+        );
+
+        assert_eq!(
+            lease_keys.get(&rid.0).map(|&(_, g)| g),
+            Some(newer_gen),
+            "stale ScheduleLease must not overwrite newer lease timer"
+        );
+        assert_eq!(dq.len(), 1);
+
+        // Equal generation (e.g. clear_settling_and_rearm) must still be accepted.
+        handle_delay_command(
+            &log.shared,
+            &mut dq,
+            &mut lease_keys,
+            &mut retry_keys,
+            DelayCommand::ScheduleLease {
+                record_id: rid.0,
+                generation: newer_gen,
+                delay: Duration::ZERO,
+            },
+        );
+        assert_eq!(lease_keys.get(&rid.0).map(|&(_, g)| g), Some(newer_gen));
+        assert_eq!(dq.len(), 1);
+
+        let active_key = lease_keys.get(&rid.0).unwrap().0;
+        handle_expired_delay(
+            &log.shared,
+            &mut lease_keys,
+            &mut retry_keys,
+            active_key,
+            DelayedWork::LeaseExpiry {
+                record_id: rid.0,
+                generation: newer_gen,
+            },
+        );
+        assert!(!log.shared.in_flight.lock().contains_key(&rid.0));
+        assert_eq!(log.pending_count(&key), 1);
+
+        // Verify concurrent `extend_lease` calls emit strictly monotonic `ScheduleLease`
+        // generations onto `delay_tx` (serialized by holding `in_flight` across send).
+        let (delay_tx, mut delay_rx) = mpsc::unbounded_channel();
+        let test_shared = Arc::new(SharedState {
+            db: log.shared.db.clone(),
+            dlq: log.shared.dlq.clone(),
+            dlq_op_lock: AsyncMutex::new(()),
+            config: log.shared.config.clone(),
+            next_wal_seq: AtomicU64::new(1),
+            next_record_id: AtomicU64::new(1),
+            checkpoint_seq: AtomicU64::new(0),
+            next_lease_gen: AtomicU64::new(100),
+            total_queued: AtomicUsize::new(0),
+            active_delay_timers: AtomicUsize::new(0),
+            segments: Mutex::new(BTreeMap::new()),
+            active_seg_id: AtomicU64::new(1),
+            record_to_segment: Mutex::new(HashMap::new()),
+            queues: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
+            delay_tx,
+        });
+        test_shared.in_flight.lock().insert(
+            rid.0,
+            InFlightEntry {
+                part: item,
+                generation: 100,
+                timer_generation: 100,
+                settling: false,
+                lease_expired_while_settling: false,
+            },
+        );
+        let test_log = Arc::new(StandaloneMessageLog {
+            shared: test_shared,
+            cmd_tx: Mutex::new(None),
+            flusher_handle: Mutex::new(None),
+            delay_handle: Mutex::new(None),
+        });
+
+        let rt = tokio::runtime::Handle::current();
+        let mut joins = Vec::new();
+        for _ in 0..4 {
+            let l = test_log.clone();
+            let h = rt.clone();
+            joins.push(std::thread::spawn(move || {
+                for _ in 0..50 {
+                    assert!(
+                        h.block_on(l.extend_lease(rid, Duration::from_secs(30)))
+                            .unwrap()
+                    );
+                    std::thread::yield_now();
+                }
+            }));
+        }
+        for j in joins {
+            j.join().unwrap();
+        }
+        let mut prev_gen = 0;
+        let mut seen = 0;
+        while let Ok(cmd) = delay_rx.try_recv() {
+            if let DelayCommand::ScheduleLease { generation, .. } = cmd {
+                assert!(
+                    generation > prev_gen,
+                    "ScheduleLease arrived out of order: {generation} <= {prev_gen}"
+                );
+                prev_gen = generation;
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 200);
+
+        // Also verify `clear_settling_and_rearm` sends `ScheduleLease` before releasing `in_flight`.
+        {
+            let mut inf = test_log.shared.in_flight.lock();
+            let entry = inf.get_mut(&rid.0).unwrap();
+            entry.settling = true;
+            entry.lease_expired_while_settling = true;
+        }
+        clear_settling_and_rearm(&test_log.shared, rid.0, Some(100));
+        match delay_rx.try_recv() {
+            Ok(DelayCommand::ScheduleLease {
+                record_id,
+                generation,
+                delay,
+            }) => {
+                assert_eq!(record_id, rid.0);
+                assert_eq!(generation, prev_gen);
+                assert_eq!(delay, Duration::ZERO);
+            }
+            other => panic!(
+                "expected ScheduleLease from clear_settling_and_rearm, got {:?}",
+                other.is_ok()
+            ),
+        }
+
+        log.shutdown().await.unwrap();
     }
 }

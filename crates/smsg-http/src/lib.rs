@@ -1492,6 +1492,7 @@ mod tests {
                         reason: CompactString::new("ESME_RINVDSTADR"),
                     },
                     settle_late_bill: None,
+                    lease_generation: 0,
                 })
                 .await
                 .unwrap();

@@ -1008,6 +1008,7 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
                 reason: CompactString::const_new("validity_expired"),
             },
             settle_late_bill: None,
+            lease_generation: leased.lease_generation,
         };
         let _ = message_log.settle_egress(disp).await;
         dlr_dispatch_ctx
@@ -1145,6 +1146,7 @@ async fn process_leased_part_inner(leased: LeasedPart, ctx: &EgressWorkerCtx) {
                     reason: reason.clone(),
                 },
                 settle_late_bill: None,
+                lease_generation: leased.lease_generation,
             };
             let _ = message_log.settle_egress(disp).await;
             dlr_dispatch_ctx
@@ -1485,6 +1487,7 @@ async fn handle_submit_success(
             status: 0,
         },
         settle_late_bill,
+        lease_generation: leased.lease_generation,
     };
     if let Err(err) = message_log.settle_egress(disp).await {
         warn!(cid = %cfg.cid, msg_id = %part.parent_msg_id, error = %err, "MessageLog::settle_egress(Ack) failed");
@@ -1530,6 +1533,7 @@ async fn handle_submit_remote_error(
                 reason: status_name,
             },
             settle_late_bill: None,
+            lease_generation: leased.lease_generation,
         };
         let _ = message_log.settle_egress(disp).await;
         return;
@@ -1551,6 +1555,7 @@ async fn handle_submit_remote_error(
             reason: status_name.clone(),
         },
         settle_late_bill: None,
+        lease_generation: leased.lease_generation,
     };
     let _ = message_log.settle_egress(disp).await;
     dlr_dispatch_ctx
@@ -1635,6 +1640,7 @@ async fn handle_not_ready(
                 reason: CompactString::const_new("submit_not_ready_max_age"),
             },
             settle_late_bill: None,
+            lease_generation: leased.lease_generation,
         };
         let _ = message_log.settle_egress(disp).await;
         dlr_dispatch_ctx
@@ -1680,6 +1686,7 @@ async fn handle_not_ready(
             reason: CompactString::const_new("connector_not_ready"),
         },
         settle_late_bill: None,
+        lease_generation: leased.lease_generation,
     };
     let _ = message_log.settle_egress(disp).await;
 }

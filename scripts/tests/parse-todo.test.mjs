@@ -132,7 +132,16 @@ describe('parse-todo.mjs', () => {
   it('parses the repository tasks/todo.md and tasks/compounding-loop-todo.md cleanly', () => {
     const r1 = runCli(['list', '--todo', join(REPO_ROOT, 'tasks', 'todo.md')]);
     assert.equal(r1.status, 0, r1.stderr);
-    assert.ok(JSON.parse(r1.stdout).length >= 5);
+    const todoTasks = JSON.parse(r1.stdout);
+    assert.ok(Array.isArray(todoTasks) && todoTasks.length >= 1);
+    for (const task of todoTasks) {
+      assert.ok(Number.isInteger(task.id) && task.id > 0);
+      assert.equal(typeof task.title, 'string');
+      assert.ok(task.title.length > 0);
+      assert.equal(typeof task.done, 'boolean');
+      assert.ok(Array.isArray(task.crates));
+      assert.ok(Array.isArray(task.files));
+    }
 
     const r2 = runCli(['list', '--todo', join(REPO_ROOT, 'tasks', 'compounding-loop-todo.md')]);
     assert.equal(r2.status, 0, r2.stderr);
